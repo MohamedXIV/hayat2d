@@ -1,0 +1,118 @@
+/* tslint:disable */
+/* eslint-disable */
+/**
+ * Thin WASM host handle owning a single CoreDocument and its latest evaluated DrawList.
+ *
+ * Buffer ownership contract:
+ * - All geometry, matrix, and texture getters return freshly copied JS TypedArrays (`Vec<T>` ->
+ *   `Float32Array` / `Uint32Array` / `Uint8Array`) so WASM linear memory growth can never
+ *   invalidate views held by TypeScript callers or renderer adapters.
+ * - Callers must call `free()` (wrapped by SDK `dispose()`) when done.
+ */
+export class HayatWasmEngine {
+  free(): void;
+  /**
+   * Validates a candidate custom mesh through hayat-core without JS math duplication.
+   */
+  validate_mesh(mesh_id: number, positions: Float32Array, uvs: Float32Array, indices: Uint32Array): number;
+  /**
+   * Number of draw items in the evaluated DrawList.
+   */
+  draw_item_count(): number;
+  /**
+   * Returns JSON metadata for the canonical CoordinateConventions of the evaluated DrawList.
+   */
+  conventions_json(): string;
+  /**
+   * Updates a node's linear coverage opacity in [0.0, 1.0].
+   */
+  set_node_opacity(node_id: number, opacity: number): void;
+  /**
+   * Copied Uint8Array of straight-alpha 8-bit sRGB RGBA source pixels.
+   */
+  copy_texture_rgba(texture_id: number): Uint8Array;
+  /**
+   * Returns JSON texture dimensions and byte length for a TextureId.
+   */
+  texture_meta_json(texture_id: number): string;
+  /**
+   * Copied Float32Array of canonical top-left UVs [u0, v0, u1, v1, ...].
+   */
+  copy_draw_item_uvs(index: number): Float32Array;
+  /**
+   * Updates a node's canonical 2D transform (radians CCW, column-vector T*R*S).
+   */
+  set_node_transform(node_id: number, tx: number, ty: number, rotation_rad: number, sx: number, sy: number): void;
+  /**
+   * JSON metadata for draw item at `index`. Geometry buffers are retrieved via typed-array copies.
+   */
+  draw_item_meta_json(index: number): string;
+  /**
+   * Copied Uint32Array of authored triangle indices.
+   */
+  copy_draw_item_indices(index: number): Uint32Array;
+  /**
+   * Copied Float32Array of evaluated canonical XY positions [x0, y0, x1, y1, ...].
+   */
+  copy_draw_item_positions(index: number): Float32Array;
+  /**
+   * Copied Float32Array of column-major 4x4 world matrix.
+   */
+  copy_draw_item_world_matrix(index: number): Float32Array;
+  /**
+   * Constructs an engine handle preloaded with one of the canonical Slice 01 fixtures.
+   */
+  constructor(fixture_name: string);
+  /**
+   * Evaluates the document into an immutable DrawList snapshot owned inside WASM.
+   */
+  evaluate(): void;
+}
+
+export type InitInput = RequestInfo | URL | Response | BufferSource | WebAssembly.Module;
+
+export interface InitOutput {
+  readonly memory: WebAssembly.Memory;
+  readonly __wbg_hayatwasmengine_free: (a: number, b: number) => void;
+  readonly hayatwasmengine_conventions_json: (a: number) => [number, number, number, number];
+  readonly hayatwasmengine_copy_draw_item_indices: (a: number, b: number) => [number, number, number, number];
+  readonly hayatwasmengine_copy_draw_item_positions: (a: number, b: number) => [number, number, number, number];
+  readonly hayatwasmengine_copy_draw_item_uvs: (a: number, b: number) => [number, number, number, number];
+  readonly hayatwasmengine_copy_draw_item_world_matrix: (a: number, b: number) => [number, number, number, number];
+  readonly hayatwasmengine_copy_texture_rgba: (a: number, b: number) => [number, number, number, number];
+  readonly hayatwasmengine_draw_item_count: (a: number) => number;
+  readonly hayatwasmengine_draw_item_meta_json: (a: number, b: number) => [number, number, number, number];
+  readonly hayatwasmengine_evaluate: (a: number) => [number, number];
+  readonly hayatwasmengine_new: (a: number, b: number) => [number, number, number];
+  readonly hayatwasmengine_set_node_opacity: (a: number, b: number, c: number) => [number, number];
+  readonly hayatwasmengine_set_node_transform: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number];
+  readonly hayatwasmengine_texture_meta_json: (a: number, b: number) => [number, number, number, number];
+  readonly hayatwasmengine_validate_mesh: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => [number, number, number];
+  readonly __wbindgen_export_0: WebAssembly.Table;
+  readonly __wbindgen_malloc: (a: number, b: number) => number;
+  readonly __externref_table_dealloc: (a: number) => void;
+  readonly __wbindgen_free: (a: number, b: number, c: number) => void;
+  readonly __wbindgen_realloc: (a: number, b: number, c: number, d: number) => number;
+  readonly __wbindgen_start: () => void;
+}
+
+export type SyncInitInput = BufferSource | WebAssembly.Module;
+/**
+* Instantiates the given `module`, which can either be bytes or
+* a precompiled `WebAssembly.Module`.
+*
+* @param {{ module: SyncInitInput }} module - Passing `SyncInitInput` directly is deprecated.
+*
+* @returns {InitOutput}
+*/
+export function initSync(module: { module: SyncInitInput } | SyncInitInput): InitOutput;
+
+/**
+* If `module_or_path` is {RequestInfo} or {URL}, makes a request and
+* for everything else, calls `WebAssembly.instantiate` directly.
+*
+* @param {{ module_or_path: InitInput | Promise<InitInput> }} module_or_path - Passing `InitInput` directly is deprecated.
+*
+* @returns {Promise<InitOutput>}
+*/
+export default function __wbg_init (module_or_path?: { module_or_path: InitInput | Promise<InitInput> } | InitInput | Promise<InitInput>): Promise<InitOutput>;

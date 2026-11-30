@@ -1,0 +1,22 @@
+{
+  "name": "@hayat2d/sdk",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "license": "BSD-2-Clause",
+  "main": "./src/index.ts",
+  "types": "./src/index.ts",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "build": "tsc --noEmit",
+    "typecheck": "tsc --noEmit",
+    "test": "tsx --test src/sdk.test.ts"
+  },
+  "devDependencies": {
+    "@types/node": "22.13.10",
+    "tsx": "4.19.3",
+    "typescript": "5.8.2"
+  }
+}

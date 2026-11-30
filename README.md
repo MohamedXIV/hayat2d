@@ -18,7 +18,7 @@
 
 **Hayat (حياة) means life.** Hayat2D aims to turn layered illustrations into expressive, interactive characters — without tying creative freedom to a subscription or a proprietary cloud.
 
-> **Project status: foundation / pre-alpha.** This repository currently defines the project and its engineering direction. The Rust engine, editor, SDK, MCP server and hosted service are planned, not released. There is no working demo or installation package yet.
+> **Project status: Slice 01 (First Living Mesh) implemented locally / pre-alpha.** The minimal Rust/WASM core (`crates/hayat-core`, `crates/hayat-wasm`), TypeScript SDK (`packages/sdk`), orthographic WebGL2 Babylon.js renderer (`packages/renderer-babylon`), and minimal Living Coral Studio (`apps/studio`) are executable locally for Slice 01 conformance fixtures (`#15`–`#18`). Full authoring, deformers, rigging, physics, MCP, and optional cloud sync (Slices 02–11) remain planned.
 
 ## One creative workflow, three ways to use it
 
@@ -79,9 +79,49 @@ The Rust core owns mathematical evaluation and scene semantics. The renderer con
 
 No final quotas, pricing or release dates have been announced. External agents use their own model access; built-in AI is a future opt-in feature.
 
+## Local Development (Slice 01 — First Living Mesh)
+
+### Pinned Toolchains
+
+- **Rust**: `1.100.1` (`rust-toolchain.toml`, target `wasm32-unknown-unknown`)
+- **wasm-bindgen-cli**: `0.2.100` (pinned to match `wasm-bindgen = "=0.2.100"` in `Cargo.toml`)
+- **Node.js**: `22.x` with **pnpm** `10.6.5` (`pnpm-lock.yaml`, `Cargo.lock`)
+
+### Workspace Packages (Slice 01 Scope Only)
+
+- `crates/hayat-core` — Pure headless Rust math, scene, mesh validation, and canonical `DrawList` evaluator
+- `crates/hayat-wasm` — `wasm-bindgen` facade over `hayat-core`
+- `packages/sdk` (`@hayat2d/sdk`) — Minimal TypeScript host wrapper with explicit buffer copy ownership and disposal semantics
+- `packages/renderer-babylon` (`@hayat2d/renderer-babylon`) — Orthographic right-handed WebGL2-first Babylon.js adapter (linear premultiplied textures/FBO, single-pass sRGB presentation, non-destructive mesh overlays)
+- `apps/studio` (`@hayat2d/studio`) — Minimal Living Coral Next.js Studio workspace
+
+### Reproducible Commands
+
+```bash
+# 1. Install TypeScript workspace dependencies
+pnpm install
+
+# 2. Run pure Rust core native unit tests (analytic geometry, winding, transforms, invalid inputs)
+cargo test --workspace
+
+# 3. Build the WASM artifact and record its SHA-256 metadata
+pnpm run build:wasm
+
+# 4. Run Node.js Native/WASM SDK parity tests and color-pipeline unit tests
+pnpm --filter @hayat2d/sdk test
+pnpm --filter @hayat2d/renderer-babylon test
+
+# 5. Typecheck and build the Studio app
+pnpm -r typecheck
+pnpm run build
+
+# 6. Start Hayat2D Studio locally on http://localhost:3000
+pnpm run dev
+```
+
 ## Get involved
 
-Start with the [roadmap](docs/ROADMAP.md), [engineering contracts](docs/ENGINE_CONTRACT.md) and [contribution guide](CONTRIBUTING.md). Coding agents must read [AGENTS.md](AGENTS.md) before changing the project. Build instructions will be added alongside the first executable vertical slice.
+Start with the [roadmap](docs/ROADMAP.md), [engineering contracts](docs/ENGINE_CONTRACT.md), [Slice 01 handoff](docs/HANDOFF_S01.md) and [contribution guide](CONTRIBUTING.md). Coding agents must read [AGENTS.md](AGENTS.md) before changing the project.
 
 Hayat2D is an independent project informed by open Inochi2D technologies and public animation documentation. It is not affiliated with Inochi2D or Live2D. See [reference and licensing policy](docs/REFERENCES.md).
 

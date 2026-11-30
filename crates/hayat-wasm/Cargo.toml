@@ -1,0 +1,16 @@
+[package]
+name = "hayat-wasm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Thin wasm-bindgen facade over hayat-core with explicit buffer copying and disposal semantics."
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+hayat-core = { path = "../hayat-core" }
+serde.workspace = true
+serde_json.workspace = true
+wasm-bindgen.workspace = true

@@ -1,0 +1,11 @@
+[package]
+name = "hayat-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Headless, renderer-independent pure Rust 2D rigging and evaluation core for Hayat2D."
+
+[dependencies]
+glam.workspace = true
+serde.workspace = true

@@ -1,27 +1,15 @@
 {
-  "name": "hayat2d",
+  "name": "hayat2d-workspace",
   "private": true,
   "version": "0.1.0",
-  "type": "module",
+  "license": "BSD-2-Clause",
   "scripts": {
-    "dev": "vite --port=3000 --host=0.0.0.0",
-    "build": "vite build",
-    "preview": "vite preview --port=3000 --host=0.0.0.0",
-    "lint": "tsc --noEmit"
-  },
-  "dependencies": {
-    "@tailwindcss/vite": "^4.3.5",
-    "@types/node": "^26.6.11",
-    "@types/react": "^19.3.3",
-    "@types/react-dom": "^19.3.0",
-    "@vitejs/plugin-react": "^6.3.0",
-    "lucide-react": "^1.84.0",
-    "react": "^19.3.1",
-    "react-dom": "^19.3.1",
-    "tailwindcss": "^4.3.5",
-    "tsx": "^4.23.15",
-    "typescript": "^7.0.2",
-    "vite": "^8.4.0"
-  },
-  "devDependencies": {}
+    "dev": "pnpm --filter @hayat2d/studio dev",
+    "build": "pnpm --filter @hayat2d/studio build",
+    "build:wasm": "bash scripts/build-wasm.sh",
+    "build:all": "bash scripts/build-wasm.sh && pnpm -r build",
+    "test:rust": "cargo test --workspace",
+    "test:sdk": "pnpm --filter @hayat2d/sdk test",
+    "lint": "pnpm -r typecheck"
+  }
 }
