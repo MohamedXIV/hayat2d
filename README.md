@@ -5,13 +5,13 @@
   <p>A browser-first creative studio, a native Rust engine, and a shared interface for artists, developers, and their AI agents.</p>
 
   <p>
-    <img alt="Status: foundation" src="https://img.shields.io/badge/status-foundation-087f71?style=flat-square" />
+    <img alt="Status: foundation" src="https://img.shields.io/badge/status-foundation-FB7185?style=flat-square" />
     <img alt="License: BSD-2-Clause" src="https://img.shields.io/badge/license-BSD--2--Clause-455a64?style=flat-square" />
-    <img alt="Rust" src="https://img.shields.io/badge/core-Rust-b7410e?style=flat-square" />
-    <img alt="WebAssembly" src="https://img.shields.io/badge/runtime-WebAssembly-654ff0?style=flat-square" />
-    <img alt="MCP" src="https://img.shields.io/badge/agents-MCP-087f71?style=flat-square" />
+    <img alt="Rust" src="https://img.shields.io/badge/core-Rust-F59E42?style=flat-square" />
+    <img alt="WebAssembly" src="https://img.shields.io/badge/runtime-WebAssembly-8B5CF6?style=flat-square" />
+    <img alt="MCP" src="https://img.shields.io/badge/agents-MCP-14B8A6?style=flat-square" />
   </p>
-  <p><a href="docs/VISION.md">Vision</a> · <a href="docs/ARCHITECTURE.md">Architecture</a> · <a href="docs/ROADMAP.md">Roadmap</a> · <a href="docs/FEATURE_MATRIX.md">Features</a> · <a href="CONTRIBUTING.md">Contribute</a></p>
+  <p><a href="docs/VISION.md">Vision</a> · <a href="docs/ARCHITECTURE.md">Architecture</a> · <a href="docs/ROADMAP.md">Roadmap</a> · <a href="docs/FEATURE_MATRIX.md">Features</a> · <a href="docs/DESIGN_LANGUAGE.md">Design language</a> · <a href="CONTRIBUTING.md">Contribute</a></p>
 </div>
 
 ---

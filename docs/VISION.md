@@ -21,6 +21,10 @@ Hayat2D is not a general-purpose game engine, a literal port of Inochi2D Creator
 
 We study public documentation for feature concepts and properly licensed open-source implementations for technical reference. No dependency on or reuse of inochi-agent-tools code. Its lessons may inform decisions.
 
+## Visual identity
+
+Hayat2D takes inspiration from the color, organic forms, diversity and movement of a coral reef. The brand celebrates life; the studio remains a precise, accessible creative instrument that gives the user's artwork center stage. See the [design constitution](DESIGN_LANGUAGE.md).
+
 ## Success
 
 A real illustrated character can be rigged, animated, saved, restored and exported. An authorized agent can apply the same validated commands as a human and the artist sees results and can undo them. Native and WASM evaluation agree within documented numerical tolerances. Cloud outages do not prevent local creation.

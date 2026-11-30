@@ -7,6 +7,7 @@ These are selected directions, not installed dependencies. Pin exact compatible 
 | Core | Stable Rust, Cargo workspace; glam and serde are initial candidates |
 | WASM | wasm-bindgen, wasm32-unknown-unknown; reproducible build script |
 | Frontend | Next.js, React, TypeScript, Tailwind, shadcn/ui |
+| Visual system | Coral Reef design language, semantic CSS tokens, light and dark themes; see [design constitution](DESIGN_LANGUAGE.md) |
 | Renderer | Babylon.js orthographic, WebGL2 first, independent SDK contract |
 | State | Zustand for UI state; canonical engine state stays behind the SDK |
 | Persistence | Dexie / IndexedDB, OPFS where supported |

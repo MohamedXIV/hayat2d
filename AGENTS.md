@@ -2,6 +2,8 @@
 
 Read README.md, docs/VISION.md, docs/ARCHITECTURE.md, docs/ENGINE_CONTRACT.md, docs/ROADMAP.md and docs/TESTING.md before writing code. Work on one vertical slice at a time.
 
+For any UI, branding, visualization or interaction work, read [docs/DESIGN_LANGUAGE.md](docs/DESIGN_LANGUAGE.md) and its [initial palette](docs/design/palette.json). Preserve the distinction between expressive brand artwork and a precise, calm editing workspace.
+
 ## Non-negotiables
 
 - Pure Rust engine from the first implementation commit; no production D dependency. Inochi2D and Inox2D are references, not mandatory architecture.
@@ -11,6 +13,7 @@ Read README.md, docs/VISION.md, docs/ARCHITECTURE.md, docs/ENGINE_CONTRACT.md, d
 - Human UI and MCP share validated commands; no direct agent database mutations or unrestricted shell tools.
 - Local creation works without account, AI or cloud. Convex and R2 are optional.
 - Never substitute mock rendering, fake engine APIs or simulated results for real integration evidence.
+- Use semantic design tokens and accessible interaction states; do not invent an unrelated theme, use color alone to communicate state, or introduce decorative gradients into every editor panel.
 - Prefer data-driven, cohesive modules. Avoid magic constants, monoliths, trivial file fragmentation and speculative infrastructure.
 - Do not introduce new dependencies, architectural rewrites or paid services without justification. Pin versions and commit lockfiles.
 - Never expose credentials, upload private artwork, grant broad access or deploy without explicit authorization. Never push to main, merge or delete resources without maintainer approval.

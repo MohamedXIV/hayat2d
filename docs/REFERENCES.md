@@ -11,6 +11,6 @@ Implement independent mathematics and behavior; do not copy proprietary code, bi
 
 No code, tests, scaffolding or dependencies from inochi-agent-tools may be reused. Lessons from past work are allowed.
 
-Preserve copyright and license notices for any incorporated open-source material; review dependency and fixture licenses before distribution. Keep a provenance record with source path, revision, license and the nature of reuse. Do not apply the Hayat2D license over third-party material. The project license proposed in this foundation PR is BSD-2-Clause, subject to maintainer review.
+Preserve copyright and license notices for any incorporated open-source material; review dependency and fixture licenses before distribution. Keep a provenance record with source path, revision, license and the nature of reuse. Do not apply the Hayat2D license over third-party material. The maintainer has approved BSD-2-Clause for Hayat2D. Retain the license and all required third-party notices.
 
 Do not include third-party example models or PSDs without redistribution rights. Prefer original synthetic fixtures for tests.
