@@ -1,0 +1,19 @@
+{
+  "name": "Living Coral",
+  "version": "0.1",
+  "status": "provisional primitives; semantic light/dark mappings and contrast testing pending",
+  "colors": {
+    "deepOcean": "#0B1534",
+    "reefBlue": "#183A70",
+    "coral": "#FF6B78",
+    "flamingo": "#F44BA3",
+    "sunset": "#FF9955",
+    "sunlight": "#FFD166",
+    "lagoon": "#38D9D2",
+    "turquoise": "#14B8A6",
+    "orchid": "#9B72F2",
+    "azure": "#4A9DFF",
+    "seaFoam": "#F2F7FC",
+    "ink": "#16213D"
+  }
+}
