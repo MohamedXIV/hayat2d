@@ -1,0 +1,209 @@
+{
+  "status": "desired metadata; native milestones and custom colors unverified/unapplied",
+  "repository": "MohamedXIV/hayat2d",
+  "masterIssue": 2,
+  "milestones": [
+    {
+      "slice": "00",
+      "title": "S00 — Foundation",
+      "description": "Acceptance gate: see docs/ROADMAP.md; no fixed due date."
+    },
+    {
+      "slice": "01",
+      "title": "S01 — First Living Mesh",
+      "description": "Acceptance gate: see docs/ROADMAP.md; no fixed due date."
+    },
+    {
+      "slice": "02",
+      "title": "S02 — First Parameter",
+      "description": "Acceptance gate: see docs/ROADMAP.md; no fixed due date."
+    },
+    {
+      "slice": "03",
+      "title": "S03 — First Agent Edit",
+      "description": "Acceptance gate: see docs/ROADMAP.md; no fixed due date."
+    },
+    {
+      "slice": "04",
+      "title": "S04 — First Puppet",
+      "description": "Acceptance gate: see docs/ROADMAP.md; no fixed due date."
+    },
+    {
+      "slice": "05",
+      "title": "S05 — Rigging Foundation",
+      "description": "Acceptance gate: see docs/ROADMAP.md; no fixed due date."
+    },
+    {
+      "slice": "06",
+      "title": "S06 — Format Compatibility",
+      "description": "Acceptance gate: see docs/ROADMAP.md; no fixed due date."
+    },
+    {
+      "slice": "07",
+      "title": "S07 — Professional Rigging",
+      "description": "Acceptance gate: see docs/ROADMAP.md; no fixed due date."
+    },
+    {
+      "slice": "08",
+      "title": "S08 — Motion & Live Runtime",
+      "description": "Acceptance gate: see docs/ROADMAP.md; no fixed due date."
+    },
+    {
+      "slice": "09",
+      "title": "S09 — Cloud Foundation",
+      "description": "Acceptance gate: see docs/ROADMAP.md; no fixed due date."
+    },
+    {
+      "slice": "10",
+      "title": "S10 — Remote Connect",
+      "description": "Acceptance gate: see docs/ROADMAP.md; no fixed due date."
+    },
+    {
+      "slice": "11",
+      "title": "S11 — Ecosystem",
+      "description": "Acceptance gate: see docs/ROADMAP.md; no fixed due date."
+    }
+  ],
+  "labels": [
+    {
+      "name": "epic:foundation",
+      "color": "38D9D2",
+      "description": "System epic: foundation"
+    },
+    {
+      "name": "epic:core",
+      "color": "FF9955",
+      "description": "System epic: core"
+    },
+    {
+      "name": "epic:sdk",
+      "color": "9B72F2",
+      "description": "System epic: sdk"
+    },
+    {
+      "name": "epic:renderer",
+      "color": "4A9DFF",
+      "description": "System epic: renderer"
+    },
+    {
+      "name": "epic:studio",
+      "color": "F44BA3",
+      "description": "System epic: studio"
+    },
+    {
+      "name": "epic:rigging",
+      "color": "FFD166",
+      "description": "System epic: rigging"
+    },
+    {
+      "name": "epic:animation",
+      "color": "14B8A6",
+      "description": "System epic: animation"
+    },
+    {
+      "name": "epic:compatibility",
+      "color": "C08457",
+      "description": "System epic: compatibility"
+    },
+    {
+      "name": "epic:connect",
+      "color": "38D9D2",
+      "description": "System epic: connect"
+    },
+    {
+      "name": "epic:cloud",
+      "color": "183A70",
+      "description": "System epic: cloud"
+    },
+    {
+      "name": "epic:quality",
+      "color": "94A3B8",
+      "description": "System epic: quality"
+    },
+    {
+      "name": "epic:ecosystem",
+      "color": "FF6B78",
+      "description": "System epic: ecosystem"
+    },
+    {
+      "name": "type:plan",
+      "color": "183A70",
+      "description": "Master execution plan"
+    },
+    {
+      "name": "type:epic",
+      "color": "9B72F2",
+      "description": "Long-lived system scope"
+    },
+    {
+      "name": "type:task",
+      "color": "4A9DFF",
+      "description": "Actionable implementation task"
+    },
+    {
+      "name": "priority:p0",
+      "color": "FF6B78",
+      "description": "Required initial implementation path"
+    },
+    {
+      "name": "slice:00",
+      "color": "38D9D2",
+      "description": "Foundation"
+    },
+    {
+      "name": "slice:01",
+      "color": "38D9D2",
+      "description": "First Living Mesh"
+    },
+    {
+      "name": "slice:02",
+      "color": "38D9D2",
+      "description": "First Parameter"
+    },
+    {
+      "name": "slice:03",
+      "color": "38D9D2",
+      "description": "First Agent Edit"
+    },
+    {
+      "name": "slice:04",
+      "color": "38D9D2",
+      "description": "First Puppet"
+    },
+    {
+      "name": "slice:05",
+      "color": "38D9D2",
+      "description": "Rigging Foundation"
+    },
+    {
+      "name": "slice:06",
+      "color": "38D9D2",
+      "description": "Format Compatibility"
+    },
+    {
+      "name": "slice:07",
+      "color": "38D9D2",
+      "description": "Professional Rigging"
+    },
+    {
+      "name": "slice:08",
+      "color": "38D9D2",
+      "description": "Motion & Live Runtime"
+    },
+    {
+      "name": "slice:09",
+      "color": "38D9D2",
+      "description": "Cloud Foundation"
+    },
+    {
+      "name": "slice:10",
+      "color": "38D9D2",
+      "description": "Remote Connect"
+    },
+    {
+      "name": "slice:11",
+      "color": "38D9D2",
+      "description": "Ecosystem"
+    }
+  ]
+}

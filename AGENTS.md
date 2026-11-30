@@ -18,6 +18,10 @@ For any UI, branding, visualization or interaction work, read [docs/DESIGN_LANGU
 - Do not introduce new dependencies, architectural rewrites or paid services without justification. Pin versions and commit lockfiles.
 - Never expose credentials, upload private artwork, grant broad access or deploy without explicit authorization. Never push to main, merge or delete resources without maintainer approval.
 
+## Autonomous project management
+
+Use [Master Implementation Plan #2](https://github.com/MohamedXIV/hayat2d/issues/2), the [workflow](docs/WORKFLOW.md) and the roadmap as your durable handoff. GitHub Issues are the work queue; a GitHub Project board is optional. Start with the earliest dependency-ready task and continue independently within the agreed scope. Do not wait for a fresh prompt for each implementation task. Inspect actual repository/issue/PR state before selecting work. Keep work on focused branches and open linked draft PRs. Never merge or mark an issue complete based only on a local run: verify acceptance criteria and the accepted merge. If a dependency is in the same unmerged slice branch, continue locally and keep its issue open. Escalate genuine blockers, significant architecture changes, paid resources, deployment, permission changes or destructive actions. Follow the workflow when issue write access is unavailable.
+
 ## Working loop
 
 1. Read issue and current code; confirm baseline and acceptance criteria.
