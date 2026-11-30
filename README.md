@@ -1,1 +1,88 @@
-# hayat2d
+<div align="center">
+  <img src="docs/assets/banner.svg" alt="Hayat2D — Bring your art to life" width="920" />
+
+  <h3>Open-source, AI-native 2D rigging and animation.</h3>
+  <p>A browser-first creative studio, a native Rust engine, and a shared interface for artists, developers, and their AI agents.</p>
+
+  <p>
+    <img alt="Status: foundation" src="https://img.shields.io/badge/status-foundation-087f71?style=flat-square" />
+    <img alt="License: BSD-2-Clause" src="https://img.shields.io/badge/license-BSD--2--Clause-455a64?style=flat-square" />
+    <img alt="Rust" src="https://img.shields.io/badge/core-Rust-b7410e?style=flat-square" />
+    <img alt="WebAssembly" src="https://img.shields.io/badge/runtime-WebAssembly-654ff0?style=flat-square" />
+    <img alt="MCP" src="https://img.shields.io/badge/agents-MCP-087f71?style=flat-square" />
+  </p>
+  <p><a href="docs/VISION.md">Vision</a> · <a href="docs/ARCHITECTURE.md">Architecture</a> · <a href="docs/ROADMAP.md">Roadmap</a> · <a href="docs/FEATURE_MATRIX.md">Features</a> · <a href="CONTRIBUTING.md">Contribute</a></p>
+</div>
+
+---
+
+**Hayat (حياة) means life.** Hayat2D aims to turn layered illustrations into expressive, interactive characters — without tying creative freedom to a subscription or a proprietary cloud.
+
+> **Project status: foundation / pre-alpha.** This repository currently defines the project and its engineering direction. The Rust engine, editor, SDK, MCP server and hosted service are planned, not released. There is no working demo or installation package yet.
+
+## One creative workflow, three ways to use it
+
+| | Planned capability |
+| --- | --- |
+| **Studio** | A browser-based workspace for meshes, deformers, rigging, physics, expressions and animation. |
+| **Core & SDK** | A renderer-independent Rust runtime, native and WebAssembly builds, and a TypeScript integration layer for games and applications. |
+| **Connect** | Local and remote MCP tools so an authorized external AI agent can inspect, edit and validate the same project as a human. |
+
+## What we believe
+
+- **Local first:** create, save and export without a mandatory account or cloud connection.
+- **Open by design:** a permissively licensed codebase, documented formats and a self-hosting path.
+- **AI-native, not AI-dependent:** the same validated editing operations serve people and agents; the editor must work without an AI subscription.
+- **Pay for infrastructure, not creative freedom:** optional hosted storage and higher cloud resource limits fund the service, not locked rigging tools or watermarked exports.
+- **Build real things:** every milestone must demonstrate actual engine behavior, not mock implementations or UI-only simulations.
+
+## The planned toolset
+
+| Area | Direction |
+| --- | --- |
+| Artwork | PNG layers, PSD import and non-destructive re-import |
+| Rigging | Editable meshes, auto-mesh, warp/rotation deformers, 1D/2D parameters and keyforms |
+| Deformation | Brushes, mirroring, four-corner synthesis and additive blend shapes |
+| Rendering | Masks, inverted masks, multiply/screen tint and offscreen compositing |
+| Motion | Timeline, curves, expressions, physics, blinking, look-at and lip-sync |
+| Compatibility | INP1/INP2 import and export with explicit loss reporting |
+| Integration | Web SDK, renderer adapters, local MCP, remote MCP and optional cloud sync |
+
+See the [feature matrix](docs/FEATURE_MATRIX.md) for scope, ownership and evidence requirements.
+
+## Architecture at a glance
+
+```mermaid
+flowchart TD
+    UI[Studio: React and Babylon.js] --> CMD[Shared command API]
+    MCP[Connect: MCP] --> CMD
+    CMD --> SDK[TypeScript SDK / native adapter]
+    SDK --> CORE[Pure Rust Core]
+    CORE --> DRAW[Renderer-neutral draw list]
+    DRAW --> UI
+    CMD --> LOCAL[Local storage: IndexedDB / OPFS]
+    CMD --> SYNC[Optional sync]
+    SYNC --> DB[Convex: metadata and revisions]
+    SYNC --> R2[Cloudflare R2: binary assets]
+```
+
+The Rust core owns mathematical evaluation and scene semantics. The renderer consumes draw lists. Cloud services are optional infrastructure, never dependencies of the engine.
+
+## Open source + hosted freemium
+
+| Community (planned) | Hosted cloud (planned) |
+| --- | --- |
+| Full creative tools and local projects | Optional accounts and limited free storage |
+| Local import/export and SDK | Paid larger storage allowances |
+| Local MCP and self-hosting | Hosted sync, remote MCP and resource quotas |
+| Commercial use under the applicable license | No obligation to use our hosted service |
+
+No final quotas, pricing or release dates have been announced. External agents use their own model access; built-in AI is a future opt-in feature.
+
+## Get involved
+
+Start with the [roadmap](docs/ROADMAP.md), [engineering contracts](docs/ENGINE_CONTRACT.md) and [contribution guide](CONTRIBUTING.md). Coding agents must read [AGENTS.md](AGENTS.md) before changing the project. Build instructions will be added alongside the first executable vertical slice.
+
+Hayat2D is an independent project informed by open Inochi2D technologies and public animation documentation. It is not affiliated with Inochi2D or Live2D. See [reference and licensing policy](docs/REFERENCES.md).
+
+**Your art. Your agents. Your rules.**
