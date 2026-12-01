@@ -15,6 +15,7 @@ import {
   type DrawListSnapshot,
   type FixtureName,
   type HistoryStateSnapshot,
+  type Parameter2DSnapshot,
   type ParameterSnapshot,
   type PsdImportReport,
   type SceneInspectionSnapshot,
@@ -63,6 +64,26 @@ interface RawParameterSnapshot {
   document_revision: number;
   keyform_values: number[];
   matched_keyform_index: number | null;
+}
+
+interface RawParameter2DSnapshot {
+  param_id: number;
+  name: string;
+  x_name: string;
+  y_name: string;
+  min_x: number;
+  max_x: number;
+  min_y: number;
+  max_y: number;
+  default_x: number;
+  default_y: number;
+  effective_x: number;
+  effective_y: number;
+  is_preview_active: boolean;
+  document_revision: number;
+  x_knots: number[];
+  y_knots: number[];
+  bound_node_ids: number[];
 }
 
 interface RawSceneNodeSummary {
@@ -142,6 +163,28 @@ function mapParameterSnapshot(raw: RawParameterSnapshot): ParameterSnapshot {
     documentRevision: raw.document_revision,
     keyformValues: raw.keyform_values,
     matchedKeyformIndex: raw.matched_keyform_index,
+  };
+}
+
+function mapParameter2DSnapshot(raw: RawParameter2DSnapshot): Parameter2DSnapshot {
+  return {
+    paramId: raw.param_id,
+    name: raw.name,
+    xName: raw.x_name,
+    yName: raw.y_name,
+    minX: raw.min_x,
+    maxX: raw.max_x,
+    minY: raw.min_y,
+    maxY: raw.max_y,
+    defaultX: raw.default_x,
+    defaultY: raw.default_y,
+    effectiveX: raw.effective_x,
+    effectiveY: raw.effective_y,
+    isPreviewActive: raw.is_preview_active,
+    documentRevision: raw.document_revision,
+    xKnots: raw.x_knots,
+    yKnots: raw.y_knots,
+    boundNodeIds: raw.bound_node_ids,
   };
 }
 
@@ -442,6 +485,17 @@ export class HayatEngine {
     }
   }
 
+  /** Returns immutable snapshots of all 2D bilinear parameters evaluated by Rust core. */
+  getParameters2D(): Parameter2DSnapshot[] {
+    const handle = this.requireHandle();
+    try {
+      const raw = JSON.parse(handle.parameters_2d_json()) as RawParameter2DSnapshot[];
+      return raw.map(mapParameter2DSnapshot);
+    } catch (err) {
+      throw normalizeCoreError(err);
+    }
+  }
+
   /** Returns read-only scene node metadata for Parts Hierarchy and MCP inspection. */
   getSceneNodes(): SceneNodeSummary[] {
     const handle = this.requireHandle();
@@ -472,6 +526,7 @@ export class HayatEngine {
       documentRevision: this.getDocumentRevision(),
       nodes: this.getSceneNodes(),
       parameters: this.getParameters(),
+      parameters2D: this.getParameters2D(),
       history: this.getHistory(),
     };
   }
@@ -696,6 +751,73 @@ export class HayatEngine {
         handle.commit_parameter_keyform(paramId)
       ) as RawParameterSnapshot;
       return mapParameterSnapshot(raw);
+    } catch (err) {
+      throw normalizeCoreError(err);
+    }
+  }
+
+  /** Sets a transient runtime (x, y) preview for a 2D bilinear parameter without bumping revision. */
+  setParameter2DPreview(paramId: number, x: number, y: number): Parameter2DSnapshot {
+    const handle = this.requireHandle();
+    try {
+      const raw = JSON.parse(
+        handle.set_parameter_2d_preview(paramId, x, y)
+      ) as RawParameter2DSnapshot;
+      return mapParameter2DSnapshot(raw);
+    } catch (err) {
+      throw normalizeCoreError(err);
+    }
+  }
+
+  /** Discards a transient 2D parameter preview, restoring evaluation to persisted defaults. */
+  discardParameter2DPreview(paramId: number): Parameter2DSnapshot {
+    const handle = this.requireHandle();
+    try {
+      const raw = JSON.parse(
+        handle.discard_parameter_2d_preview(paramId)
+      ) as RawParameter2DSnapshot;
+      return mapParameter2DSnapshot(raw);
+    } catch (err) {
+      throw normalizeCoreError(err);
+    }
+  }
+
+  /** Picks the closest evaluated mesh vertex on `nodeId` within `maxWorldDist` of `(worldX, worldY)`. */
+  pickVertexAtWorld(
+    nodeId: number,
+    worldX: number,
+    worldY: number,
+    maxWorldDist: number
+  ): number | null {
+    const handle = this.requireHandle();
+    try {
+      const picked = handle.pick_vertex_at_world(nodeId, worldX, worldY, maxWorldDist);
+      return picked === undefined ? null : picked;
+    } catch (err) {
+      throw normalizeCoreError(err);
+    }
+  }
+
+  /** Applies a live world-space drag preview for a single vertex without mutating document revision. */
+  setSculptPreviewVertex(
+    nodeId: number,
+    vertexIndex: number,
+    worldX: number,
+    worldY: number
+  ): void {
+    const handle = this.requireHandle();
+    try {
+      handle.set_sculpt_preview_vertex(nodeId, vertexIndex, worldX, worldY);
+    } catch (err) {
+      throw normalizeCoreError(err);
+    }
+  }
+
+  /** Clears any active transient vertex drag preview and re-evaluates the DrawList. */
+  clearSculptPreview(): void {
+    const handle = this.requireHandle();
+    try {
+      handle.clear_sculpt_preview();
     } catch (err) {
       throw normalizeCoreError(err);
     }

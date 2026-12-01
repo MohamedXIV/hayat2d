@@ -1,16 +1,19 @@
 use crate::command::{
     CommandActor, CommandApplyResult, CommandEnvelope, CommandErrorCode, CommandHistoryEntry,
-    CommandPayload, CommandRejection, HistoryStateSnapshot, COMMAND_SCHEMA_VERSION,
-    DEFAULT_MAX_UNDO_DEPTH, MAX_IDEMPOTENCY_CACHE_ENTRIES,
+    CommandPayload, CommandRejection, HistoryStateSnapshot, VertexSculptEdit,
+    COMMAND_SCHEMA_VERSION, DEFAULT_MAX_UNDO_DEPTH, MAX_IDEMPOTENCY_CACHE_ENTRIES,
 };
 use crate::draw_list::{CoordinateConventions, DrawItem, DrawList};
 use crate::error::CoreError;
-use crate::ids::{MeshId, NodeId, ParamId, TextureId};
+use crate::ids::{MeshId, NodeId, Param2DId, ParamId, TextureId};
 use crate::math::{
     compose_world_matrix, signed_triangle_area_2d, transform_point_2d, Transform2D,
 };
 use crate::mesh::MeshRestData;
 use crate::param::{Parameter1D, ParameterSnapshot};
+use crate::param2d::{
+    remap_parameter2d_mesh_bindings, Parameter2D, Parameter2DSnapshot, TransformDelta2D,
+};
 use glam::Mat4;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet, VecDeque};
@@ -141,6 +144,7 @@ struct PersistedSnapshot {
     meshes: BTreeMap<MeshId, MeshRestData>,
     nodes: BTreeMap<NodeId, SceneNode>,
     parameters: BTreeMap<ParamId, Parameter1D>,
+    parameters_2d: BTreeMap<Param2DId, Parameter2D>,
 }
 
 #[derive(Debug, Clone)]
@@ -150,8 +154,8 @@ struct UndoRecord {
     after: PersistedSnapshot,
 }
 
-/// Canonical Hayat2D document owning stable resources, scene nodes, persisted 1D
-/// parameters (`document_revision`), separated transient runtime parameter previews,
+/// Canonical Hayat2D document owning stable resources, scene nodes, persisted 1D & 2D
+/// parameters (`document_revision`), separated transient runtime parameter/sculpt previews,
 /// and canonical shared command/undo history.
 #[derive(Debug, Clone)]
 pub struct CoreDocument {
@@ -160,7 +164,10 @@ pub struct CoreDocument {
     meshes: BTreeMap<MeshId, MeshRestData>,
     nodes: BTreeMap<NodeId, SceneNode>,
     parameters: BTreeMap<ParamId, Parameter1D>,
+    parameters_2d: BTreeMap<Param2DId, Parameter2D>,
     preview_parameters: BTreeMap<ParamId, f32>,
+    preview_parameters_2d: BTreeMap<Param2DId, [f32; 2]>,
+    sculpt_preview: Option<(NodeId, usize, [f32; 2])>,
     document_revision: u32,
     max_undo_depth: usize,
     undo_stack: VecDeque<UndoRecord>,
@@ -178,7 +185,10 @@ impl Default for CoreDocument {
             meshes: BTreeMap::new(),
             nodes: BTreeMap::new(),
             parameters: BTreeMap::new(),
+            parameters_2d: BTreeMap::new(),
             preview_parameters: BTreeMap::new(),
+            preview_parameters_2d: BTreeMap::new(),
+            sculpt_preview: None,
             document_revision: 1,
             max_undo_depth: DEFAULT_MAX_UNDO_DEPTH,
             undo_stack: VecDeque::new(),
@@ -300,11 +310,14 @@ impl CoreDocument {
         let full_rect = crate::automesher::MeshWorldRect::from_existing_mesh(&old_mesh);
         let output = crate::automesher::generate_alpha_mesh(mesh_id, &texture, full_rect, options)?;
 
-        // Remap any 1D parameters bound to this node so animations keep working cleanly!
+        // Remap any 1D and 2D mesh bindings on this node so animations keep working cleanly!
         for param in self.parameters.values_mut() {
             if param.node_id == node_id {
                 crate::automesher::remap_parameter_to_new_mesh(param, &old_mesh, &output.mesh);
             }
+        }
+        for param2d in self.parameters_2d.values_mut() {
+            remap_parameter2d_mesh_bindings(param2d, node_id, &old_mesh, &output.mesh);
         }
 
         self.meshes.insert(mesh_id, output.mesh);
@@ -396,6 +409,10 @@ impl CoreDocument {
         self.parameters.values()
     }
 
+    pub fn parameters_2d_iter(&self) -> impl Iterator<Item = &Parameter2D> {
+        self.parameters_2d.values()
+    }
+
     pub fn add_texture(&mut self, texture: TextureAsset) -> Result<(), CoreError> {
         if self.textures.contains_key(&texture.id) {
             return Err(CoreError::DuplicateId {
@@ -477,6 +494,44 @@ impl CoreDocument {
             });
         }
         self.parameters.insert(param.id, param);
+        Ok(())
+    }
+
+    pub fn add_parameter_2d(&mut self, param: Parameter2D) -> Result<(), CoreError> {
+        param.validate()?;
+        if self.parameters_2d.contains_key(&param.id) {
+            return Err(CoreError::DuplicateId {
+                kind: "parameter_2d",
+                id: param.id.0,
+            });
+        }
+        for tb in &param.transform_bindings {
+            if !self.nodes.contains_key(&tb.node_id) {
+                return Err(CoreError::UnknownNode { node_id: tb.node_id });
+            }
+        }
+        for mb in &param.mesh_bindings {
+            let node = self
+                .nodes
+                .get(&mb.node_id)
+                .ok_or(CoreError::UnknownNode { node_id: mb.node_id })?;
+            let mesh = self
+                .meshes
+                .get(&node.mesh_id)
+                .ok_or(CoreError::UnknownMesh { mesh_id: node.mesh_id })?;
+            let expected_verts = mesh.positions.len();
+            let actual_verts = mb.grid.first().map(|v| v.len()).unwrap_or(0);
+            if actual_verts != expected_verts {
+                return Err(CoreError::InvalidParameter2D {
+                    param_id: param.id,
+                    message: format!(
+                        "mesh binding for {} expected {expected_verts} vertices, got {actual_verts}",
+                        mb.node_id
+                    ),
+                });
+            }
+        }
+        self.parameters_2d.insert(param.id, param);
         Ok(())
     }
 
@@ -744,6 +799,332 @@ impl CoreDocument {
             .collect()
     }
 
+    /// Sets a transient runtime preview `(x, y)` for a 2D rigging parameter without bumping revision.
+    pub fn set_parameter_2d_preview(
+        &mut self,
+        param_id: Param2DId,
+        x: f32,
+        y: f32,
+    ) -> Result<Parameter2DSnapshot, CoreError> {
+        let param = self
+            .parameters_2d
+            .get(&param_id)
+            .ok_or(CoreError::UnknownParameter2D { param_id })?;
+        let clamped = param.clamp_xy(x, y)?;
+        self.preview_parameters_2d.insert(param_id, clamped);
+        self.parameter_2d_snapshot(param_id)
+    }
+
+    /// Discards the transient preview for a 2D parameter, restoring persisted defaults.
+    pub fn discard_parameter_2d_preview(
+        &mut self,
+        param_id: Param2DId,
+    ) -> Result<Parameter2DSnapshot, CoreError> {
+        if !self.parameters_2d.contains_key(&param_id) {
+            return Err(CoreError::UnknownParameter2D { param_id });
+        }
+        self.preview_parameters_2d.remove(&param_id);
+        self.parameter_2d_snapshot(param_id)
+    }
+
+    pub fn set_parameter_2d_default(
+        &mut self,
+        param_id: Param2DId,
+        default_x: f32,
+        default_y: f32,
+    ) -> Result<Parameter2DSnapshot, CoreError> {
+        let param = self
+            .parameters_2d
+            .get_mut(&param_id)
+            .ok_or(CoreError::UnknownParameter2D { param_id })?;
+        if !default_x.is_finite() || !default_y.is_finite() {
+            return Err(CoreError::NonFiniteValue {
+                field: "parameter2d.default",
+            });
+        }
+        if default_x < param.min_x
+            || default_x > param.max_x
+            || default_y < param.min_y
+            || default_y > param.max_y
+        {
+            return Err(CoreError::InvalidParameter2D {
+                param_id,
+                message: format!(
+                    "default ({default_x}, {default_y}) outside [{}, {}] x [{}, {}]",
+                    param.min_x, param.max_x, param.min_y, param.max_y
+                ),
+            });
+        }
+        param.default_x = default_x;
+        param.default_y = default_y;
+        self.preview_parameters_2d.remove(&param_id);
+        self.document_revision = self.document_revision.saturating_add(1);
+        self.parameter_2d_snapshot(param_id)
+    }
+
+    pub fn commit_parameter_2d_default(
+        &mut self,
+        param_id: Param2DId,
+    ) -> Result<Parameter2DSnapshot, CoreError> {
+        let [ex, ey] = self.effective_parameter_2d_value(param_id)?;
+        self.set_parameter_2d_default(param_id, ex, ey)
+    }
+
+    pub fn effective_parameter_2d_value(&self, param_id: Param2DId) -> Result<[f32; 2], CoreError> {
+        let param = self
+            .parameters_2d
+            .get(&param_id)
+            .ok_or(CoreError::UnknownParameter2D { param_id })?;
+        Ok(self
+            .preview_parameters_2d
+            .get(&param_id)
+            .copied()
+            .unwrap_or([param.default_x, param.default_y]))
+    }
+
+    pub fn parameter_2d_snapshot(
+        &self,
+        param_id: Param2DId,
+    ) -> Result<Parameter2DSnapshot, CoreError> {
+        let param = self
+            .parameters_2d
+            .get(&param_id)
+            .ok_or(CoreError::UnknownParameter2D { param_id })?;
+        let preview = self.preview_parameters_2d.get(&param_id).copied();
+        let [ex, ey] = preview.unwrap_or([param.default_x, param.default_y]);
+        Ok(param.snapshot(ex, ey, preview.is_some(), self.document_revision))
+    }
+
+    pub fn parameter_2d_snapshots(&self) -> Vec<Parameter2DSnapshot> {
+        self.parameters_2d
+            .values()
+            .map(|param| {
+                let preview = self.preview_parameters_2d.get(&param.id).copied();
+                let [ex, ey] = preview.unwrap_or([param.default_x, param.default_y]);
+                param.snapshot(ex, ey, preview.is_some(), self.document_revision)
+            })
+            .collect()
+    }
+
+    /// Sets a transient live-drag world-space preview for a single sculpted mesh vertex.
+    pub fn set_sculpt_preview_vertex(
+        &mut self,
+        node_id: NodeId,
+        vertex_index: usize,
+        world_position: [f32; 2],
+    ) -> Result<(), CoreError> {
+        if !world_position[0].is_finite() || !world_position[1].is_finite() {
+            return Err(CoreError::NonFiniteValue {
+                field: "sculpt_preview.world_position",
+            });
+        }
+        let node = self
+            .nodes
+            .get(&node_id)
+            .ok_or(CoreError::UnknownNode { node_id })?;
+        let mesh = self
+            .meshes
+            .get(&node.mesh_id)
+            .ok_or(CoreError::UnknownMesh {
+                mesh_id: node.mesh_id,
+            })?;
+        if vertex_index >= mesh.positions.len() {
+            return Err(CoreError::VertexIndexOutOfBounds {
+                node_id,
+                vertex_index,
+                vertex_count: mesh.positions.len(),
+            });
+        }
+        self.sculpt_preview = Some((node_id, vertex_index, world_position));
+        Ok(())
+    }
+
+    pub fn clear_sculpt_preview(&mut self) {
+        self.sculpt_preview = None;
+    }
+
+    /// Picks the closest evaluated vertex index on `node_id` within `max_world_dist` of `world_pos`.
+    pub fn pick_vertex_at_world(
+        &self,
+        node_id: NodeId,
+        world_pos: [f32; 2],
+        max_world_dist: f32,
+    ) -> Result<Option<usize>, CoreError> {
+        if !world_pos[0].is_finite() || !world_pos[1].is_finite() || !max_world_dist.is_finite() {
+            return Err(CoreError::NonFiniteValue {
+                field: "pick_vertex.world_pos",
+            });
+        }
+        let dl = self.evaluate_draw_list()?;
+        let Some(item) = dl.items.iter().find(|i| i.node_id == node_id) else {
+            return Ok(None);
+        };
+        let mut best_idx: Option<usize> = None;
+        let mut best_dist_sq = max_world_dist.max(0.0) * max_world_dist.max(0.0);
+        for (idx, chunk) in item.positions.chunks_exact(2).enumerate() {
+            let dx = chunk[0] - world_pos[0];
+            let dy = chunk[1] - world_pos[1];
+            let d2 = dx * dx + dy * dy;
+            if d2 <= best_dist_sq {
+                best_dist_sq = d2;
+                best_idx = Some(idx);
+            }
+        }
+        Ok(best_idx)
+    }
+
+    /// Sculpts one or more vertices of `node_id` using canonical world-space targets.
+    /// - If `param_id` is `Some(pid)`, solves exact inverse-world local deltas and upserts the
+    ///   1D parameter keyform at its current effective value.
+    /// - If `param_id` is `None`, solves rest-space positions and validates CCW non-inverted mesh topology.
+    pub fn sculpt_mesh_vertices(
+        &mut self,
+        node_id: NodeId,
+        param_id: Option<ParamId>,
+        edits: &[VertexSculptEdit],
+    ) -> Result<usize, CoreError> {
+        if edits.is_empty() {
+            return Err(CoreError::InvalidFormat {
+                message: "sculpt_mesh_vertices requires at least one vertex edit".to_string(),
+            });
+        }
+        let node = self
+            .nodes
+            .get(&node_id)
+            .ok_or(CoreError::UnknownNode { node_id })?
+            .clone();
+        let mesh = self
+            .meshes
+            .get(&node.mesh_id)
+            .ok_or(CoreError::UnknownMesh {
+                mesh_id: node.mesh_id,
+            })?
+            .clone();
+        let vert_count = mesh.positions.len();
+
+        for edit in edits {
+            if !edit.world_position[0].is_finite() || !edit.world_position[1].is_finite() {
+                return Err(CoreError::NonFiniteValue {
+                    field: "sculpt.world_position",
+                });
+            }
+            if edit.vertex_index >= vert_count {
+                return Err(CoreError::VertexIndexOutOfBounds {
+                    node_id,
+                    vertex_index: edit.vertex_index,
+                    vertex_count: vert_count,
+                });
+            }
+        }
+
+        let world = self.compute_world_matrix(node_id)?;
+        if world.determinant().abs() <= 1e-8 {
+            return Err(CoreError::NonFiniteValue {
+                field: "sculpt.world_matrix_singular",
+            });
+        }
+        let world_inv = world.inverse();
+
+        // Accumulate 2D mesh-binding deltas (shared baseline for both keyform and rest sculpting)
+        let mut deltas_2d = vec![[0.0f32, 0.0f32]; vert_count];
+        for param2d in self.parameters_2d.values() {
+            let [ex, ey] = self
+                .preview_parameters_2d
+                .get(&param2d.id)
+                .copied()
+                .unwrap_or([param2d.default_x, param2d.default_y]);
+            param2d.accumulate_mesh_deltas_for_node(node_id, ex, ey, &mut deltas_2d)?;
+        }
+
+        if let Some(target_pid) = param_id {
+            let target_param = self
+                .parameters
+                .get(&target_pid)
+                .ok_or(CoreError::UnknownParameter {
+                    param_id: target_pid,
+                })?;
+            if target_param.node_id != node_id {
+                return Err(CoreError::InvalidFormat {
+                    message: format!(
+                        "{target_pid} is bound to {}, not {node_id}",
+                        target_param.node_id
+                    ),
+                });
+            }
+            let effective_val = self.effective_parameter_value(target_pid)?;
+            let (clamped_val, mut next_deltas) = target_param.evaluate_deltas(effective_val)?;
+
+            // Subtract all OTHER 1D parameters + 2D mesh bindings so edited vertices land exactly under cursor
+            let mut other_deltas = deltas_2d;
+            for param in self
+                .parameters
+                .values()
+                .filter(|p| p.node_id == node_id && p.id != target_pid)
+            {
+                let eff = self
+                    .preview_parameters
+                    .get(&param.id)
+                    .copied()
+                    .unwrap_or(param.default_value);
+                let (_, d) = param.evaluate_deltas(eff)?;
+                for (acc, dv) in other_deltas.iter_mut().zip(d.iter()) {
+                    acc[0] += dv[0];
+                    acc[1] += dv[1];
+                }
+            }
+
+            for edit in edits {
+                let local_target = transform_point_2d(world_inv, edit.world_position);
+                let rest = mesh.positions[edit.vertex_index];
+                let other = other_deltas[edit.vertex_index];
+                next_deltas[edit.vertex_index] = [
+                    local_target[0] - rest[0] - other[0],
+                    local_target[1] - rest[1] - other[1],
+                ];
+            }
+
+            let param_mut = self
+                .parameters
+                .get_mut(&target_pid)
+                .ok_or(CoreError::UnknownParameter {
+                    param_id: target_pid,
+                })?;
+            param_mut.upsert_keyform(clamped_val, next_deltas)?;
+        } else {
+            // Sculpt rest mesh positions directly while respecting all active 1D + 2D deltas
+            let mut total_deltas = deltas_2d;
+            for param in self.parameters.values().filter(|p| p.node_id == node_id) {
+                let eff = self
+                    .preview_parameters
+                    .get(&param.id)
+                    .copied()
+                    .unwrap_or(param.default_value);
+                let (_, d) = param.evaluate_deltas(eff)?;
+                for (acc, dv) in total_deltas.iter_mut().zip(d.iter()) {
+                    acc[0] += dv[0];
+                    acc[1] += dv[1];
+                }
+            }
+
+            let mut next_positions = mesh.positions.clone();
+            for edit in edits {
+                let local_target = transform_point_2d(world_inv, edit.world_position);
+                let d = total_deltas[edit.vertex_index];
+                next_positions[edit.vertex_index] = [local_target[0] - d[0], local_target[1] - d[1]];
+            }
+            let validated_mesh = MeshRestData::new(
+                mesh.id,
+                next_positions,
+                mesh.uvs.clone(),
+                mesh.indices.clone(),
+            )?;
+            self.meshes.insert(mesh.id, validated_mesh);
+        }
+
+        self.sculpt_preview = None;
+        Ok(edits.len())
+    }
+
     pub fn texture(&self, id: TextureId) -> Option<&TextureAsset> {
         self.textures.get(&id).map(|arc| arc.as_ref())
     }
@@ -758,6 +1139,41 @@ impl CoreDocument {
 
     pub fn parameter(&self, id: ParamId) -> Option<&Parameter1D> {
         self.parameters.get(&id)
+    }
+
+    pub fn parameter_2d(&self, id: Param2DId) -> Option<&Parameter2D> {
+        self.parameters_2d.get(&id)
+    }
+
+    /// Composes a node's authored local Transform2D with additive 2D parameter rotation/transform
+    /// deformers in deterministic Param2DId order.
+    pub fn compute_effective_local_transform(&self, node_id: NodeId) -> Result<Transform2D, CoreError> {
+        let node = self
+            .nodes
+            .get(&node_id)
+            .ok_or(CoreError::UnknownNode { node_id })?;
+        let mut total_delta = TransformDelta2D::ZERO;
+        for param2d in self.parameters_2d.values() {
+            let [ex, ey] = self
+                .preview_parameters_2d
+                .get(&param2d.id)
+                .copied()
+                .unwrap_or([param2d.default_x, param2d.default_y]);
+            let d = param2d.evaluate_transform_delta_for_node(node_id, ex, ey)?;
+            total_delta = total_delta.add(d);
+        }
+        Ok(Transform2D {
+            translation: [
+                node.transform.translation[0] + total_delta.translation[0],
+                node.transform.translation[1] + total_delta.translation[1],
+            ],
+            rotation: node.transform.rotation + total_delta.rotation,
+            scale: [
+                node.transform.scale[0] + total_delta.scale[0],
+                node.transform.scale[1] + total_delta.scale[1],
+            ],
+            pivot: node.transform.pivot,
+        })
     }
 
     pub fn compute_world_matrix(&self, node_id: NodeId) -> Result<Mat4, CoreError> {
@@ -779,7 +1195,7 @@ impl CoreDocument {
 
         let mut world = Mat4::IDENTITY;
         for id in chain.into_iter().rev() {
-            let local = self.nodes[&id].transform.local_matrix();
+            let local = self.compute_effective_local_transform(id)?.local_matrix();
             world = compose_world_matrix(world, local);
         }
         Ok(world)
@@ -849,7 +1265,7 @@ impl CoreDocument {
                 });
             }
 
-            // Compose additive local-space vertex deltas from all bound 1D parameters in deterministic ParamId order.
+            // Compose additive local-space vertex deltas from all bound 1D and 2D parameters.
             let mut local_positions = mesh.positions.clone();
             for param in self.parameters.values().filter(|p| p.node_id == node.id) {
                 let effective = self
@@ -863,6 +1279,21 @@ impl CoreDocument {
                     pos[1] += delta[1];
                 }
             }
+            if !self.parameters_2d.is_empty() {
+                let mut deltas_2d = vec![[0.0f32, 0.0f32]; local_positions.len()];
+                for param2d in self.parameters_2d.values() {
+                    let [ex, ey] = self
+                        .preview_parameters_2d
+                        .get(&param2d.id)
+                        .copied()
+                        .unwrap_or([param2d.default_x, param2d.default_y]);
+                    param2d.accumulate_mesh_deltas_for_node(node.id, ex, ey, &mut deltas_2d)?;
+                }
+                for (pos, delta) in local_positions.iter_mut().zip(deltas_2d.iter()) {
+                    pos[0] += delta[0];
+                    pos[1] += delta[1];
+                }
+            }
 
             let world = self.compute_world_matrix(node.id)?;
 
@@ -870,8 +1301,15 @@ impl CoreDocument {
             let mut flat_positions: Vec<f32> = Vec::with_capacity(local_positions.len() * 2);
             let mut flat_uvs: Vec<f32> = Vec::with_capacity(mesh.uvs.len() * 2);
 
-            for (pos, uv) in local_positions.iter().zip(mesh.uvs.iter()) {
-                let p = transform_point_2d(world, *pos);
+            for (v_idx, (pos, uv)) in local_positions.iter().zip(mesh.uvs.iter()).enumerate() {
+                let p = match self.sculpt_preview {
+                    Some((preview_nid, preview_idx, world_override))
+                        if preview_nid == node.id && preview_idx == v_idx =>
+                    {
+                        world_override
+                    }
+                    _ => transform_point_2d(world, *pos),
+                };
                 evaluated_points.push(p);
                 flat_positions.push(p[0]);
                 flat_positions.push(p[1]);
@@ -978,6 +1416,7 @@ impl CoreDocument {
             meshes: self.meshes.clone(),
             nodes: self.nodes.clone(),
             parameters: self.parameters.clone(),
+            parameters_2d: self.parameters_2d.clone(),
         }
     }
 
@@ -986,7 +1425,10 @@ impl CoreDocument {
         self.meshes = snapshot.meshes.clone();
         self.nodes = snapshot.nodes.clone();
         self.parameters = snapshot.parameters.clone();
+        self.parameters_2d = snapshot.parameters_2d.clone();
         self.preview_parameters.clear();
+        self.preview_parameters_2d.clear();
+        self.sculpt_preview = None;
     }
 
     fn record_idempotency(&mut self, command_id: String, result: CommandApplyResult) {
@@ -1006,7 +1448,8 @@ impl CoreDocument {
             CoreError::UnknownNode { .. }
             | CoreError::UnknownMesh { .. }
             | CoreError::UnknownTexture { .. }
-            | CoreError::UnknownParameter { .. } => CommandErrorCode::UnknownTarget,
+            | CoreError::UnknownParameter { .. }
+            | CoreError::UnknownParameter2D { .. } => CommandErrorCode::UnknownTarget,
             _ => CommandErrorCode::ValidationError,
         };
         CommandRejection::new(code, err.to_string())
@@ -1143,6 +1586,8 @@ impl CoreDocument {
                 // Capture atomic pre-command snapshot so any error leaves document untouched.
                 let before = self.persisted_snapshot();
                 let before_previews = self.preview_parameters.clone();
+                let before_previews_2d = self.preview_parameters_2d.clone();
+                let before_sculpt = self.sculpt_preview;
                 let before_rev = self.document_revision;
 
                 let summary_res: Result<String, CoreError> = match mutating_payload {
@@ -1342,6 +1787,57 @@ impl CoreDocument {
                             )
                         })
                     }
+                    CommandPayload::SetParameter2DDefault {
+                        param_id,
+                        default_x,
+                        default_y,
+                    } => {
+                        let name = self
+                            .parameters_2d
+                            .get(&param_id)
+                            .map(|p| p.name.clone())
+                            .unwrap_or_else(|| format!("Param2D#{}", param_id.0));
+                        self.set_parameter_2d_default(param_id, default_x, default_y)
+                            .map(|snap| {
+                                format!(
+                                    "Set {name} default to ({:.2}, {:.2})",
+                                    snap.default_x, snap.default_y
+                                )
+                            })
+                    }
+                    CommandPayload::CommitParameter2DDefault { param_id } => {
+                        let name = self
+                            .parameters_2d
+                            .get(&param_id)
+                            .map(|p| p.name.clone())
+                            .unwrap_or_else(|| format!("Param2D#{}", param_id.0));
+                        self.commit_parameter_2d_default(param_id).map(|snap| {
+                            format!(
+                                "Commit {name} default to ({:.2}, {:.2})",
+                                snap.default_x, snap.default_y
+                            )
+                        })
+                    }
+                    CommandPayload::SculptMeshVertices {
+                        node_id,
+                        param_id,
+                        edits,
+                    } => {
+                        let node_name = self
+                            .nodes
+                            .get(&node_id)
+                            .map(|n| n.name.clone())
+                            .unwrap_or_else(|| format!("Node#{}", node_id.0));
+                        let target_desc = param_id
+                            .and_then(|pid| self.parameters.get(&pid).map(|p| p.name.clone()))
+                            .map(|pname| format!("keyform ({pname})"))
+                            .unwrap_or_else(|| "rest mesh".to_string());
+                        self.sculpt_mesh_vertices(node_id, param_id, &edits)
+                            .map(|count| {
+                                self.document_revision = self.document_revision.saturating_add(1);
+                                format!("Sculpt {count}v on {node_name} {target_desc}")
+                            })
+                    }
                     CommandPayload::Undo | CommandPayload::Redo => unreachable!(),
                 };
 
@@ -1353,7 +1849,10 @@ impl CoreDocument {
                         self.meshes = before.meshes;
                         self.nodes = before.nodes;
                         self.parameters = before.parameters;
+                        self.parameters_2d = before.parameters_2d;
                         self.preview_parameters = before_previews;
+                        self.preview_parameters_2d = before_previews_2d;
+                        self.sculpt_preview = before_sculpt;
                         self.document_revision = before_rev;
                         return Err(Self::map_core_error(core_err));
                     }

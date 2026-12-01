@@ -45,6 +45,9 @@ export interface OverlayOptions {
   vertexColorHex: string;
   /** When set, draws wireframe/vertex overlays only for the selected part so multi-part rigs stay crisp. */
   selectedNodeId?: number | null;
+  /** Optional hovered or actively dragged vertex index on the selected part for direct sculpting. */
+  activeVertexIndex?: number | null;
+  activeVertexColorHex?: string;
 }
 
 export interface RendererDiagnostics {
@@ -244,6 +247,7 @@ export class BabylonDrawListRenderer {
   private overlayMeshes: Mesh[] = [];
   private readonly wireframeOverlayMat: ShaderMaterial;
   private readonly vertexOverlayMat: ShaderMaterial;
+  private readonly activeVertexOverlayMat: ShaderMaterial;
 
   private readonly useFloat32Texture: boolean;
   private readonly fboTextureType: number;
@@ -434,6 +438,22 @@ export class BabylonDrawListRenderer {
     this.vertexOverlayMat.depthFunction = Constants.ALWAYS;
     this.vertexOverlayMat.alphaMode = Constants.ALPHA_PREMULTIPLIED_PORTERDUFF;
     this.vertexOverlayMat.onCompiled = () => this.requestRender();
+
+    this.activeVertexOverlayMat = new ShaderMaterial(
+      'hayat-active-vertex-overlay-mat',
+      this.scene,
+      { vertex: 'hayatOverlay', fragment: 'hayatOverlay' },
+      {
+        attributes: ['position'],
+        uniforms: ['worldViewProjection', 'uColor', 'uOpacity'],
+        needAlphaBlending: true,
+      }
+    );
+    this.activeVertexOverlayMat.backFaceCulling = false;
+    this.activeVertexOverlayMat.disableDepthWrite = true;
+    this.activeVertexOverlayMat.depthFunction = Constants.ALWAYS;
+    this.activeVertexOverlayMat.alphaMode = Constants.ALPHA_PREMULTIPLIED_PORTERDUFF;
+    this.activeVertexOverlayMat.onCompiled = () => this.requestRender();
 
     this.updateOrthoFrustum();
   }
@@ -818,24 +838,43 @@ export class BabylonDrawListRenderer {
     if (this.overlay.showVertices) {
       const vtxPositions: number[] = [];
       const vtxIndices: number[] = [];
+      const activePositions: number[] = [];
+      const activeIndices: number[] = [];
       let baseVtx = 0;
+      let baseActive = 0;
       const handleSize = this.viewHalfHeight * 0.011;
+      const activeHandleSize = this.viewHalfHeight * 0.02;
+      const activeIdx = this.overlay.activeVertexIndex ?? null;
 
       for (const item of overlayItems) {
         for (let v = 0; v < item.vertexCount; v++) {
           const vx = item.positions[v * 2];
           const vy = item.positions[v * 2 + 1];
-          vtxPositions.push(
-            vx - handleSize, vy - handleSize, 0.2,
-            vx + handleSize, vy - handleSize, 0.2,
-            vx + handleSize, vy + handleSize, 0.2,
-            vx - handleSize, vy + handleSize, 0.2
-          );
-          vtxIndices.push(
-            baseVtx, baseVtx + 1, baseVtx + 2,
-            baseVtx, baseVtx + 2, baseVtx + 3
-          );
-          baseVtx += 4;
+          if (activeIdx !== null && v === activeIdx) {
+            activePositions.push(
+              vx - activeHandleSize, vy - activeHandleSize, 0.25,
+              vx + activeHandleSize, vy - activeHandleSize, 0.25,
+              vx + activeHandleSize, vy + activeHandleSize, 0.25,
+              vx - activeHandleSize, vy + activeHandleSize, 0.25
+            );
+            activeIndices.push(
+              baseActive, baseActive + 1, baseActive + 2,
+              baseActive, baseActive + 2, baseActive + 3
+            );
+            baseActive += 4;
+          } else {
+            vtxPositions.push(
+              vx - handleSize, vy - handleSize, 0.2,
+              vx + handleSize, vy - handleSize, 0.2,
+              vx + handleSize, vy + handleSize, 0.2,
+              vx - handleSize, vy + handleSize, 0.2
+            );
+            vtxIndices.push(
+              baseVtx, baseVtx + 1, baseVtx + 2,
+              baseVtx, baseVtx + 2, baseVtx + 3
+            );
+            baseVtx += 4;
+          }
         }
       }
 
@@ -853,6 +892,23 @@ export class BabylonDrawListRenderer {
         markersMesh.renderingGroupId = 1;
         markersMesh.alwaysSelectAsActiveMesh = true;
         this.overlayMeshes.push(markersMesh);
+      }
+
+      if (activeIndices.length > 0) {
+        const [ar, ag, ab] = hexToRgbTuple(this.overlay.activeVertexColorHex ?? '#FF6B78');
+        this.activeVertexOverlayMat.setColor3('uColor', new Color3(ar, ag, ab));
+        this.activeVertexOverlayMat.setFloat('uOpacity', 1.0);
+
+        const activeMesh = new Mesh('hayat-active-vertex-overlay', this.scene);
+        const vd = new VertexData();
+        vd.positions = activePositions;
+        vd.indices = activeIndices;
+        vd.applyToMesh(activeMesh);
+        activeMesh.material = this.activeVertexOverlayMat;
+        activeMesh.layerMask = PRESENT_LAYER_MASK;
+        activeMesh.renderingGroupId = 1;
+        activeMesh.alwaysSelectAsActiveMesh = true;
+        this.overlayMeshes.push(activeMesh);
       }
     }
   }
@@ -879,6 +935,47 @@ export class BabylonDrawListRenderer {
     const x = Math.min(width - 1, Math.max(0, Math.floor(u * width)));
     const y = Math.min(height - 1, Math.max(0, Math.floor((1 - vFromBottom) * height)));
     return { x, y };
+  }
+
+  /**
+   * Inverse of `worldToCanvasPixel`: unprojects top-left render pixel coordinates
+   * into canonical Y-up world coordinates using the orthographic camera frustum.
+   */
+  canvasPixelToWorld(pixelX: number, pixelY: number): { x: number; y: number } | null {
+    const width = this.engine.getRenderWidth();
+    const height = this.engine.getRenderHeight();
+    if (width <= 0 || height <= 0) return null;
+    const left = this.artworkCamera.orthoLeft ?? -1;
+    const right = this.artworkCamera.orthoRight ?? 1;
+    const bottom = this.artworkCamera.orthoBottom ?? -1;
+    const top = this.artworkCamera.orthoTop ?? 1;
+
+    const u = pixelX / width;
+    const vFromBottom = 1 - pixelY / height;
+    return {
+      x: left + u * (right - left),
+      y: bottom + vFromBottom * (top - bottom),
+    };
+  }
+
+  /**
+   * Unprojects CSS canvas-local pointer offsets (`clientX - rect.left`, `clientY - rect.top`)
+   * into canonical Y-up world coordinates independently of display pixel density.
+   */
+  canvasOffsetToWorld(offsetX: number, offsetY: number): { x: number; y: number } | null {
+    const rect = this.canvas.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return null;
+    const left = this.artworkCamera.orthoLeft ?? -1;
+    const right = this.artworkCamera.orthoRight ?? 1;
+    const bottom = this.artworkCamera.orthoBottom ?? -1;
+    const top = this.artworkCamera.orthoTop ?? 1;
+
+    const u = offsetX / rect.width;
+    const vFromBottom = 1 - offsetY / rect.height;
+    return {
+      x: left + u * (right - left),
+      y: bottom + vFromBottom * (top - bottom),
+    };
   }
 
   /**
@@ -960,6 +1057,7 @@ export class BabylonDrawListRenderer {
     for (const m of this.overlayMeshes) m.dispose();
     this.wireframeOverlayMat.dispose();
     this.vertexOverlayMat.dispose();
+    this.activeVertexOverlayMat.dispose();
     this.clearTextures();
     this.presentQuad.dispose();
     this.presentMaterial.dispose();

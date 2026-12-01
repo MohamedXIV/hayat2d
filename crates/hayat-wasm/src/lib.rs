@@ -1,7 +1,7 @@
 use hayat_core::{
     build_sample_psd_bytes, fixtures, CommandApplyResult, CommandEnvelope, CommandRejection,
-    CoreDocument, DrawList, MeshId, MeshRestData, NodeId, ParamId, PsdImportReport, TextureId,
-    Transform2D,
+    CoreDocument, DrawList, MeshId, MeshRestData, NodeId, Param2DId, ParamId, PsdImportReport,
+    TextureId, Transform2D,
 };
 use serde::Serialize;
 use wasm_bindgen::prelude::*;
@@ -133,6 +133,12 @@ impl HayatWasmEngine {
     /// Returns JSON array of ParameterSnapshot entries for all 1D parameters in the document.
     pub fn parameters_json(&self) -> Result<String, JsValue> {
         let snapshots = self.document.parameter_snapshots();
+        serde_json::to_string(&snapshots).map_err(|err| JsValue::from_str(&err.to_string()))
+    }
+
+    /// Returns JSON array of Parameter2DSnapshot entries for all 2D parameters in the document.
+    pub fn parameters_2d_json(&self) -> Result<String, JsValue> {
+        let snapshots = self.document.parameter_2d_snapshots();
         serde_json::to_string(&snapshots).map_err(|err| JsValue::from_str(&err.to_string()))
     }
 
@@ -306,6 +312,70 @@ impl HayatWasmEngine {
             .map_err(|err| JsValue::from_str(&err.to_string()))?;
         self.evaluate()?;
         serde_json::to_string(&snap).map_err(|err| JsValue::from_str(&err.to_string()))
+    }
+
+    /// Sets a transient runtime preview (x, y) for a 2D parameter and re-evaluates the DrawList.
+    pub fn set_parameter_2d_preview(
+        &mut self,
+        param_id: u32,
+        x: f32,
+        y: f32,
+    ) -> Result<String, JsValue> {
+        let snap = self
+            .document
+            .set_parameter_2d_preview(Param2DId(param_id as u64), x, y)
+            .map_err(|err| JsValue::from_str(&err.to_string()))?;
+        self.evaluate()?;
+        serde_json::to_string(&snap).map_err(|err| JsValue::from_str(&err.to_string()))
+    }
+
+    /// Discards the transient runtime preview for a 2D parameter, restoring persisted defaults.
+    pub fn discard_parameter_2d_preview(&mut self, param_id: u32) -> Result<String, JsValue> {
+        let snap = self
+            .document
+            .discard_parameter_2d_preview(Param2DId(param_id as u64))
+            .map_err(|err| JsValue::from_str(&err.to_string()))?;
+        self.evaluate()?;
+        serde_json::to_string(&snap).map_err(|err| JsValue::from_str(&err.to_string()))
+    }
+
+    /// Picks the closest evaluated mesh vertex on `node_id` within `max_world_dist` of `(world_x, world_y)`.
+    pub fn pick_vertex_at_world(
+        &self,
+        node_id: u32,
+        world_x: f32,
+        world_y: f32,
+        max_world_dist: f32,
+    ) -> Result<Option<u32>, JsValue> {
+        let picked = self
+            .document
+            .pick_vertex_at_world(NodeId(node_id as u64), [world_x, world_y], max_world_dist)
+            .map_err(|err| JsValue::from_str(&err.to_string()))?;
+        Ok(picked.map(|idx| idx as u32))
+    }
+
+    /// Sets a live world-space drag preview for a single mesh vertex without bumping revision.
+    pub fn set_sculpt_preview_vertex(
+        &mut self,
+        node_id: u32,
+        vertex_index: u32,
+        world_x: f32,
+        world_y: f32,
+    ) -> Result<(), JsValue> {
+        self.document
+            .set_sculpt_preview_vertex(
+                NodeId(node_id as u64),
+                vertex_index as usize,
+                [world_x, world_y],
+            )
+            .map_err(|err| JsValue::from_str(&err.to_string()))?;
+        self.evaluate()
+    }
+
+    /// Clears any active transient vertex drag preview and re-evaluates the DrawList.
+    pub fn clear_sculpt_preview(&mut self) -> Result<(), JsValue> {
+        self.document.clear_sculpt_preview();
+        self.evaluate()
     }
 
     /// Validates a candidate custom mesh through hayat-core without JS math duplication.

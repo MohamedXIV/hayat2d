@@ -27,6 +27,31 @@ export interface ParameterSnapshot {
   matchedKeyformIndex: number | null;
 }
 
+export interface Parameter2DSnapshot {
+  paramId: number;
+  name: string;
+  xName: string;
+  yName: string;
+  minX: number;
+  maxX: number;
+  minY: number;
+  maxY: number;
+  defaultX: number;
+  defaultY: number;
+  effectiveX: number;
+  effectiveY: number;
+  isPreviewActive: boolean;
+  documentRevision: number;
+  xKnots: number[];
+  yKnots: number[];
+  boundNodeIds: number[];
+}
+
+export interface VertexSculptEdit {
+  vertex_index: number;
+  world_position: [number, number];
+}
+
 export interface CoordinateConventions {
   version: string;
   coordinate_space: string;
@@ -136,6 +161,22 @@ export type CommandPayload =
       padding_px?: number;
     }
   | {
+      type: 'set_parameter_2d_default';
+      param_id: number;
+      default_x: number;
+      default_y: number;
+    }
+  | {
+      type: 'commit_parameter_2d_default';
+      param_id: number;
+    }
+  | {
+      type: 'sculpt_mesh_vertices';
+      node_id: number;
+      param_id: number | null;
+      edits: VertexSculptEdit[];
+    }
+  | {
       type: 'undo';
     }
   | {
@@ -225,6 +266,7 @@ export interface SceneInspectionSnapshot {
   documentRevision: number;
   nodes: SceneNodeSummary[];
   parameters: ParameterSnapshot[];
+  parameters2D: Parameter2DSnapshot[];
   history: HistoryStateSnapshot;
 }
 

@@ -15,6 +15,7 @@
 | **Slice 03 — First Agent Edit** | `#22`, `#23`, `#24` | Verified Locally | Open (pending PR merge) | `cargo test`, `@hayat2d/sdk`, `@hayat2d/renderer-babylon`, `@hayat2d/mcp` (incl. real stdio transport), live Playwright + MCP E2E & DCC Studio (`docs/HANDOFF_S03.md`) |
 | **Slice 04 — First Puppet** | Epic `#3`, `#4`, `#6`, `#7`, `#8` (S04) | Verified Locally | Pending GitHub issue creation / PR merge | `cargo test` 14/14, `@hayat2d/sdk` 8/8, `@hayat2d/renderer-babylon` 4/4, `@hayat2d/mcp` 4/4, `localAutosave` 3/3, 6-part Living Coral Puppet hierarchy + `.hayat` v1 save/load + IndexedDB autosave recovery verified in Playwright (`docs/HANDOFF_S04.md`) |
 | **Slice 05 — Art Import & Auto-Meshing** | Epic `#9`, `#3`, `#5`, `#7`, `#8` (S05) | Verified Locally | Pending GitHub issue creation / PR merge | `cargo test` 16/16, `@hayat2d/sdk` 9/9, `@hayat2d/renderer-babylon` 4/4, `@hayat2d/mcp` 5/5, `localAutosave` 3/3, binary PackBits RLE `8BPS` PSD import + explicit compatibility loss report + PNG layer import + Rust alpha-contour auto-mesher + undo verified in Playwright Dark & Light themes (`docs/HANDOFF_S05.md`) |
+| **Slice 06 — 2D Parameters, Deformers & Vertex Sculpting** | Epic `#10`, `#3`, `#4`, `#5`, `#6`, `#7`, `#8` (S06) | Verified Locally | Pending GitHub issue creation / PR merge | `cargo test` 18/18, `@hayat2d/sdk` 10/10, `@hayat2d/renderer-babylon` 4/4, `@hayat2d/mcp` 6/6, `localAutosave` 3/3, bilinear 2D `Head Angle XY` pad (2.5D head/eyes parallax + hair warp), direct canvas vertex sculpting (keyform + CCW-validated rest mesh) & undo verified in Playwright Dark & Light themes (`docs/HANDOFF_S06.md`) |
 
 ---
 
@@ -23,22 +24,22 @@
 | Issue | Title | Local Status | GitHub Status | Notes |
 | :--- | :--- | :--- | :--- | :--- |
 | `#2` | Master Implementation Plan | Active | Open | Top-level vertical-slice handoff tracker |
-| `#3` | [Epic] Canonical Core Engine & Math Foundation | In Progress | Open | S01–S05 core math, multi-part scene graph, cycle rejection, visibility/opacity inheritance, 1D params, alpha-contour auto-mesher & canonical commands verified |
-| `#4` | [Epic] Native Document Model & Persistence | In Progress | Open | S04–S05 native `.hayat` v1 format (`HAYAT2D_PROJECT`), stable IDs, mesh/layer undo snapshots, corrupt-file recovery, and IndexedDB local autosave verified |
-| `#5` | [Epic] AI-Native Agent Surface & Local MCP | In Progress | Open | S03–S05 local `@hayat2d/mcp` preserves exact 4-tool surface while adding `auto_mesh_node`, parameters & multi-part hierarchy commands over authorized Studio bridge |
-| `#6` | [Epic] WebGL2 / WebGPU Renderer & Viewport | In Progress | Open | Orthographic WebGL2 Babylon.js renderer with index-topology & UV refresh on auto-mesh, selected-part overlay scoping, refined vertex handles & pan/zoom |
-| `#7` | [Epic] Studio Workspace & Living Coral UI | In Progress | Open | Docked DCC workspace with `.psd`/`.png` Import, Sample PSD demo, `+ PNG` part import, Inspector Alpha-Contour Auto-Mesh controls, dismissible PSD Loss Report, and Light/Dark themes |
-| `#8` | [Epic] Undo/Redo & Collaborative Semantics | In Progress | Open | Bounded undo/redo (including regenerated meshes, imported layers & `Arc<TextureAsset>` replacements), idempotency cache & `RevisionConflict` verified in Rust |
-| `#9` | [Epic] PSD / Art Import & Auto-Meshing | In Progress | Open | S05 pure-Rust zero-dependency binary `8BPS` PSD v1 parser (Raw + PackBits RLE, 8-bit RGB/RGBA, explicit loss reports), PNG part import & alpha-contour auto-mesher verified locally |
-| `#10` | [Epic] Deformers, Physics & Rigging Graph | Planned | Open | Next major slice candidate (Slice 06) |
-| `#11` | [Epic] Testing, Conformance & Reliability | In Progress | Open | Automated Rust (16), SDK (9), Renderer (4), MCP (5), Studio Autosave (3), and Playwright WebGL2 E2E suites passing |
+| `#3` | [Epic] Canonical Core Engine & Math Foundation | In Progress | Open | S01–S06 core math, multi-part scene graph, cycle rejection, 1D & 2D bilinear parameters, transform/rotation deformers, alpha-contour auto-mesher, inverse-matrix vertex sculpting & canonical commands verified |
+| `#4` | [Epic] Native Document Model & Persistence | In Progress | Open | S04–S06 native `.hayat` v1 format (`HAYAT2D_PROJECT`) with backward-compatible `parameters_2d`, stable IDs, mesh/layer undo snapshots, corrupt-file recovery, and IndexedDB autosave verified |
+| `#5` | [Epic] AI-Native Agent Surface & Local MCP | In Progress | Open | S03–S06 local `@hayat2d/mcp` preserves exact 4-tool surface while adding `set_parameter_2d_default`, `sculpt_mesh_vertices`, `auto_mesh_node`, parameters & multi-part hierarchy commands over authorized Studio bridge |
+| `#6` | [Epic] WebGL2 / WebGPU Renderer & Viewport | In Progress | Open | Orthographic WebGL2 Babylon.js renderer with `canvasPixelToWorld`/`canvasOffsetToWorld` unprojection, highlighted active sculpt vertex handle, index-topology & UV refresh on auto-mesh, selected-part overlays & pan/zoom |
+| `#7` | [Epic] Studio Workspace & Living Coral UI | In Progress | Open | Docked DCC workspace with interactive 2D Bilinear Rigging Pad (`Head Angle XY`), Sculpt Vertices (`S`) canvas tool, `.psd`/`.png` Import, Inspector Auto-Mesh controls, and Light/Dark themes |
+| `#8` | [Epic] Undo/Redo & Collaborative Semantics | In Progress | Open | Bounded undo/redo (including 2D parameter defaults, sculpted keyforms/rest meshes, regenerated meshes, imported layers & `Arc<TextureAsset>` replacements), idempotency cache & `RevisionConflict` verified in Rust |
+| `#9` | [Epic] PSD / Art Import & Auto-Meshing | In Progress | Open | S05–S06 pure-Rust binary `8BPS` PSD v1 parser (Raw + PackBits RLE, explicit loss reports), PNG part import & alpha-contour auto-mesher with 1D + 2D mesh-binding UV remapping verified locally |
+| `#10` | [Epic] Deformers, Physics & Rigging Graph | In Progress | Open | S06 2D bilinear parameters, simultaneous transform/rotation + mesh deformers, and direct canvas vertex sculpting verified locally; physics/spring dynamics & full deformer graph planned next |
+| `#11` | [Epic] Testing, Conformance & Reliability | In Progress | Open | Automated Rust (18), SDK (10), Renderer (4), MCP (6), Studio Autosave (3), and Playwright WebGL2 E2E suites passing |
 | `#12` | [Epic] Export, Runtime & Compatibility Adapters | Planned | Open | Future slice |
 | `#13` | [Epic] Security, Local-First & Access Boundaries | In Progress | Open | Local-first IndexedDB persistence, bounded PSD/PNG decoding, ephemeral Bearer MCP tokens, zero shell/fs MCP tools |
-| `#14` | [Epic] Documentation, Community & Release | In Progress | Open | Handoffs S01–S05 and Progress Tracker updated |
+| `#14` | [Epic] Documentation, Community & Release | In Progress | Open | Handoffs S01–S06 and Progress Tracker updated |
 
 ---
 
-## Vertical Slice Task Ledger (`#15` – S05)
+## Vertical Slice Task Ledger (`#15` – S06)
 
 | Issue | Slice | Title | Depends On | Local Status | GitHub Status | Ready to Close After Merge? |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -58,6 +59,9 @@
 | `S05-A` | S05 | Pure-Rust alpha-contour auto-mesher with UV-preserving parameter delta remapping & atomic mesh undo (`hayat-core`) | `S04-A` | Verified | Local (pending issue) | Yes (once opened & merged) |
 | `S05-B` | S05 | Pure-Rust binary Adobe PSD v1 (`8BPS`) parser (Raw + PackBits RLE) with explicit compatibility loss reports & PNG part import (`hayat-core`, `hayat-wasm`, `@hayat2d/sdk`, `@hayat2d/mcp`) | `S05-A` | Verified | Local (pending issue) | Yes (once opened & merged) |
 | `S05-C` | S05 | Studio `.psd`/`.png` Import, built-in Sample PSD demo, `+ PNG` layer append, Inspector Auto-Mesh controls & dismissible PSD Loss Report | `S05-B` | Verified | Local (pending issue) | Yes (once opened & merged) |
+| `S06-A` | S06 | Pure-Rust 2D bilinear parameter engine (`Parameter2D`), multi-part transform/rotation + mesh deformers, UV auto-mesh remapping & backward-compatible `.hayat` v1 persistence (`hayat-core`) | `S05-A` | Verified | Local (pending issue) | Yes (once opened & merged) |
+| `S06-B` | S06 | Pure-Rust direct canvas vertex picking, transient sculpt preview & canonical inverse-matrix `SculptMeshVertices` (keyform + CCW-validated rest mesh) across WASM, SDK, Renderer & 4-tool MCP | `S06-A` | Verified | Local (pending issue) | Yes (once opened & merged) |
+| `S06-C` | S06 | Studio interactive 2D Bilinear Rigging Pad (`Head Angle XY`), Sculpt Vertices (`S`) direct canvas drag tool with active vertex highlight & Light/Dark Playwright verification | `S06-B` | Verified | Local (pending issue) | Yes (once opened & merged) |
 
 ---
 
@@ -67,5 +71,5 @@ After pushing the verified branch and merging its PR into `main`:
 1. Close `#15`, `#16`, `#17`, `#18` (Slice 01).
 2. Close `#19`, `#20`, `#21` (Slice 02).
 3. Close `#22`, `#23`, `#24` (Slice 03).
-4. Record or close Slice 04 & Slice 05 tracking issues if created on GitHub.
+4. Record or close Slice 04, Slice 05 & Slice 06 tracking issues if created on GitHub.
 5. Keep `#2` and Epics `#3`–`#14` open until all remaining slices are completed.

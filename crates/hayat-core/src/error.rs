@@ -1,4 +1,4 @@
-use crate::ids::{MeshId, NodeId, ParamId, TextureId};
+use crate::ids::{MeshId, NodeId, Param2DId, ParamId, TextureId};
 use std::fmt;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -32,6 +32,9 @@ pub enum CoreError {
     UnsupportedFormatVersion { version: u32, expected: u32 },
     InvalidFormat { message: String },
     InvalidPsd { message: String },
+    UnknownParameter2D { param_id: Param2DId },
+    InvalidParameter2D { param_id: Param2DId, message: String },
+    VertexIndexOutOfBounds { node_id: NodeId, vertex_index: usize, vertex_count: usize },
 }
 
 impl fmt::Display for CoreError {
@@ -122,6 +125,22 @@ impl fmt::Display for CoreError {
             }
             Self::InvalidPsd { message } => {
                 write!(f, "invalid PSD document: {message}")
+            }
+            Self::UnknownParameter2D { param_id } => {
+                write!(f, "referenced {param_id} does not exist")
+            }
+            Self::InvalidParameter2D { param_id, message } => {
+                write!(f, "{param_id} is invalid: {message}")
+            }
+            Self::VertexIndexOutOfBounds {
+                node_id,
+                vertex_index,
+                vertex_count,
+            } => {
+                write!(
+                    f,
+                    "{node_id} vertex index {vertex_index} is out of bounds for {vertex_count} vertices"
+                )
             }
         }
     }

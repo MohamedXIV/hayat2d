@@ -442,6 +442,28 @@ export class HayatWasmEngine {
         return HayatWasmEngine.__wrap(ret[0]);
     }
     /**
+     * Returns JSON array of Parameter2DSnapshot entries for all 2D parameters in the document.
+     * @returns {string}
+     */
+    parameters_2d_json() {
+        let deferred2_0;
+        let deferred2_1;
+        try {
+            const ret = wasm.hayatwasmengine_parameters_2d_json(this.__wbg_ptr);
+            var ptr1 = ret[0];
+            var len1 = ret[1];
+            if (ret[3]) {
+                ptr1 = 0; len1 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred2_0 = ptr1;
+            deferred2_1 = len1;
+            return getStringFromWasm0(ptr1, len1);
+        } finally {
+            wasm.__wbindgen_free(deferred2_0, deferred2_1, 1);
+        }
+    }
+    /**
      * Updates a node's canonical 2D transform (radians CCW, column-vector T*R*S).
      * @param {number} node_id
      * @param {number} tx
@@ -478,6 +500,30 @@ export class HayatWasmEngine {
         } finally {
             wasm.__wbindgen_free(deferred2_0, deferred2_1, 1);
         }
+    }
+    /**
+     * Clears any active transient vertex drag preview and re-evaluates the DrawList.
+     */
+    clear_sculpt_preview() {
+        const ret = wasm.hayatwasmengine_clear_sculpt_preview(this.__wbg_ptr);
+        if (ret[1]) {
+            throw takeFromExternrefTable0(ret[0]);
+        }
+    }
+    /**
+     * Picks the closest evaluated mesh vertex on `node_id` within `max_world_dist` of `(world_x, world_y)`.
+     * @param {number} node_id
+     * @param {number} world_x
+     * @param {number} world_y
+     * @param {number} max_world_dist
+     * @returns {number | undefined}
+     */
+    pick_vertex_at_world(node_id, world_x, world_y, max_world_dist) {
+        const ret = wasm.hayatwasmengine_pick_vertex_at_world(this.__wbg_ptr, node_id, world_x, world_y, max_world_dist);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return ret[0] === 0x100000001 ? undefined : ret[0];
     }
     /**
      * Sets a transient runtime preview value for a 1D parameter and re-evaluates the DrawList.
@@ -617,6 +663,31 @@ export class HayatWasmEngine {
         return v1;
     }
     /**
+     * Sets a transient runtime preview (x, y) for a 2D parameter and re-evaluates the DrawList.
+     * @param {number} param_id
+     * @param {number} x
+     * @param {number} y
+     * @returns {string}
+     */
+    set_parameter_2d_preview(param_id, x, y) {
+        let deferred2_0;
+        let deferred2_1;
+        try {
+            const ret = wasm.hayatwasmengine_set_parameter_2d_preview(this.__wbg_ptr, param_id, x, y);
+            var ptr1 = ret[0];
+            var len1 = ret[1];
+            if (ret[3]) {
+                ptr1 = 0; len1 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred2_0 = ptr1;
+            deferred2_1 = len1;
+            return getStringFromWasm0(ptr1, len1);
+        } finally {
+            wasm.__wbindgen_free(deferred2_0, deferred2_1, 1);
+        }
+    }
+    /**
      * Discards the transient preview for a 1D parameter, reverting to its persisted default.
      * @param {number} param_id
      * @returns {string}
@@ -640,6 +711,19 @@ export class HayatWasmEngine {
         }
     }
     /**
+     * Sets a live world-space drag preview for a single mesh vertex without bumping revision.
+     * @param {number} node_id
+     * @param {number} vertex_index
+     * @param {number} world_x
+     * @param {number} world_y
+     */
+    set_sculpt_preview_vertex(node_id, vertex_index, world_x, world_y) {
+        const ret = wasm.hayatwasmengine_set_sculpt_preview_vertex(this.__wbg_ptr, node_id, vertex_index, world_x, world_y);
+        if (ret[1]) {
+            throw takeFromExternrefTable0(ret[0]);
+        }
+    }
+    /**
      * Copied Float32Array of column-major 4x4 world matrix.
      * @param {number} index
      * @returns {Float32Array}
@@ -652,6 +736,29 @@ export class HayatWasmEngine {
         var v1 = getArrayF32FromWasm0(ret[0], ret[1]).slice();
         wasm.__wbindgen_free(ret[0], ret[1] * 4, 4);
         return v1;
+    }
+    /**
+     * Discards the transient runtime preview for a 2D parameter, restoring persisted defaults.
+     * @param {number} param_id
+     * @returns {string}
+     */
+    discard_parameter_2d_preview(param_id) {
+        let deferred2_0;
+        let deferred2_1;
+        try {
+            const ret = wasm.hayatwasmengine_discard_parameter_2d_preview(this.__wbg_ptr, param_id);
+            var ptr1 = ret[0];
+            var len1 = ret[1];
+            if (ret[3]) {
+                ptr1 = 0; len1 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred2_0 = ptr1;
+            deferred2_1 = len1;
+            return getStringFromWasm0(ptr1, len1);
+        } finally {
+            wasm.__wbindgen_free(deferred2_0, deferred2_1, 1);
+        }
     }
     /**
      * Applies an atomic, undoable `ReplaceTexture` command passing RGBA pixels as a Uint8Array

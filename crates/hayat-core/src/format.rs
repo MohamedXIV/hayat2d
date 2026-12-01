@@ -2,6 +2,7 @@ use crate::error::CoreError;
 use crate::ids::{MeshId, NodeId, ParamId, TextureId};
 use crate::mesh::MeshRestData;
 use crate::param::Parameter1D;
+use crate::param2d::Parameter2D;
 use crate::scene::{CoreDocument, SceneNode, TextureAsset, MAX_TEXTURE_DIMENSION};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
@@ -29,6 +30,8 @@ pub struct HayatProjectFileV1 {
     pub meshes: Vec<MeshRestData>,
     pub nodes: Vec<SceneNode>,
     pub parameters: Vec<Parameter1D>,
+    #[serde(default)]
+    pub parameters_2d: Vec<Parameter2D>,
 }
 
 const B64_TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -146,6 +149,7 @@ impl CoreDocument {
         let meshes = self.meshes_iter().cloned().collect();
         let nodes = self.nodes_iter().cloned().collect();
         let parameters = self.parameters_iter().cloned().collect();
+        let parameters_2d = self.parameters_2d_iter().cloned().collect();
 
         HayatProjectFileV1 {
             magic: HAYAT_FORMAT_MAGIC.to_string(),
@@ -156,6 +160,7 @@ impl CoreDocument {
             meshes,
             nodes,
             parameters,
+            parameters_2d,
         }
     }
 
@@ -289,6 +294,11 @@ impl CoreDocument {
         // 4. Parameters (validated bounds, keyforms, and target mesh vertex counts)
         for param in file.parameters {
             doc.add_parameter(param)?;
+        }
+
+        // 5. 2D Parameters & transform/mesh deformer bindings (backward-compatible default empty)
+        for param2d in file.parameters_2d {
+            doc.add_parameter_2d(param2d)?;
         }
 
         // Final evaluation sanity check

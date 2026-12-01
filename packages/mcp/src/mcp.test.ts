@@ -286,4 +286,77 @@ test('Slice 05: MCP agent triggers auto_mesh_node cleanly via 4-tool surface and
   }
 });
 
+test('Slice 06: MCP agent drives 2D Head Angle XY and direct vertex sculpting via exact 4-tool surface + undo', async () => {
+  const engine = await HayatEngine.createFixture('coral-puppet');
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  const target = new DirectWasmTarget(engine, {
+    expectedToken: 's06-token',
+    providedToken: 's06-token',
+  });
+  const server = createHayatMcpServer(target, { agentLabel: 'Sculpt MCP Agent' });
+  const client = new Client({ name: 's06-mcp-client', version: '0.1.0' });
+
+  try {
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+
+    const listed = await client.listTools();
+    assert.equal(listed.tools.length, 4);
+
+    // 1. Inspect shows parameters2D
+    const inspected = parseToolJson(
+      await client.callTool({ name: 'inspect_scene', arguments: {} })
+    );
+    assert.equal(inspected.snapshot.parameters2D.length, 1);
+    assert.equal(inspected.snapshot.parameters2D[0].name, 'Head Angle XY');
+
+    // 2. Drive 2D parameter Head Angle XY via apply_parameter_command
+    const set2dRes = await client.callTool({
+      name: 'apply_parameter_command',
+      arguments: {
+        action: 'set_parameter_2d_default',
+        command_id: 'mcp-2d-head-1',
+        base_revision: 1,
+        param_id: 1,
+        default_x: 0.6,
+        default_y: -0.4,
+      },
+    });
+    assert.notEqual(set2dRes.isError, true);
+    assert.ok(Math.abs(engine.getParameters2D()[0].defaultX - 0.6) < 1e-4);
+    assert.ok(Math.abs(engine.getParameters2D()[0].defaultY + 0.4) < 1e-4);
+
+    // 3. Sculpt a rest vertex on Left Arm (node 2) via apply_parameter_command
+    const arm0 = engine.getDrawList().items.find((i) => i.nodeId === 2)!;
+    const targetPos: [number, number] = [arm0.positions[0] - 0.05, arm0.positions[1] - 0.04];
+    const sculptRes = await client.callTool({
+      name: 'apply_parameter_command',
+      arguments: {
+        action: 'sculpt_mesh_vertices',
+        command_id: 'mcp-sculpt-arm-1',
+        base_revision: 2,
+        node_id: 2,
+        param_id: null,
+        edits: [{ vertex_index: 0, world_position: targetPos }],
+      },
+    });
+    assert.notEqual(sculptRes.isError, true);
+    const arm1 = engine.getDrawList().items.find((i) => i.nodeId === 2)!;
+    assert.ok(Math.abs(arm1.positions[0] - targetPos[0]) < 1e-4);
+
+    // 4. Undo sculpt cleanly
+    const undoRes = await client.callTool({
+      name: 'undo_command',
+      arguments: { command_id: 'mcp-undo-sculpt', base_revision: 3 },
+    });
+    assert.notEqual(undoRes.isError, true);
+    const armRestored = engine.getDrawList().items.find((i) => i.nodeId === 2)!;
+    assert.ok(Math.abs(armRestored.positions[0] - arm0.positions[0]) < 1e-4);
+  } finally {
+    await client.close();
+    await server.close();
+    engine.dispose();
+  }
+});
+
+
 

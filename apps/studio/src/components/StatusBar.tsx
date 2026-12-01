@@ -18,6 +18,7 @@ interface StatusBarProps {
 const TOOL_LABELS: Record<ActiveTool, string> = {
   select: 'Select / Transform',
   deform: 'Parameter Deform',
+  sculpt: 'Sculpt Vertices (Drag Mesh)',
   pan: 'Pan Canvas (Space+Drag)',
 };
 

@@ -1,6 +1,6 @@
 import type { CommandRejection, FixtureName } from '@hayat2d/sdk';
 
-export type ActiveTool = 'select' | 'deform' | 'pan';
+export type ActiveTool = 'select' | 'deform' | 'sculpt' | 'pan';
 
 export type RightDockTab = 'inspector' | 'history';
 

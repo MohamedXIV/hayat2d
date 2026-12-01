@@ -75,6 +75,10 @@ export class HayatWasmEngine {
    */
   static from_document_json(project_json: string): HayatWasmEngine;
   /**
+   * Returns JSON array of Parameter2DSnapshot entries for all 2D parameters in the document.
+   */
+  parameters_2d_json(): string;
+  /**
    * Updates a node's canonical 2D transform (radians CCW, column-vector T*R*S).
    */
   set_node_transform(node_id: number, tx: number, ty: number, rotation_rad: number, sx: number, sy: number): void;
@@ -82,6 +86,14 @@ export class HayatWasmEngine {
    * JSON metadata for draw item at `index`. Geometry buffers are retrieved via typed-array copies.
    */
   draw_item_meta_json(index: number): string;
+  /**
+   * Clears any active transient vertex drag preview and re-evaluates the DrawList.
+   */
+  clear_sculpt_preview(): void;
+  /**
+   * Picks the closest evaluated mesh vertex on `node_id` within `max_world_dist` of `(world_x, world_y)`.
+   */
+  pick_vertex_at_world(node_id: number, world_x: number, world_y: number, max_world_dist: number): number | undefined;
   /**
    * Sets a transient runtime preview value for a 1D parameter and re-evaluates the DrawList.
    * Does NOT mutate persisted defaults, keyforms, or document revision.
@@ -112,13 +124,25 @@ export class HayatWasmEngine {
    */
   copy_draw_item_positions(index: number): Float32Array;
   /**
+   * Sets a transient runtime preview (x, y) for a 2D parameter and re-evaluates the DrawList.
+   */
+  set_parameter_2d_preview(param_id: number, x: number, y: number): string;
+  /**
    * Discards the transient preview for a 1D parameter, reverting to its persisted default.
    */
   discard_parameter_preview(param_id: number): string;
   /**
+   * Sets a live world-space drag preview for a single mesh vertex without bumping revision.
+   */
+  set_sculpt_preview_vertex(node_id: number, vertex_index: number, world_x: number, world_y: number): void;
+  /**
    * Copied Float32Array of column-major 4x4 world matrix.
    */
   copy_draw_item_world_matrix(index: number): Float32Array;
+  /**
+   * Discards the transient runtime preview for a 2D parameter, restoring persisted defaults.
+   */
+  discard_parameter_2d_preview(param_id: number): string;
   /**
    * Applies an atomic, undoable `ReplaceTexture` command passing RGBA pixels as a Uint8Array
    * rather than serializing large binary pixel arrays through JSON.
@@ -145,6 +169,7 @@ export interface InitOutput {
   readonly memory: WebAssembly.Memory;
   readonly __wbg_hayatwasmengine_free: (a: number, b: number) => void;
   readonly hayatwasmengine_apply_command_json: (a: number, b: number, c: number) => [number, number, number, number];
+  readonly hayatwasmengine_clear_sculpt_preview: (a: number) => [number, number];
   readonly hayatwasmengine_commit_parameter_default: (a: number, b: number) => [number, number, number, number];
   readonly hayatwasmengine_commit_parameter_keyform: (a: number, b: number) => [number, number, number, number];
   readonly hayatwasmengine_conventions_json: (a: number) => [number, number, number, number];
@@ -153,6 +178,7 @@ export interface InitOutput {
   readonly hayatwasmengine_copy_draw_item_uvs: (a: number, b: number) => [number, number, number, number];
   readonly hayatwasmengine_copy_draw_item_world_matrix: (a: number, b: number) => [number, number, number, number];
   readonly hayatwasmengine_copy_texture_rgba: (a: number, b: number) => [number, number, number, number];
+  readonly hayatwasmengine_discard_parameter_2d_preview: (a: number, b: number) => [number, number, number, number];
   readonly hayatwasmengine_discard_parameter_preview: (a: number, b: number) => [number, number, number, number];
   readonly hayatwasmengine_document_revision: (a: number) => number;
   readonly hayatwasmengine_draw_item_count: (a: number) => number;
@@ -164,14 +190,18 @@ export interface InitOutput {
   readonly hayatwasmengine_import_part_layer_command_json: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number, m: number, n: number, o: number, p: number, q: number, r: number, s: number, t: number) => [number, number, number, number];
   readonly hayatwasmengine_last_import_report_json: (a: number) => [number, number, number, number];
   readonly hayatwasmengine_new: (a: number, b: number) => [number, number, number];
+  readonly hayatwasmengine_parameters_2d_json: (a: number) => [number, number, number, number];
   readonly hayatwasmengine_parameters_json: (a: number) => [number, number, number, number];
+  readonly hayatwasmengine_pick_vertex_at_world: (a: number, b: number, c: number, d: number, e: number) => [number, number, number];
   readonly hayatwasmengine_project_id: (a: number) => [number, number];
   readonly hayatwasmengine_replace_texture_command_json: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number) => [number, number, number, number];
   readonly hayatwasmengine_scene_nodes_json: (a: number) => [number, number, number, number];
   readonly hayatwasmengine_serialize_document_json: (a: number) => [number, number, number, number];
   readonly hayatwasmengine_set_node_opacity: (a: number, b: number, c: number) => [number, number];
   readonly hayatwasmengine_set_node_transform: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number];
+  readonly hayatwasmengine_set_parameter_2d_preview: (a: number, b: number, c: number, d: number) => [number, number, number, number];
   readonly hayatwasmengine_set_parameter_preview: (a: number, b: number, c: number) => [number, number, number, number];
+  readonly hayatwasmengine_set_sculpt_preview_vertex: (a: number, b: number, c: number, d: number, e: number) => [number, number];
   readonly hayatwasmengine_texture_meta_json: (a: number, b: number) => [number, number, number, number];
   readonly hayatwasmengine_validate_mesh: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => [number, number, number];
   readonly sample_psd_bytes: () => [number, number];

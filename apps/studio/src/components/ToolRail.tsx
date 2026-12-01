@@ -7,6 +7,7 @@ import {
   Hand,
   Maximize2,
   MousePointer2,
+  PenTool,
   SlidersHorizontal,
 } from 'lucide-react';
 import type { ActiveTool } from './dccTypes';
@@ -49,6 +50,12 @@ export function ToolRail({
       icon: <SlidersHorizontal className="h-4 w-4" aria-hidden="true" />,
     },
     {
+      id: 'sculpt',
+      label: 'Sculpt Vertices',
+      shortcut: 'S',
+      icon: <PenTool className="h-4 w-4" aria-hidden="true" />,
+    },
+    {
       id: 'pan',
       label: 'Pan Viewport',
       shortcut: 'H',
@@ -71,6 +78,7 @@ export function ToolRail({
           <button
             key={tool.id}
             type="button"
+            data-testid={`tool-${tool.id}-btn`}
             onClick={() => onSelectTool(tool.id)}
             aria-label={`${tool.label} (${tool.shortcut})`}
             aria-pressed={isActive}

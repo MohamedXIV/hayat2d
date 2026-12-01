@@ -553,4 +553,121 @@ test('Slice 05 WASM/SDK parity: Alpha-Contour Auto-Mesh, PNG part import, and bi
   );
 });
 
+test('Slice 06 WASM/SDK parity: 2D bilinear pad, transform/mesh deformers, .hayat round-trip, and direct vertex sculpting', async () => {
+  const { COMMAND_SCHEMA_VERSION, HayatCommandError } = await import('./index');
+  const engine = await HayatEngine.createFixture('coral-puppet');
+  try {
+    const params2d = engine.getParameters2D();
+    assert.equal(params2d.length, 1);
+    assert.equal(params2d[0].name, 'Head Angle XY');
+    assert.deepEqual(params2d[0].boundNodeIds, [4, 5, 6]);
+    assert.equal(engine.inspectScene().parameters2D.length, 1);
+
+    const neutralHead = engine.getSceneNodes().find((n) => n.nodeId === 4)!.worldTranslation;
+    const neutralEyes = engine.getSceneNodes().find((n) => n.nodeId === 6)!.worldTranslation;
+
+    // 1. Transient 2D preview moves Head & Eyes with 2.5D parallax without bumping revision
+    const rev0 = engine.getDocumentRevision();
+    const prev2d = engine.setParameter2DPreview(1, 0.75, 0.5);
+    assert.equal(prev2d.isPreviewActive, true);
+    assertClose(prev2d.effectiveX, 0.75, '2d preview x');
+    assertClose(prev2d.effectiveY, 0.5, '2d preview y');
+    assert.equal(engine.getDocumentRevision(), rev0);
+
+    const turnedHead = engine.getSceneNodes().find((n) => n.nodeId === 4)!.worldTranslation;
+    const turnedEyes = engine.getSceneNodes().find((n) => n.nodeId === 6)!.worldTranslation;
+    assert.ok(turnedHead[0] > neutralHead[0] + 0.03);
+    assert.ok(turnedEyes[0] - neutralEyes[0] > turnedHead[0] - neutralHead[0] + 0.03);
+
+    // Commit 2D default & verify .hayat round-trip
+    engine.applyCommand({
+      version: COMMAND_SCHEMA_VERSION,
+      command_id: 's06-commit-2d-sdk',
+      project_id: engine.getProjectId(),
+      base_revision: engine.getDocumentRevision(),
+      actor: { kind: 'human', label: 'Human' },
+      payload: { type: 'commit_parameter_2d_default', param_id: 1 },
+    });
+    const saved = engine.serializeDocumentJson();
+    const reloaded = await HayatEngine.fromDocumentJson(saved);
+    try {
+      const r2d = reloaded.getParameters2D()[0];
+      assertClose(r2d.defaultX, 0.75, 'reloaded 2d x');
+      assertClose(r2d.defaultY, 0.5, 'reloaded 2d y');
+    } finally {
+      reloaded.dispose();
+    }
+
+    // Undo restores (0, 0)
+    engine.applyCommand({
+      version: COMMAND_SCHEMA_VERSION,
+      command_id: 's06-undo-2d-sdk',
+      project_id: engine.getProjectId(),
+      base_revision: engine.getDocumentRevision(),
+      actor: { kind: 'human', label: 'Human' },
+      payload: { type: 'undo' },
+    });
+    assertClose(engine.getParameters2D()[0].defaultX, 0.0, 'undone 2d x');
+
+    // 2. Direct canvas vertex pick + preview + keyform sculpt + undo on Hair Crest (node 5, param 1)
+    const dl0 = engine.getDrawList();
+    const hair0 = dl0.items.find((i) => i.nodeId === 5)!;
+    const vIdx = 12;
+    const origX = hair0.positions[vIdx * 2];
+    const origY = hair0.positions[vIdx * 2 + 1];
+
+    const picked = engine.pickVertexAtWorld(5, origX + 0.01, origY - 0.01, 0.08);
+    assert.equal(picked, vIdx);
+
+    engine.setParameterPreview(1, 0.5);
+    const targetX = origX + 0.12;
+    const targetY = origY + 0.08;
+    engine.setSculptPreviewVertex(5, vIdx, targetX, targetY);
+    const dlPrev = engine.getDrawList().items.find((i) => i.nodeId === 5)!;
+    assertClose(dlPrev.positions[vIdx * 2], targetX, 'sculpt preview x');
+    assertClose(dlPrev.positions[vIdx * 2 + 1], targetY, 'sculpt preview y');
+    engine.clearSculptPreview();
+
+    engine.applyCommand({
+      version: COMMAND_SCHEMA_VERSION,
+      command_id: 's06-sculpt-kf-sdk',
+      project_id: engine.getProjectId(),
+      base_revision: engine.getDocumentRevision(),
+      actor: { kind: 'human', label: 'Human' },
+      payload: {
+        type: 'sculpt_mesh_vertices',
+        node_id: 5,
+        param_id: 1,
+        edits: [{ vertex_index: vIdx, world_position: [targetX, targetY] }],
+      },
+    });
+    const dlAfter = engine.getDrawList().items.find((i) => i.nodeId === 5)!;
+    assertClose(dlAfter.positions[vIdx * 2], targetX, 'sculpted kf x');
+    assertClose(dlAfter.positions[vIdx * 2 + 1], targetY, 'sculpted kf y');
+
+    // Folding rest mesh triangle rejected atomically
+    assert.throws(
+      () =>
+        engine.applyCommand({
+          version: COMMAND_SCHEMA_VERSION,
+          command_id: 's06-bad-fold-sdk',
+          project_id: engine.getProjectId(),
+          base_revision: engine.getDocumentRevision(),
+          actor: { kind: 'human', label: 'Human' },
+          payload: {
+            type: 'sculpt_mesh_vertices',
+            node_id: 2,
+            param_id: null,
+            edits: [{ vertex_index: 0, world_position: [10, 10] }],
+          },
+        }),
+      (err: unknown) =>
+        err instanceof HayatCommandError && err.rejection.code === 'validation_error'
+    );
+  } finally {
+    engine.dispose();
+  }
+});
+
+
 

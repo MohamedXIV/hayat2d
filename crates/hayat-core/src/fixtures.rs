@@ -1,8 +1,11 @@
 use crate::error::CoreError;
-use crate::ids::{MeshId, NodeId, ParamId, TextureId};
+use crate::ids::{MeshId, NodeId, Param2DId, ParamId, TextureId};
 use crate::math::Transform2D;
 use crate::mesh::MeshRestData;
 use crate::param::{InterpolateMode, Keyform1D, Parameter1D};
+use crate::param2d::{
+    MeshDeformBinding2D, NodeTransformBinding2D, Parameter2D, TransformDelta2D,
+};
 use crate::scene::{CoreDocument, SceneNode, TextureAsset};
 
 /// Canonical asymmetric quad geometry defined in docs/ENGINE_CONTRACT.md v0.1:
@@ -812,6 +815,82 @@ pub fn coral_puppet_fixture() -> Result<CoreDocument, CoreError> {
             },
         ],
     )?)?;
+
+    // Parameter 2D (Slice 06): Head Angle XY [-1, 1] x [-1, 1] 3x3 bilinear rigging pad
+    // Drives Head (tilt + subtle turn), Eyes (2.5D face-tracking parallax), and Hair Crest (sway + warp)
+    let knots = vec![-1.0f32, 0.0, 1.0];
+    let mut head_grid = Vec::with_capacity(9);
+    let mut eyes_grid = Vec::with_capacity(9);
+    let mut hair_xform_grid = Vec::with_capacity(9);
+    let mut hair_mesh_grid = Vec::with_capacity(9);
+
+    for &ky in &knots {
+        for &kx in &knots {
+            // Head (Node 4): subtle 2.5D turn translation, gentle Z-tilt, slight foreshortening
+            head_grid.push(TransformDelta2D::new(
+                [kx * 0.06, ky * 0.04],
+                -kx * 0.14,
+                [-kx.abs() * 0.035, -ky.abs() * 0.02],
+            ));
+            // Eyes (Node 6): expressive parallax shift across the face contour
+            eyes_grid.push(TransformDelta2D::new(
+                [kx * 0.13, ky * 0.08],
+                0.0,
+                [-kx.abs() * 0.05, -ky.abs() * 0.04],
+            ));
+            // Hair Crest (Node 5): counter-parallax + dynamic secondary tilt
+            hair_xform_grid.push(TransformDelta2D::new(
+                [kx * 0.045, ky * 0.035],
+                -kx * 0.06,
+                [0.0, 0.0],
+            ));
+            // Hair Crest bilinear mesh warp so tips sweep organically with head turn
+            let warp: Vec<[f32; 2]> = hair_rest
+                .iter()
+                .map(|[x, y]| {
+                    let tip_weight = ((y + 0.26) / 0.80).clamp(0.0, 1.0);
+                    [
+                        kx * 0.11 * tip_weight + ky * 0.03 * x,
+                        ky * 0.06 * tip_weight - kx.abs() * 0.025 * x * x,
+                    ]
+                })
+                .collect();
+            hair_mesh_grid.push(warp);
+        }
+    }
+
+    doc.add_parameter_2d(Parameter2D {
+        id: Param2DId(1),
+        name: "Head Angle XY".to_string(),
+        x_name: "Angle X".to_string(),
+        y_name: "Angle Y".to_string(),
+        min_x: -1.0,
+        max_x: 1.0,
+        min_y: -1.0,
+        max_y: 1.0,
+        default_x: 0.0,
+        default_y: 0.0,
+        x_knots: knots.clone(),
+        y_knots: knots,
+        transform_bindings: vec![
+            NodeTransformBinding2D {
+                node_id: NodeId(4),
+                grid: head_grid,
+            },
+            NodeTransformBinding2D {
+                node_id: NodeId(6),
+                grid: eyes_grid,
+            },
+            NodeTransformBinding2D {
+                node_id: NodeId(5),
+                grid: hair_xform_grid,
+            },
+        ],
+        mesh_bindings: vec![MeshDeformBinding2D {
+            node_id: NodeId(5),
+            grid: hair_mesh_grid,
+        }],
+    })?;
 
     Ok(doc)
 }

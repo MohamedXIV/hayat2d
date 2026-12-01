@@ -8,12 +8,13 @@ pub mod ids;
 pub mod math;
 pub mod mesh;
 pub mod param;
+pub mod param2d;
 pub mod psd;
 pub mod scene;
 
 pub use command::{
     CommandActor, CommandActorKind, CommandApplyResult, CommandEnvelope, CommandErrorCode,
-    CommandHistoryEntry, CommandPayload, CommandRejection, HistoryStateSnapshot,
+    CommandHistoryEntry, CommandPayload, CommandRejection, HistoryStateSnapshot, VertexSculptEdit,
     COMMAND_SCHEMA_VERSION, DEFAULT_MAX_UNDO_DEPTH,
 };
 pub use draw_list::{CoordinateConventions, DrawItem, DrawList};
@@ -22,7 +23,7 @@ pub use format::{
     base64_decode, base64_encode, HayatProjectFileV1, SerializedTexture, HAYAT_FORMAT_MAGIC,
     HAYAT_FORMAT_VERSION,
 };
-pub use ids::{MeshId, NodeId, ParamId, TextureId};
+pub use ids::{MeshId, NodeId, Param2DId, ParamId, TextureId};
 pub use math::{
     compose_world_matrix, linear_channel_to_srgb, linear_to_srgb_u8, premultiply_linear_rgba,
     signed_triangle_area_2d, source_over_premul, srgb_channel_to_linear, srgb_u8_to_linear,
@@ -31,6 +32,10 @@ pub use math::{
 };
 pub use mesh::MeshRestData;
 pub use param::{InterpolateMode, Keyform1D, Parameter1D, ParameterSnapshot, KEYFORM_MATCH_EPSILON};
+pub use param2d::{
+    remap_parameter2d_mesh_bindings, MeshDeformBinding2D, NodeTransformBinding2D, Parameter2D,
+    Parameter2DSnapshot, TransformDelta2D,
+};
 pub use automesher::{
     generate_alpha_mesh, remap_parameter_to_new_mesh, AutoMeshOptions, AutoMeshOutput,
     AutoMeshStats, MeshWorldRect, MAX_AUTO_MESH_DENSITY, MIN_AUTO_MESH_DENSITY,
@@ -967,5 +972,245 @@ mod tests {
             CoreDocument::from_psd_bytes(&psd_bytes[..32], "trunc.psd", 6),
             Err(CoreError::InvalidPsd { .. })
         ));
+    }
+
+    #[test]
+    fn slice06_parameter_2d_bilinear_transform_and_mesh_deformers_with_hayat_roundtrip() {
+        let mut doc = fixtures::coral_puppet_fixture().expect("coral-puppet valid");
+        let project_id = doc.project_id().to_string();
+
+        // Living Coral Puppet ships with Head Angle XY (Param2DId 1) bound to Head (4), Hair Crest (5), Eyes (6)
+        let snaps = doc.parameter_2d_snapshots();
+        assert_eq!(snaps.len(), 1);
+        assert_eq!(snaps[0].param_id, 1);
+        assert_eq!(snaps[0].name, "Head Angle XY");
+        assert_eq!(snaps[0].x_knots, vec![-1.0, 0.0, 1.0]);
+        assert_eq!(snaps[0].y_knots, vec![-1.0, 0.0, 1.0]);
+        assert_eq!(snaps[0].bound_node_ids, vec![4, 5, 6]);
+
+        let neutral_head = transform_point_2d(doc.compute_world_matrix(NodeId(4)).unwrap(), [0.0, 0.0]);
+        let neutral_eyes = transform_point_2d(doc.compute_world_matrix(NodeId(6)).unwrap(), [0.0, 0.0]);
+        let neutral_hair = doc
+            .evaluate_draw_list()
+            .unwrap()
+            .items
+            .into_iter()
+            .find(|i| i.node_id == NodeId(5))
+            .unwrap()
+            .positions;
+
+        // Transient preview at diagonal (+0.5, +0.5) must NOT bump revision and must move Head, Eyes (2.5D parallax), and warp Hair Crest
+        let rev_before = doc.document_revision();
+        let preview = doc.set_parameter_2d_preview(Param2DId(1), 0.5, 0.5).unwrap();
+        assert!(preview.is_preview_active);
+        assert!((preview.effective_x - 0.5).abs() <= GEOMETRY_TOLERANCE);
+        assert!((preview.effective_y - 0.5).abs() <= GEOMETRY_TOLERANCE);
+        assert_eq!(doc.document_revision(), rev_before);
+
+        let turned_head = transform_point_2d(doc.compute_world_matrix(NodeId(4)).unwrap(), [0.0, 0.0]);
+        let turned_eyes = transform_point_2d(doc.compute_world_matrix(NodeId(6)).unwrap(), [0.0, 0.0]);
+        assert!(turned_head[0] > neutral_head[0] + 0.02);
+        assert!(turned_head[1] > neutral_head[1] + 0.01);
+        // Eyes shift further in X than Head due to 2.5D parallax child deformer
+        assert!((turned_eyes[0] - neutral_eyes[0]) > (turned_head[0] - neutral_head[0]) + 0.03);
+
+        let turned_hair = doc
+            .evaluate_draw_list()
+            .unwrap()
+            .items
+            .into_iter()
+            .find(|i| i.node_id == NodeId(5))
+            .unwrap()
+            .positions;
+        let max_hair_shift = neutral_hair
+            .chunks_exact(2)
+            .zip(turned_hair.chunks_exact(2))
+            .map(|(a, b)| (a[0] - b[0]).hypot(a[1] - b[1]))
+            .fold(0.0f32, f32::max);
+        assert!(max_hair_shift > 0.05);
+
+        // Commit preview as persisted default via canonical command + round-trip .hayat JSON
+        let res = doc
+            .apply_command(CommandEnvelope {
+                version: COMMAND_SCHEMA_VERSION,
+                command_id: "s06-commit-2d".to_string(),
+                project_id: project_id.clone(),
+                base_revision: doc.document_revision(),
+                actor: CommandActor::human("Human"),
+                payload: CommandPayload::CommitParameter2DDefault {
+                    param_id: Param2DId(1),
+                },
+            })
+            .unwrap();
+        assert_eq!(res.revision_after, rev_before + 1);
+
+        let saved_json = doc.to_hayat_json().unwrap();
+        let loaded = CoreDocument::from_hayat_json(&saved_json).unwrap();
+        assert_eq!(loaded.parameter_2d_snapshots(), doc.parameter_2d_snapshots());
+        assert_eq!(
+            loaded.evaluate_draw_list().unwrap(),
+            doc.evaluate_draw_list().unwrap()
+        );
+
+        // Auto-meshing Hair Crest (Node 5) remaps 2D mesh bindings seamlessly without validation errors
+        doc.apply_command(CommandEnvelope {
+            version: COMMAND_SCHEMA_VERSION,
+            command_id: "s06-automesh-hair-with-2d".to_string(),
+            project_id: project_id.clone(),
+            base_revision: doc.document_revision(),
+            actor: CommandActor::human("Human"),
+            payload: CommandPayload::AutoMeshNode {
+                node_id: NodeId(5),
+                density: 7,
+                alpha_threshold: 12,
+                padding_px: 2,
+            },
+        })
+        .unwrap();
+        assert!(doc.evaluate_draw_list().is_ok());
+
+        // Undo auto-mesh + undo 2D default commit restores neutral (0, 0)
+        for idx in 0..2 {
+            doc.apply_command(CommandEnvelope {
+                version: COMMAND_SCHEMA_VERSION,
+                command_id: format!("s06-undo-{idx}"),
+                project_id: project_id.clone(),
+                base_revision: doc.document_revision(),
+                actor: CommandActor::human("Human"),
+                payload: CommandPayload::Undo,
+            })
+            .unwrap();
+        }
+        let restored = doc.parameter_2d_snapshot(Param2DId(1)).unwrap();
+        assert!((restored.default_x - 0.0).abs() <= GEOMETRY_TOLERANCE);
+        assert!((restored.default_y - 0.0).abs() <= GEOMETRY_TOLERANCE);
+    }
+
+    #[test]
+    fn slice06_direct_vertex_sculpting_keyform_rest_validation_and_undo() {
+        let mut doc = fixtures::coral_puppet_fixture().expect("coral-puppet valid");
+        let project_id = doc.project_id().to_string();
+
+        // Pick top-left vertex of Hair Crest (NodeId 5) using its evaluated world coordinates
+        let dl0 = doc.evaluate_draw_list().unwrap();
+        let hair0 = dl0.items.iter().find(|i| i.node_id == NodeId(5)).unwrap();
+        let target_v = 12usize;
+        let orig_world = [hair0.positions[target_v * 2], hair0.positions[target_v * 2 + 1]];
+
+        let picked = doc
+            .pick_vertex_at_world(NodeId(5), [orig_world[0] + 0.01, orig_world[1] - 0.01], 0.08)
+            .unwrap();
+        assert_eq!(picked, Some(target_v));
+
+        // 1. Keyform sculpting: activate Hair Sway (ParamId 1) at +0.6, preview drag, then commit sculpt
+        doc.set_parameter_preview(ParamId(1), 0.6).unwrap();
+        let desired_world = [orig_world[0] + 0.14, orig_world[1] + 0.09];
+        doc.set_sculpt_preview_vertex(NodeId(5), target_v, desired_world)
+            .unwrap();
+        let dl_prev = doc.evaluate_draw_list().unwrap();
+        let hair_prev = dl_prev.items.iter().find(|i| i.node_id == NodeId(5)).unwrap();
+        assert_vec2_close(
+            [hair_prev.positions[target_v * 2], hair_prev.positions[target_v * 2 + 1]],
+            desired_world,
+        );
+
+        doc.apply_command(CommandEnvelope {
+            version: COMMAND_SCHEMA_VERSION,
+            command_id: "s06-sculpt-keyform".to_string(),
+            project_id: project_id.clone(),
+            base_revision: doc.document_revision(),
+            actor: CommandActor::human("Human"),
+            payload: CommandPayload::SculptMeshVertices {
+                node_id: NodeId(5),
+                param_id: Some(ParamId(1)),
+                edits: vec![VertexSculptEdit {
+                    vertex_index: target_v,
+                    world_position: desired_world,
+                }],
+            },
+        })
+        .unwrap();
+
+        // At Hair Sway = +0.6, the evaluated world vertex must now match desired_world exactly
+        let dl_sculpted = doc.evaluate_draw_list().unwrap();
+        let hair_sculpted = dl_sculpted
+            .items
+            .iter()
+            .find(|i| i.node_id == NodeId(5))
+            .unwrap();
+        assert_vec2_close(
+            [
+                hair_sculpted.positions[target_v * 2],
+                hair_sculpted.positions[target_v * 2 + 1],
+            ],
+            desired_world,
+        );
+        // And a new keyform at +0.6 was persisted without altering rest mesh positions
+        let sway_snap = doc.parameter_snapshot(ParamId(1)).unwrap();
+        assert!(sway_snap.keyform_values.iter().any(|k| (*k - 0.6).abs() < 1e-4));
+
+        // Undo removes the sculpted keyform cleanly
+        doc.apply_command(CommandEnvelope {
+            version: COMMAND_SCHEMA_VERSION,
+            command_id: "s06-undo-sculpt-kf".to_string(),
+            project_id: project_id.clone(),
+            base_revision: doc.document_revision(),
+            actor: CommandActor::human("Human"),
+            payload: CommandPayload::Undo,
+        })
+        .unwrap();
+        assert!(!doc
+            .parameter_snapshot(ParamId(1))
+            .unwrap()
+            .keyform_values
+            .iter()
+            .any(|k| (*k - 0.6).abs() < 1e-4));
+
+        // 2. Rest-mesh sculpting on Left Arm (NodeId 2, no bound 1D parameter)
+        let dl_arm0 = doc.evaluate_draw_list().unwrap();
+        let arm0 = dl_arm0.items.iter().find(|i| i.node_id == NodeId(2)).unwrap();
+        let arm_v0 = [arm0.positions[0], arm0.positions[1]];
+        let arm_target = [arm_v0[0] - 0.08, arm_v0[1] - 0.05];
+        doc.apply_command(CommandEnvelope {
+            version: COMMAND_SCHEMA_VERSION,
+            command_id: "s06-sculpt-rest".to_string(),
+            project_id: project_id.clone(),
+            base_revision: doc.document_revision(),
+            actor: CommandActor::mcp_agent("MCP Agent"),
+            payload: CommandPayload::SculptMeshVertices {
+                node_id: NodeId(2),
+                param_id: None,
+                edits: vec![VertexSculptEdit {
+                    vertex_index: 0,
+                    world_position: arm_target,
+                }],
+            },
+        })
+        .unwrap();
+        let dl_arm1 = doc.evaluate_draw_list().unwrap();
+        let arm1 = dl_arm1.items.iter().find(|i| i.node_id == NodeId(2)).unwrap();
+        assert_vec2_close([arm1.positions[0], arm1.positions[1]], arm_target);
+
+        // 3. Attempting to fold/invert a rest-mesh triangle is rejected atomically (CCW invariant!)
+        let rev_before_bad = doc.document_revision();
+        let bad_fold = doc
+            .apply_command(CommandEnvelope {
+                version: COMMAND_SCHEMA_VERSION,
+                command_id: "s06-sculpt-invert".to_string(),
+                project_id,
+                base_revision: rev_before_bad,
+                actor: CommandActor::human("Human"),
+                payload: CommandPayload::SculptMeshVertices {
+                    node_id: NodeId(2),
+                    param_id: None,
+                    edits: vec![VertexSculptEdit {
+                        vertex_index: 0,
+                        world_position: [arm_v0[0] + 10.0, arm_v0[1] + 10.0],
+                    }],
+                },
+            })
+            .unwrap_err();
+        assert_eq!(bad_fold.code, CommandErrorCode::ValidationError);
+        assert_eq!(doc.document_revision(), rev_before_bad);
     }
 }

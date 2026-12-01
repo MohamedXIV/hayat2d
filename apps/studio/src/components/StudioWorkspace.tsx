@@ -21,6 +21,7 @@ import {
   type DrawListSnapshot,
   type FixtureName,
   type HistoryStateSnapshot,
+  type Parameter2DSnapshot,
   type ParameterSnapshot,
   type PsdImportReport,
   type SceneNodeSummary,
@@ -62,10 +63,19 @@ declare global {
       getDrawList: () => DrawListSnapshot | null;
       getSceneNodes: () => SceneNodeSummary[];
       getParameters: () => ParameterSnapshot[];
+      getParameters2D: () => Parameter2DSnapshot[];
       getHistory: () => HistoryStateSnapshot | null;
       getDocumentRevision: () => number;
       getWasmMeta: () => typeof WASM_ARTIFACT_META;
       getMcpSession: () => { sessionId: string; token: string; bridgeUrl: string } | null;
+      setParameter2DPreview: (paramId: number, x: number, y: number) => Parameter2DSnapshot | null;
+      sculptVertex: (
+        nodeId: number,
+        vertexIndex: number,
+        worldX: number,
+        worldY: number,
+        paramId?: number | null
+      ) => void;
       setFixture: (name: Exclude<FixtureName, 'loaded-project'>) => Promise<void>;
       setBackdrop: (backdrop: ViewportBackdrop) => void;
       serializeDocumentJson: () => string | null;
@@ -116,6 +126,19 @@ export function StudioWorkspace() {
     lastX: 0,
     lastY: 0,
   });
+  const sculptDragRef = useRef<{
+    active: boolean;
+    nodeId: number;
+    vertexIndex: number;
+    paramId: number | null;
+    lastWorld: [number, number] | null;
+  }>({
+    active: false,
+    nodeId: 0,
+    vertexIndex: 0,
+    paramId: null,
+    lastWorld: null,
+  });
   const spacePressedRef = useRef(false);
 
   const [theme, setTheme] = useState<'dark' | 'light'>('dark');
@@ -128,7 +151,9 @@ export function StudioWorkspace() {
   const [nodes, setNodes] = useState<SceneNodeSummary[]>([]);
   const [selectedNodeId, setSelectedNodeId] = useState<number | null>(1);
   const [parameters, setParameters] = useState<ParameterSnapshot[]>([]);
+  const [parameters2D, setParameters2D] = useState<Parameter2DSnapshot[]>([]);
   const [selectedParamId, setSelectedParamId] = useState<number | null>(1);
+  const [hoveredVertexIndex, setHoveredVertexIndex] = useState<number | null>(null);
   const [history, setHistory] = useState<HistoryStateSnapshot | null>(null);
   const [drawList, setDrawList] = useState<DrawListSnapshot | null>(null);
 
@@ -192,6 +217,25 @@ export function StudioWorkspace() {
     [parameters, selectedParamId]
   );
 
+  // Target 1D parameter for direct vertex sculpting on the selected part (or null -> rest mesh sculpt)
+  const activeSculptParam = useMemo(() => {
+    if (!selectedNode) return null;
+    if (selectedParameter && selectedParameter.nodeId === selectedNode.nodeId) {
+      return selectedParameter;
+    }
+    return parameters.find((p) => p.nodeId === selectedNode.nodeId) ?? null;
+  }, [selectedNode, selectedParameter, parameters]);
+
+  const handleSelectTool = useCallback((nextTool: ActiveTool) => {
+    setActiveTool(nextTool);
+    if (nextTool === 'sculpt') {
+      setShowWireframe(true);
+      setShowVertices(true);
+    } else {
+      setHoveredVertexIndex(null);
+    }
+  }, []);
+
   useEffect(() => {
     const renderer = rendererRef.current;
     if (!renderer) return;
@@ -199,11 +243,13 @@ export function StudioWorkspace() {
       showWireframe,
       showVertices,
       selectedNodeId: selectedNode?.nodeId ?? null,
+      activeVertexIndex: activeTool === 'sculpt' ? hoveredVertexIndex : null,
+      activeVertexColorHex: theme === 'dark' ? '#FF6B78' : '#E11D48',
       opacity: 0.85,
       wireframeColorHex: theme === 'dark' ? '#38D9D2' : '#0B7F77',
-      vertexColorHex: theme === 'dark' ? '#FFD166' : '#D4334A',
+      vertexColorHex: theme === 'dark' ? '#FFD166' : '#D97706',
     });
-  }, [showWireframe, showVertices, theme, selectedNode?.nodeId]);
+  }, [showWireframe, showVertices, theme, selectedNode?.nodeId, activeTool, hoveredVertexIndex]);
 
   const flushAutosaveNow = useCallback(async (): Promise<boolean> => {
     if (autosaveTimerRef.current) {
@@ -297,12 +343,14 @@ export function StudioWorkspace() {
 
     const nextNodes = engine.getSceneNodes();
     const nextParams = engine.getParameters();
+    const nextParams2D = engine.getParameters2D();
     const nextHistory = engine.getHistory();
 
     setProjectId(engine.getProjectId());
     setDocumentRevision(engine.getDocumentRevision());
     setNodes(nextNodes);
     setParameters(nextParams);
+    setParameters2D(nextParams2D);
     setHistory(nextHistory);
     setDrawList(dl);
 
@@ -612,6 +660,7 @@ export function StudioWorkspace() {
       getDrawList: () => engineRef.current?.getDrawList() ?? null,
       getSceneNodes: () => engineRef.current?.getSceneNodes() ?? [],
       getParameters: () => engineRef.current?.getParameters() ?? [],
+      getParameters2D: () => engineRef.current?.getParameters2D() ?? [],
       getHistory: () => engineRef.current?.getHistory() ?? null,
       getDocumentRevision: () => engineRef.current?.getDocumentRevision() ?? 0,
       getWasmMeta: () => WASM_ARTIFACT_META,
@@ -623,6 +672,27 @@ export function StudioWorkspace() {
               bridgeUrl: mcpSessionRef.current.bridgeUrl,
             }
           : null,
+      setParameter2DPreview: (paramId: number, x: number, y: number) => {
+        const engine = engineRef.current;
+        if (!engine || engine.isDisposed()) return null;
+        const snap = engine.setParameter2DPreview(paramId, x, y);
+        syncFromEngine(false);
+        return snap;
+      },
+      sculptVertex: (
+        nodeId: number,
+        vertexIndex: number,
+        worldX: number,
+        worldY: number,
+        paramId: number | null = null
+      ) => {
+        executeHumanCommand({
+          type: 'sculpt_mesh_vertices',
+          node_id: nodeId,
+          param_id: paramId,
+          edits: [{ vertex_index: vertexIndex, world_position: [worldX, worldY] }],
+        });
+      },
       setFixture: (name) => loadFixture(name, { clearAutosave: true }),
       setBackdrop: (backdrop: ViewportBackdrop) => {
         rendererRef.current?.setBackdrop(backdrop);
@@ -654,6 +724,7 @@ export function StudioWorkspace() {
     handleImportSamplePsd,
     executeHumanCommand,
     flushAutosaveNow,
+    syncFromEngine,
   ]);
 
   // Global DCC keyboard shortcuts (Undo, Redo, Tools, Fit, Space-Pan)
@@ -687,9 +758,10 @@ export function StudioWorkspace() {
       }
 
       const key = e.key.toLowerCase();
-      if (key === 'v') setActiveTool('select');
-      else if (key === 'p') setActiveTool('deform');
-      else if (key === 'h') setActiveTool('pan');
+      if (key === 'v') handleSelectTool('select');
+      else if (key === 'p') handleSelectTool('deform');
+      else if (key === 's') handleSelectTool('sculpt');
+      else if (key === 'h') handleSelectTool('pan');
       else if (key === 'm') setShowWireframe((v) => !v);
       else if (key === 'k') setShowVertices((v) => !v);
       else if (key === 'f') {
@@ -710,7 +782,7 @@ export function StudioWorkspace() {
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('keyup', onKeyUp);
     };
-  }, [executeHumanCommand]);
+  }, [executeHumanCommand, handleSelectTool]);
 
   // Parameter preview handlers (transient, never increment revision)
   const handlePreviewChange = useCallback(
@@ -744,6 +816,34 @@ export function StudioWorkspace() {
   const handleCommitKeyform = useCallback(
     (paramId: number) => {
       executeHumanCommand({ type: 'commit_parameter_keyform', param_id: paramId });
+    },
+    [executeHumanCommand]
+  );
+
+  // 2D Bilinear Parameter preview & commit handlers
+  const handlePreview2DChange = useCallback(
+    (paramId: number, x: number, y: number) => {
+      const engine = engineRef.current;
+      if (!engine || engine.isDisposed()) return;
+      engine.setParameter2DPreview(paramId, x, y);
+      syncFromEngine(false);
+    },
+    [syncFromEngine]
+  );
+
+  const handleDiscard2DPreview = useCallback(
+    (paramId: number) => {
+      const engine = engineRef.current;
+      if (!engine || engine.isDisposed()) return;
+      engine.discardParameter2DPreview(paramId);
+      syncFromEngine(false);
+    },
+    [syncFromEngine]
+  );
+
+  const handleCommit2DDefault = useCallback(
+    (paramId: number) => {
+      executeHumanCommand({ type: 'commit_parameter_2d_default', param_id: paramId });
     },
     [executeHumanCommand]
   );
@@ -1065,30 +1165,121 @@ export function StudioWorkspace() {
       if (activeTool === 'pan' || e.button === 1 || spacePressedRef.current) {
         panDragRef.current = { active: true, lastX: e.clientX, lastY: e.clientY };
         e.currentTarget.setPointerCapture(e.pointerId);
+        return;
+      }
+
+      if (activeTool === 'sculpt' && e.button === 0 && selectedNode) {
+        const renderer = rendererRef.current;
+        const engine = engineRef.current;
+        if (!renderer || !engine || engine.isDisposed()) return;
+        const rect = e.currentTarget.getBoundingClientRect();
+        const world = renderer.canvasOffsetToWorld(e.clientX - rect.left, e.clientY - rect.top);
+        if (!world) return;
+        const pickRadius = renderer.getViewHalfHeight() * 0.085;
+        const picked = engine.pickVertexAtWorld(
+          selectedNode.nodeId,
+          world.x,
+          world.y,
+          pickRadius
+        );
+        if (picked !== null) {
+          sculptDragRef.current = {
+            active: true,
+            nodeId: selectedNode.nodeId,
+            vertexIndex: picked,
+            paramId: activeSculptParam?.paramId ?? null,
+            lastWorld: [world.x, world.y],
+          };
+          setHoveredVertexIndex(picked);
+          e.currentTarget.setPointerCapture(e.pointerId);
+        }
       }
     },
-    [activeTool]
+    [activeTool, selectedNode, activeSculptParam]
   );
 
-  const handleCanvasPointerMove = useCallback((e: React.PointerEvent<HTMLCanvasElement>) => {
-    if (!panDragRef.current.active) return;
-    const dx = e.clientX - panDragRef.current.lastX;
-    const dy = e.clientY - panDragRef.current.lastY;
-    panDragRef.current.lastX = e.clientX;
-    panDragRef.current.lastY = e.clientY;
-    rendererRef.current?.panByScreenDelta(dx, dy);
-  }, []);
-
-  const handleCanvasPointerUp = useCallback((e: React.PointerEvent<HTMLCanvasElement>) => {
-    if (panDragRef.current.active) {
-      panDragRef.current.active = false;
-      try {
-        e.currentTarget.releasePointerCapture(e.pointerId);
-      } catch {
-        // ignore if not captured
+  const handleCanvasPointerMove = useCallback(
+    (e: React.PointerEvent<HTMLCanvasElement>) => {
+      if (panDragRef.current.active) {
+        const dx = e.clientX - panDragRef.current.lastX;
+        const dy = e.clientY - panDragRef.current.lastY;
+        panDragRef.current.lastX = e.clientX;
+        panDragRef.current.lastY = e.clientY;
+        rendererRef.current?.panByScreenDelta(dx, dy);
+        return;
       }
-    }
-  }, []);
+
+      const renderer = rendererRef.current;
+      const engine = engineRef.current;
+      if (!renderer || !engine || engine.isDisposed()) return;
+
+      if (sculptDragRef.current.active) {
+        const rect = e.currentTarget.getBoundingClientRect();
+        const world = renderer.canvasOffsetToWorld(e.clientX - rect.left, e.clientY - rect.top);
+        if (!world) return;
+        const { nodeId, vertexIndex } = sculptDragRef.current;
+        sculptDragRef.current.lastWorld = [world.x, world.y];
+        engine.setSculptPreviewVertex(nodeId, vertexIndex, world.x, world.y);
+        renderer.applyDrawList(engine.getDrawList());
+        return;
+      }
+
+      if (activeTool === 'sculpt' && selectedNode) {
+        const rect = e.currentTarget.getBoundingClientRect();
+        const world = renderer.canvasOffsetToWorld(e.clientX - rect.left, e.clientY - rect.top);
+        if (!world) return;
+        const pickRadius = renderer.getViewHalfHeight() * 0.075;
+        const picked = engine.pickVertexAtWorld(
+          selectedNode.nodeId,
+          world.x,
+          world.y,
+          pickRadius
+        );
+        setHoveredVertexIndex((prev) => (prev === picked ? prev : picked));
+      }
+    },
+    [activeTool, selectedNode]
+  );
+
+  const handleCanvasPointerUp = useCallback(
+    (e: React.PointerEvent<HTMLCanvasElement>) => {
+      if (panDragRef.current.active) {
+        panDragRef.current.active = false;
+        try {
+          e.currentTarget.releasePointerCapture(e.pointerId);
+        } catch {
+          // ignore if not captured
+        }
+        return;
+      }
+
+      if (sculptDragRef.current.active) {
+        const { nodeId, vertexIndex, paramId, lastWorld } = sculptDragRef.current;
+        sculptDragRef.current.active = false;
+        sculptDragRef.current.lastWorld = null;
+        try {
+          e.currentTarget.releasePointerCapture(e.pointerId);
+        } catch {
+          // ignore if not captured
+        }
+        const engine = engineRef.current;
+        if (engine && !engine.isDisposed()) {
+          engine.clearSculptPreview();
+          if (lastWorld) {
+            executeHumanCommand({
+              type: 'sculpt_mesh_vertices',
+              node_id: nodeId,
+              param_id: paramId,
+              edits: [{ vertex_index: vertexIndex, world_position: lastWorld }],
+            });
+          } else {
+            syncFromEngine(false);
+          }
+        }
+      }
+    },
+    [executeHumanCommand, syncFromEngine]
+  );
 
   return (
     <div
@@ -1121,7 +1312,7 @@ export function StudioWorkspace() {
       <div className="flex min-h-0 flex-1 overflow-hidden">
         <ToolRail
           activeTool={activeTool}
-          onSelectTool={setActiveTool}
+          onSelectTool={handleSelectTool}
           showWireframe={showWireframe}
           onToggleWireframe={() => setShowWireframe((v) => !v)}
           showVertices={showVertices}
@@ -1148,12 +1339,16 @@ export function StudioWorkspace() {
           />
           <ParametersDockPanel
             parameters={parameters}
+            parameters2D={parameters2D}
             selectedParamId={selectedParameter?.paramId ?? null}
             onSelectParam={setSelectedParamId}
             onPreviewChange={handlePreviewChange}
             onDiscardPreview={handleDiscardPreview}
             onCommitDefault={handleCommitDefault}
             onCommitKeyform={handleCommitKeyform}
+            onPreview2DChange={handlePreview2DChange}
+            onDiscard2DPreview={handleDiscard2DPreview}
+            onCommit2DDefault={handleCommit2DDefault}
           />
         </aside>
 
@@ -1170,10 +1365,18 @@ export function StudioWorkspace() {
             onPointerDown={handleCanvasPointerDown}
             onPointerMove={handleCanvasPointerMove}
             onPointerUp={handleCanvasPointerUp}
+            onPointerCancel={handleCanvasPointerUp}
             onDoubleClick={handleResetView}
             className="h-full w-full block touch-none"
             style={{
-              cursor: activeTool === 'pan' ? 'grab' : 'default',
+              cursor:
+                activeTool === 'pan'
+                  ? 'grab'
+                  : activeTool === 'sculpt'
+                    ? hoveredVertexIndex !== null
+                      ? 'move'
+                      : 'crosshair'
+                    : 'default',
             }}
           />
 
@@ -1300,6 +1503,31 @@ export function StudioWorkspace() {
                 </div>
               )}
             </section>
+          )}
+
+          {/* Quiet Sculpt Target Indicator (only visible while Sculpt Vertices tool is active) */}
+          {activeTool === 'sculpt' && selectedNode && (
+            <div
+              data-testid="sculpt-mode-banner"
+              className="pointer-events-none absolute left-2.5 bottom-2.5 flex items-center gap-1.5 rounded border px-2 py-1 text-[11px] font-medium backdrop-blur-sm"
+              style={{
+                backgroundColor: 'color-mix(in srgb, var(--dcc-bar) 88%, transparent)',
+                borderColor: 'var(--accent-primary)',
+                color: 'var(--fg-primary)',
+              }}
+            >
+              <span
+                className="h-2 w-2 rounded-full"
+                style={{ backgroundColor: 'var(--accent-primary)' }}
+                aria-hidden="true"
+              />
+              <span>
+                Sculpt: <strong>{selectedNode.name}</strong> ·{' '}
+                {activeSculptParam
+                  ? `Keyform (${activeSculptParam.name} @ ${activeSculptParam.effectiveValue.toFixed(2)})`
+                  : 'Rest Mesh'}
+              </span>
+            </div>
           )}
 
           {/* Minimal Bottom-Right Corner Viewport Overlay Micro-Strip */}

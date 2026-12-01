@@ -1,4 +1,4 @@
-use crate::ids::{NodeId, ParamId, TextureId};
+use crate::ids::{NodeId, Param2DId, ParamId, TextureId};
 use crate::math::Transform2D;
 use crate::param::ParameterSnapshot;
 use serde::{Deserialize, Serialize};
@@ -35,6 +35,15 @@ impl CommandActor {
             label: label.into(),
         }
     }
+}
+
+/// Explicit world-space target position for a single mesh vertex sculpted on the canvas.
+/// Rust core computes the exact inverse world matrix and parameter-space delta so JS never
+/// duplicates matrix or deformation math.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct VertexSculptEdit {
+    pub vertex_index: usize,
+    pub world_position: [f32; 2],
 }
 
 /// Typed, versioned command payloads routed through the single canonical execution path
@@ -108,6 +117,22 @@ pub enum CommandPayload {
         auto_mesh_density: u32,
         straight_srgb_rgba: Vec<u8>,
     },
+    #[serde(rename = "set_parameter_2d_default")]
+    SetParameter2DDefault {
+        param_id: Param2DId,
+        default_x: f32,
+        default_y: f32,
+    },
+    #[serde(rename = "commit_parameter_2d_default")]
+    CommitParameter2DDefault {
+        param_id: Param2DId,
+    },
+    SculptMeshVertices {
+        node_id: NodeId,
+        #[serde(default)]
+        param_id: Option<ParamId>,
+        edits: Vec<VertexSculptEdit>,
+    },
     Undo,
     Redo,
 }
@@ -136,6 +161,9 @@ impl CommandPayload {
             Self::ReplaceTexture { .. } => "replace_texture",
             Self::AutoMeshNode { .. } => "auto_mesh_node",
             Self::ImportPartLayer { .. } => "import_part_layer",
+            Self::SetParameter2DDefault { .. } => "set_parameter_2d_default",
+            Self::CommitParameter2DDefault { .. } => "commit_parameter_2d_default",
+            Self::SculptMeshVertices { .. } => "sculpt_mesh_vertices",
             Self::Undo => "undo",
             Self::Redo => "redo",
         }

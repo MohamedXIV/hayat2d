@@ -284,11 +284,13 @@ export function createHayatMcpServer(
   // 2. Canonical shared parameter & scene-graph command tool
   server.tool(
     'apply_parameter_command',
-    'Apply a validated canonical command to the active Hayat2D document (parameter defaults/keyforms or part transform, opacity, visibility, draw order, reparenting, rename) with optimistic base_revision and idempotent command_id.',
+    'Apply a validated canonical command to the active Hayat2D document (1D/2D parameters, keyforms, vertex sculpting, auto-meshing, or part transform, opacity, visibility, draw order, reparenting, rename) with optimistic base_revision and idempotent command_id.',
     {
       action: z.enum([
         'set_parameter_default',
         'commit_parameter_keyform',
+        'set_parameter_2d_default',
+        'sculpt_mesh_vertices',
         'set_node_transform',
         'set_node_opacity',
         'set_node_visibility',
@@ -299,8 +301,19 @@ export function createHayatMcpServer(
       ]),
       command_id: z.string().min(1).max(128).optional(),
       base_revision: z.number().int().min(1),
-      param_id: z.number().int().positive().optional(),
+      param_id: z.number().int().positive().nullable().optional(),
       default_value: FiniteNumberSchema.optional(),
+      default_x: FiniteNumberSchema.optional(),
+      default_y: FiniteNumberSchema.optional(),
+      edits: z
+        .array(
+          z.object({
+            vertex_index: z.number().int().min(0),
+            world_position: z.tuple([FiniteNumberSchema, FiniteNumberSchema]),
+          })
+        )
+        .min(1)
+        .optional(),
       node_id: z.number().int().positive().optional(),
       parent_id: z.number().int().positive().nullable().optional(),
       opacity: FiniteNumberSchema.optional(),
@@ -322,7 +335,7 @@ export function createHayatMcpServer(
         let payload: CommandPayload;
 
         if (args.action === 'set_parameter_default') {
-          if (args.param_id === undefined || args.default_value === undefined) {
+          if (args.param_id == null || args.default_value === undefined) {
             throw new McpTargetError(
               'validation_error',
               'set_parameter_default requires param_id and finite default_value',
@@ -335,7 +348,7 @@ export function createHayatMcpServer(
             default_value: args.default_value,
           };
         } else if (args.action === 'commit_parameter_keyform') {
-          if (args.param_id === undefined) {
+          if (args.param_id == null) {
             throw new McpTargetError(
               'validation_error',
               'commit_parameter_keyform requires param_id',
@@ -345,6 +358,38 @@ export function createHayatMcpServer(
           payload = {
             type: 'commit_parameter_keyform',
             param_id: args.param_id,
+          };
+        } else if (args.action === 'set_parameter_2d_default') {
+          if (
+            args.param_id == null ||
+            args.default_x === undefined ||
+            args.default_y === undefined
+          ) {
+            throw new McpTargetError(
+              'validation_error',
+              'set_parameter_2d_default requires param_id, finite default_x, and finite default_y',
+              400
+            );
+          }
+          payload = {
+            type: 'set_parameter_2d_default',
+            param_id: args.param_id,
+            default_x: args.default_x,
+            default_y: args.default_y,
+          };
+        } else if (args.action === 'sculpt_mesh_vertices') {
+          if (args.node_id === undefined || !args.edits || args.edits.length === 0) {
+            throw new McpTargetError(
+              'validation_error',
+              'sculpt_mesh_vertices requires node_id and at least one vertex edit',
+              400
+            );
+          }
+          payload = {
+            type: 'sculpt_mesh_vertices',
+            node_id: args.node_id,
+            param_id: args.param_id ?? null,
+            edits: args.edits,
           };
         } else if (args.action === 'set_node_opacity') {
           if (args.node_id === undefined || args.opacity === undefined) {

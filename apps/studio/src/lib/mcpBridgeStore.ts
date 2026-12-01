@@ -68,6 +68,29 @@ export const BridgeCommandPayloadSchema = z.discriminatedUnion('type', [
     padding_px: z.number().int().min(0).max(32).optional(),
   }),
   z.object({
+    type: z.literal('set_parameter_2d_default'),
+    param_id: z.number().int().positive(),
+    default_x: FiniteNumber,
+    default_y: FiniteNumber,
+  }),
+  z.object({
+    type: z.literal('commit_parameter_2d_default'),
+    param_id: z.number().int().positive(),
+  }),
+  z.object({
+    type: z.literal('sculpt_mesh_vertices'),
+    node_id: z.number().int().positive(),
+    param_id: z.number().int().positive().nullable(),
+    edits: z
+      .array(
+        z.object({
+          vertex_index: z.number().int().min(0),
+          world_position: z.tuple([FiniteNumber, FiniteNumber]),
+        })
+      )
+      .min(1),
+  }),
+  z.object({
     type: z.literal('undo'),
   }),
   z.object({
