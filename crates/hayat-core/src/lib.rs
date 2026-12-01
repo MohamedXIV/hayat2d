@@ -1,3 +1,4 @@
+pub mod automesher;
 pub mod command;
 pub mod draw_list;
 pub mod error;
@@ -7,6 +8,7 @@ pub mod ids;
 pub mod math;
 pub mod mesh;
 pub mod param;
+pub mod psd;
 pub mod scene;
 
 pub use command::{
@@ -29,6 +31,11 @@ pub use math::{
 };
 pub use mesh::MeshRestData;
 pub use param::{InterpolateMode, Keyform1D, Parameter1D, ParameterSnapshot, KEYFORM_MATCH_EPSILON};
+pub use automesher::{
+    generate_alpha_mesh, remap_parameter_to_new_mesh, AutoMeshOptions, AutoMeshOutput,
+    AutoMeshStats, MeshWorldRect, MAX_AUTO_MESH_DENSITY, MIN_AUTO_MESH_DENSITY,
+};
+pub use psd::{build_sample_psd_bytes, import_psd_document, PsdImportLoss, PsdImportReport};
 pub use scene::{
     CoreDocument, SceneNode, SceneNodeSummary, TextureAsset, DEFAULT_PROJECT_ID,
     MAX_TEXTURE_DIMENSION,
@@ -792,6 +799,173 @@ mod tests {
         assert!(matches!(
             CoreDocument::from_hayat_json(&cyclic_json),
             Err(CoreError::HierarchyCycle { .. })
+        ));
+    }
+
+    #[test]
+    fn slice05_auto_mesher_prunes_empty_alpha_preserves_parameter_and_is_undoable() {
+        let mut doc = fixtures::coral_puppet_fixture().unwrap();
+        let project_id = doc.project_id().to_string();
+
+        // Hair Crest (NodeId 5) starts as a full 3x3 grid (16 vertices, 18 triangles)
+        let before_mesh = doc.mesh(MeshId(5)).unwrap().clone();
+        assert_eq!(before_mesh.positions.len(), 16);
+
+        // Run alpha-contour auto-mesh at density 8 -> should prune empty corners and stay valid CCW
+        let res = doc
+            .apply_command(CommandEnvelope {
+                version: COMMAND_SCHEMA_VERSION,
+                command_id: "s05-automesh-hair".to_string(),
+                project_id: project_id.clone(),
+                base_revision: doc.document_revision(),
+                actor: CommandActor::human("Human"),
+                payload: CommandPayload::AutoMeshNode {
+                    node_id: NodeId(5),
+                    density: 8,
+                    alpha_threshold: 12,
+                    padding_px: 2,
+                },
+            })
+            .unwrap();
+        assert!(res.summary.contains("pruned"));
+        let after_mesh = doc.mesh(MeshId(5)).unwrap().clone();
+        assert!(after_mesh.validate().is_ok());
+        assert_ne!(after_mesh.positions.len(), before_mesh.positions.len());
+
+        // Hair Sway (ParamId 1, bound to Hair Crest node 5) must still evaluate cleanly after remapping
+        let dl_neutral = doc.evaluate_draw_list().unwrap();
+        let hair_neutral = dl_neutral
+            .items
+            .iter()
+            .find(|i| i.node_id == NodeId(5))
+            .unwrap()
+            .positions
+            .clone();
+        doc.set_parameter_preview(ParamId(1), 1.0).unwrap();
+        let dl_swayed = doc.evaluate_draw_list().unwrap();
+        let hair_swayed = dl_swayed
+            .items
+            .iter()
+            .find(|i| i.node_id == NodeId(5))
+            .unwrap()
+            .positions
+            .clone();
+        let max_shift = hair_neutral
+            .chunks_exact(2)
+            .zip(hair_swayed.chunks_exact(2))
+            .map(|(a, b)| (a[0] - b[0]).hypot(a[1] - b[1]))
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_shift > 0.08,
+            "Hair Sway deformation should remain active after auto-meshing (shift={max_shift})"
+        );
+        doc.discard_parameter_preview(ParamId(1)).unwrap();
+
+        // Undo restores the exact original 16-vertex rest mesh cleanly
+        doc.apply_command(CommandEnvelope {
+            version: COMMAND_SCHEMA_VERSION,
+            command_id: "s05-undo-automesh".to_string(),
+            project_id: project_id.clone(),
+            base_revision: doc.document_revision(),
+            actor: CommandActor::human("Human"),
+            payload: CommandPayload::Undo,
+        })
+        .unwrap();
+        assert_eq!(doc.mesh(MeshId(5)).unwrap().positions.len(), 16);
+
+        // Import a brand-new PNG part layer atomically + undo
+        let mut rgba = vec![0u8; 32 * 32 * 4];
+        for y in 6..26 {
+            for x in 6..26 {
+                let idx = (y * 32 + x) * 4;
+                rgba[idx] = 255;
+                rgba[idx + 1] = 107;
+                rgba[idx + 2] = 120;
+                rgba[idx + 3] = 255;
+            }
+        }
+        doc.apply_command(CommandEnvelope {
+            version: COMMAND_SCHEMA_VERSION,
+            command_id: "s05-import-badge".to_string(),
+            project_id: project_id.clone(),
+            base_revision: doc.document_revision(),
+            actor: CommandActor::human("Human"),
+            payload: CommandPayload::ImportPartLayer {
+                name: "Accessory Badge".to_string(),
+                parent_id: Some(NodeId(1)),
+                draw_order: 35,
+                width: 32,
+                height: 32,
+                position: [0.2, 0.1],
+                target_width: 0.4,
+                opacity: 1.0,
+                visible: true,
+                auto_mesh_density: 5,
+                straight_srgb_rgba: rgba,
+            },
+        })
+        .unwrap();
+        assert_eq!(doc.scene_nodes_summary().len(), 7);
+        assert_eq!(doc.evaluate_draw_list().unwrap().items.len(), 7);
+
+        // Undo removes the newly imported part completely
+        doc.apply_command(CommandEnvelope {
+            version: COMMAND_SCHEMA_VERSION,
+            command_id: "s05-undo-import".to_string(),
+            project_id,
+            base_revision: doc.document_revision(),
+            actor: CommandActor::human("Human"),
+            payload: CommandPayload::Undo,
+        })
+        .unwrap();
+        assert_eq!(doc.scene_nodes_summary().len(), 6);
+    }
+
+    #[test]
+    fn slice05_binary_psd_import_decodes_rle_layers_reports_losses_and_rejects_malformed() {
+        let psd_bytes = build_sample_psd_bytes();
+        let (doc, report) =
+            CoreDocument::from_psd_bytes(&psd_bytes, "Sample Emblem.psd", 6).unwrap();
+
+        assert_eq!(report.source_width, 256);
+        assert_eq!(report.source_height, 256);
+        assert_eq!(report.total_layers_seen, 5);
+        assert_eq!(report.imported_parts, 4);
+        assert_eq!(report.skipped_layers, 1);
+
+        assert!(
+            report
+                .losses
+                .iter()
+                .any(|l| l.kind == "blend_mode_fallback" && l.layer_name == "Multiply Rim Shade"),
+            "Expected blend_mode_fallback loss report, got {:?}",
+            report.losses
+        );
+        assert!(
+            report
+                .losses
+                .iter()
+                .any(|l| l.kind == "empty_layer_skipped" && l.layer_name == "Empty Guide Layer"),
+            "Expected empty_layer_skipped loss report, got {:?}",
+            report.losses
+        );
+
+        let dl = doc.evaluate_draw_list().unwrap();
+        assert_eq!(dl.items.len(), 4);
+        assert_eq!(dl.items[0].node_name, "Navy Crest Base");
+        assert_eq!(dl.items[3].node_name, "Lagoon Star");
+        for item in &dl.items {
+            assert!(item.rest_signed_area > 0.0);
+        }
+
+        // Malformed / truncated / wrong-signature PSDs rejected cleanly
+        assert!(matches!(
+            CoreDocument::from_psd_bytes(b"NOT_A_PSD", "bad.psd", 6),
+            Err(CoreError::InvalidPsd { .. })
+        ));
+        assert!(matches!(
+            CoreDocument::from_psd_bytes(&psd_bytes[..32], "trunc.psd", 6),
+            Err(CoreError::InvalidPsd { .. })
         ));
     }
 }

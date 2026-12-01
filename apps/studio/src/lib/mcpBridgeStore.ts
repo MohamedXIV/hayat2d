@@ -61,6 +61,13 @@ export const BridgeCommandPayloadSchema = z.discriminatedUnion('type', [
     name: z.string().trim().min(1).max(64),
   }),
   z.object({
+    type: z.literal('auto_mesh_node'),
+    node_id: z.number().int().positive(),
+    density: z.number().int().min(2).max(12),
+    alpha_threshold: z.number().int().min(0).max(255).optional(),
+    padding_px: z.number().int().min(0).max(32).optional(),
+  }),
+  z.object({
     type: z.literal('undo'),
   }),
   z.object({

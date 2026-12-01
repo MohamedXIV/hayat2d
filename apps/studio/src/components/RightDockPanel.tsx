@@ -15,6 +15,7 @@ import {
   PowerOff,
   Redo2,
   RotateCcw,
+  Scan,
   SlidersHorizontal,
   Undo2,
   User,
@@ -46,6 +47,7 @@ interface RightDockPanelProps {
   onSetNodeDrawOrder: (nodeId: number, drawOrder: number) => void;
   onReparentNode: (nodeId: number, parentId: number | null) => void;
   onReplaceNodeTexture: (textureId: number, file: File) => void;
+  onAutoMeshNode: (nodeId: number, density: number) => void;
   onSnapToKeyform: (paramId: number, keyValue: number) => void;
   history: HistoryStateSnapshot | null;
   onUndo: () => void;
@@ -121,6 +123,7 @@ export function RightDockPanel({
   onSetNodeDrawOrder,
   onReparentNode,
   onReplaceNodeTexture,
+  onAutoMeshNode,
   onSnapToKeyform,
   history,
   onUndo,
@@ -139,6 +142,7 @@ export function RightDockPanel({
   const [syDraft, setSyDraft] = useState('1.00');
   const [drawOrderDraft, setDrawOrderDraft] = useState('0');
   const [opacityDraft, setOpacityDraft] = useState(100);
+  const [autoMeshDensity, setAutoMeshDensity] = useState(6);
   const opacityDraggingRef = useRef(false);
   const textureInputRef = useRef<HTMLInputElement | null>(null);
   const [copiedField, setCopiedField] = useState<string | null>(null);
@@ -618,21 +622,27 @@ export function RightDockPanel({
 
               <Separator />
 
-              {/* Mesh Geometry Readout */}
-              <div>
-                <h2 className="font-display mb-2 text-[11px] font-bold uppercase tracking-wider text-[var(--fg-secondary)]">
+              {/* Mesh Geometry Readout & Alpha-Contour Auto-Mesh */}
+              <div className="space-y-2.5">
+                <h2 className="font-display text-[11px] font-bold uppercase tracking-wider text-[var(--fg-secondary)]">
                   Mesh Geometry
                 </h2>
                 <dl className="tabular-nums grid grid-cols-2 gap-x-3 gap-y-1.5 text-xs">
                   <div className="flex justify-between">
                     <dt className="text-[var(--fg-muted)]">Vertices</dt>
-                    <dd className="font-mono font-medium text-[var(--fg-primary)]">
+                    <dd
+                      data-testid="inspector-vertex-count"
+                      className="font-mono font-medium text-[var(--fg-primary)]"
+                    >
                       {selectedNode.vertexCount}
                     </dd>
                   </div>
                   <div className="flex justify-between">
                     <dt className="text-[var(--fg-muted)]">Triangles</dt>
-                    <dd className="font-mono font-medium text-[var(--fg-primary)]">
+                    <dd
+                      data-testid="inspector-triangle-count"
+                      className="font-mono font-medium text-[var(--fg-primary)]"
+                    >
                       {selectedNode.triangleCount}
                     </dd>
                   </div>
@@ -649,6 +659,51 @@ export function RightDockPanel({
                     </dd>
                   </div>
                 </dl>
+
+                <div
+                  className="space-y-2 rounded border p-2"
+                  style={{
+                    backgroundColor: 'var(--dcc-bar)',
+                    borderColor: 'var(--dcc-border)',
+                  }}
+                >
+                  <div className="flex items-center justify-between text-[11px]">
+                    <label
+                      htmlFor="inspector-automesh-density"
+                      className="font-medium text-[var(--fg-secondary)]"
+                    >
+                      Auto-Mesh Density
+                    </label>
+                    <span className="tabular-nums font-mono text-[11px] text-[var(--accent-lagoon)]">
+                      {autoMeshDensity}×{autoMeshDensity}
+                    </span>
+                  </div>
+                  <input
+                    id="inspector-automesh-density"
+                    data-testid="inspector-automesh-density"
+                    type="range"
+                    min={3}
+                    max={10}
+                    step={1}
+                    value={autoMeshDensity}
+                    onChange={(e) => setAutoMeshDensity(Number(e.target.value))}
+                    className="h-1.5 w-full cursor-pointer accent-[var(--accent-lagoon)]"
+                  />
+                  <button
+                    type="button"
+                    data-testid="inspector-automesh-btn"
+                    onClick={() => onAutoMeshNode(selectedNode.nodeId, autoMeshDensity)}
+                    className="flex h-7 w-full items-center justify-center gap-1.5 rounded border px-2 text-xs font-medium text-[var(--fg-primary)] transition-colors hover:bg-[var(--dcc-panel-hover)]"
+                    style={{
+                      backgroundColor:
+                        'color-mix(in srgb, var(--accent-lagoon) 14%, var(--dcc-panel))',
+                      borderColor: 'var(--accent-lagoon)',
+                    }}
+                  >
+                    <Scan className="h-3.5 w-3.5 text-[var(--accent-lagoon)]" aria-hidden="true" />
+                    Auto-Mesh Contour
+                  </button>
+                </div>
               </div>
 
               {/* Active Parameter Keyforms */}

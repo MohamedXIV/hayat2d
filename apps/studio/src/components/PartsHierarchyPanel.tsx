@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useMemo, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import {
   ChevronDown,
   ChevronRight,
@@ -8,6 +8,7 @@ import {
   EyeOff,
   FolderTree,
   Hexagon,
+  ImagePlus,
 } from 'lucide-react';
 import type { SceneNodeSummary } from '@hayat2d/sdk';
 
@@ -17,6 +18,7 @@ interface PartsHierarchyPanelProps {
   selectedNodeId: number | null;
   onSelectNode: (nodeId: number) => void;
   onToggleNodeVisibility: (nodeId: number, nextVisible: boolean) => void;
+  onImportPngLayer: (file: File) => void;
 }
 
 interface TreeRow {
@@ -31,9 +33,11 @@ export function PartsHierarchyPanel({
   selectedNodeId,
   onSelectNode,
   onToggleNodeVisibility,
+  onImportPngLayer,
 }: PartsHierarchyPanelProps) {
   const [rootExpanded, setRootExpanded] = useState(true);
   const [collapsedIds, setCollapsedIds] = useState<Set<number>>(() => new Set());
+  const pngInputRef = useRef<HTMLInputElement | null>(null);
 
   const treeRows = useMemo<TreeRow[]>(() => {
     const byParent = new Map<number | null, SceneNodeSummary[]>();
@@ -97,12 +101,44 @@ export function PartsHierarchyPanel({
         <span className="font-display text-[11px] font-bold uppercase tracking-wider text-[var(--fg-secondary)]">
           Parts
         </span>
-        <span
-          data-testid="parts-count"
-          className="tabular-nums font-mono text-[10px] text-[var(--fg-muted)]"
-        >
-          {nodes.length} {nodes.length === 1 ? 'part' : 'parts'}
-        </span>
+        <div className="flex items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => pngInputRef.current?.click()}
+            aria-label="Import PNG as new part layer"
+            title="Add auto-meshed PNG part layer"
+            data-testid="parts-add-png-btn"
+            className="flex h-5 items-center gap-1 rounded border px-1.5 text-[10px] font-medium text-[var(--fg-secondary)] transition-colors hover:bg-[var(--dcc-panel-hover)] hover:text-[var(--fg-primary)]"
+            style={{
+              backgroundColor: 'var(--dcc-bar)',
+              borderColor: 'var(--dcc-border)',
+            }}
+          >
+            <ImagePlus className="h-2.5 w-2.5 text-[var(--accent-lagoon)]" aria-hidden="true" />
+            <span>+ PNG</span>
+          </button>
+          <input
+            ref={pngInputRef}
+            type="file"
+            accept="image/png,image/webp,image/*"
+            data-testid="parts-add-png-input"
+            aria-label="Choose PNG image to add as part layer"
+            className="hidden"
+            onChange={(e) => {
+              const file = e.target.files?.[0];
+              if (file) {
+                onImportPngLayer(file);
+              }
+              e.target.value = '';
+            }}
+          />
+          <span
+            data-testid="parts-count"
+            className="tabular-nums font-mono text-[10px] text-[var(--fg-muted)]"
+          >
+            {nodes.length} {nodes.length === 1 ? 'part' : 'parts'}
+          </span>
+        </div>
       </div>
 
       <div className="dcc-scroll flex-1 overflow-y-auto p-1.5">

@@ -427,3 +427,130 @@ test('Slice 04 WASM/SDK parity: Coral Puppet multi-part hierarchy, visibility, r
   }
 });
 
+test('Slice 05 WASM/SDK parity: Alpha-Contour Auto-Mesh, PNG part import, and binary RLE PSD import with loss report', async () => {
+  const { COMMAND_SCHEMA_VERSION } = await import('./index');
+
+  // 1. Auto-Mesh on Coral Puppet Hair Crest (node 5) + Hair Sway preservation + Undo
+  const engine = await HayatEngine.createFixture('coral-puppet');
+  try {
+    const beforeHair = engine.getSceneNodes().find((n) => n.nodeId === 5)!;
+    assert.equal(beforeHair.vertexCount, 16);
+
+    const meshRes = engine.applyCommand({
+      version: COMMAND_SCHEMA_VERSION,
+      command_id: 's05-automesh-hair',
+      project_id: engine.getProjectId(),
+      base_revision: engine.getDocumentRevision(),
+      actor: { kind: 'human', label: 'Human' },
+      payload: { type: 'auto_mesh_node', node_id: 5, density: 8 },
+    });
+    assert.equal(meshRes.deduplicated, false);
+
+    const afterHair = engine.getSceneNodes().find((n) => n.nodeId === 5)!;
+    assert.notEqual(afterHair.vertexCount, 16);
+    assert.ok(afterHair.vertexCount < 81, 'transparent corner cells should be pruned');
+    assert.ok(afterHair.triangleCount >= 4, 'auto-mesh should produce valid CCW triangles');
+
+    // Hair Sway parameter (param 1) still deforms the regenerated hair mesh
+    const neutralItem = engine.getDrawList().items.find((i) => i.nodeId === 5)!;
+    const neutralPos = Array.from(neutralItem.positions);
+    engine.setParameterPreview(1, 1.0);
+    const swayedItem = engine.getDrawList().items.find((i) => i.nodeId === 5)!;
+    const maxDelta = swayedItem.positions.reduce(
+      (acc, v, idx) => Math.max(acc, Math.abs(v - neutralPos[idx])),
+      0
+    );
+    assert.ok(maxDelta > 0.05, 'Hair Sway parameter should stay smoothly bound after auto-mesh');
+    engine.discardParameterPreview(1);
+
+    // Undo restores exact original 16-vertex mesh
+    engine.applyCommand({
+      version: COMMAND_SCHEMA_VERSION,
+      command_id: 's05-undo-automesh',
+      project_id: engine.getProjectId(),
+      base_revision: engine.getDocumentRevision(),
+      actor: { kind: 'human', label: 'Human' },
+      payload: { type: 'undo' },
+    });
+    assert.equal(engine.getSceneNodes().find((n) => n.nodeId === 5)!.vertexCount, 16);
+
+    // 2. Import new PNG part layer atomically + Undo
+    const w = 16;
+    const h = 16;
+    const rgba = new Uint8Array(w * h * 4);
+    for (let y = 2; y < 14; y++) {
+      for (let x = 2; x < 14; x++) {
+        const off = (y * w + x) * 4;
+        rgba[off] = 255;
+        rgba[off + 1] = 107;
+        rgba[off + 2] = 120;
+        rgba[off + 3] = 255;
+      }
+    }
+    engine.importPartLayerCommand({
+      commandId: 's05-import-png',
+      baseRevision: engine.getDocumentRevision(),
+      actorLabel: 'Human',
+      name: 'Coral Badge',
+      parentId: null,
+      drawOrder: 40,
+      width: w,
+      height: h,
+      position: [0.2, 0.1],
+      targetWidth: 0.7,
+      opacity: 0.95,
+      visible: true,
+      autoMeshDensity: 5,
+      straightSrgbRgba: rgba,
+    });
+    assert.equal(engine.getSceneNodes().length, 7);
+    assert.equal(engine.getSceneNodes().find((n) => n.name === 'Coral Badge')?.drawOrder, 40);
+
+    engine.applyCommand({
+      version: COMMAND_SCHEMA_VERSION,
+      command_id: 's05-undo-png',
+      project_id: engine.getProjectId(),
+      base_revision: engine.getDocumentRevision(),
+      actor: { kind: 'human', label: 'Human' },
+      payload: { type: 'undo' },
+    });
+    assert.equal(engine.getSceneNodes().length, 6);
+  } finally {
+    engine.dispose();
+  }
+
+  // 3. Real binary PackBits RLE PSD import + explicit loss report + malformed rejection
+  const psdBytes = await HayatEngine.buildSamplePsdBytes();
+  assert.equal(String.fromCharCode(...psdBytes.slice(0, 4)), '8BPS');
+
+  const { engine: psdEngine, report } = await HayatEngine.fromPsdBytes(
+    psdBytes,
+    'living-coral-emblem.psd',
+    6
+  );
+  try {
+    assert.equal(report.sourceWidth, 256);
+    assert.equal(report.sourceHeight, 256);
+    assert.equal(report.importedParts, 4);
+    assert.equal(report.skippedLayers, 1);
+    assert.equal(report.losses.length, 2);
+    assert.ok(
+      report.losses.some((l) => l.kind === 'blend_mode_fallback' && l.layerName === 'Multiply Rim Shade')
+    );
+    assert.ok(
+      report.losses.some((l) => l.kind === 'empty_layer_skipped' && l.layerName === 'Empty Guide Layer')
+    );
+    assert.equal(psdEngine.getSceneNodes().length, 4);
+    assert.equal(psdEngine.getDrawList().items.length, 4);
+  } finally {
+    psdEngine.dispose();
+  }
+
+  await assert.rejects(
+    () => HayatEngine.fromPsdBytes(new Uint8Array([0, 1, 2, 3]), 'broken.psd', 6),
+    (err: unknown) =>
+      err instanceof HayatSdkError && err.code === 'CORE_VALIDATION_ERROR'
+  );
+});
+
+

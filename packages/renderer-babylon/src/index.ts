@@ -236,6 +236,7 @@ export class BabylonDrawListRenderer {
     nodeId: number;
     vertexCount: number;
     indexCount: number;
+    indices: Uint32Array;
     mesh: Mesh;
     material: ShaderMaterial;
     positions3d: Float32Array;
@@ -609,11 +610,17 @@ export class BabylonDrawListRenderer {
       this.artworkEntries.length === drawList.items.length &&
       drawList.items.every((item, idx) => {
         const entry = this.artworkEntries[idx];
-        return (
-          entry.nodeId === item.nodeId &&
-          entry.vertexCount === item.vertexCount &&
-          entry.indexCount === item.indexCount
-        );
+        if (
+          entry.nodeId !== item.nodeId ||
+          entry.vertexCount !== item.vertexCount ||
+          entry.indexCount !== item.indexCount
+        ) {
+          return false;
+        }
+        for (let k = 0; k < item.indexCount; k++) {
+          if (entry.indices[k] !== item.indices[k]) return false;
+        }
+        return true;
       });
 
     if (canReuse) {
@@ -634,6 +641,7 @@ export class BabylonDrawListRenderer {
           pos3d[v * 3 + 2] = 0;
         }
         entry.mesh.updateVerticesData(VertexBuffer.PositionKind, pos3d, false, false);
+        entry.mesh.updateVerticesData(VertexBuffer.UVKind, item.uvs, false, false);
         entry.mesh.refreshBoundingInfo();
         entry.mesh.alphaIndex = idx;
 
@@ -695,6 +703,7 @@ export class BabylonDrawListRenderer {
         nodeId: item.nodeId,
         vertexCount: item.vertexCount,
         indexCount: item.indexCount,
+        indices: new Uint32Array(item.indices),
         mesh,
         material: mat,
         positions3d,

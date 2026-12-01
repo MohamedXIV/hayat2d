@@ -17,7 +17,10 @@ export const hayatwasmengine_draw_item_count: (a: number) => number;
 export const hayatwasmengine_draw_item_meta_json: (a: number, b: number) => [number, number, number, number];
 export const hayatwasmengine_evaluate: (a: number) => [number, number];
 export const hayatwasmengine_from_document_json: (a: number, b: number) => [number, number, number];
+export const hayatwasmengine_from_psd_bytes: (a: number, b: number, c: number, d: number, e: number) => [number, number, number];
 export const hayatwasmengine_history_json: (a: number) => [number, number, number, number];
+export const hayatwasmengine_import_part_layer_command_json: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number, m: number, n: number, o: number, p: number, q: number, r: number, s: number, t: number) => [number, number, number, number];
+export const hayatwasmengine_last_import_report_json: (a: number) => [number, number, number, number];
 export const hayatwasmengine_new: (a: number, b: number) => [number, number, number];
 export const hayatwasmengine_parameters_json: (a: number) => [number, number, number, number];
 export const hayatwasmengine_project_id: (a: number) => [number, number];
@@ -29,6 +32,7 @@ export const hayatwasmengine_set_node_transform: (a: number, b: number, c: numbe
 export const hayatwasmengine_set_parameter_preview: (a: number, b: number, c: number) => [number, number, number, number];
 export const hayatwasmengine_texture_meta_json: (a: number, b: number) => [number, number, number, number];
 export const hayatwasmengine_validate_mesh: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => [number, number, number];
+export const sample_psd_bytes: () => [number, number];
 export const __wbindgen_export_0: WebAssembly.Table;
 export const __wbindgen_free: (a: number, b: number, c: number) => void;
 export const __externref_table_dealloc: (a: number) => void;

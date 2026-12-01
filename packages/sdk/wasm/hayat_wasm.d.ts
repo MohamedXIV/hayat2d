@@ -9,6 +9,7 @@
  *   invalidate views held by TypeScript callers or renderer adapters.
  * - Callers must call `free()` (wrapped by SDK `dispose()`) when done.
  */
+export function sample_psd_bytes(): Uint8Array;
 export class HayatWasmEngine {
   free(): void;
   /**
@@ -23,6 +24,11 @@ export class HayatWasmEngine {
    * Validates a candidate custom mesh through hayat-core without JS math duplication.
    */
   validate_mesh(mesh_id: number, positions: Float32Array, uvs: Float32Array, indices: Uint32Array): number;
+  /**
+   * Imports a binary Adobe Photoshop PSD v1 (`8BPS`) file into a Hayat2D document,
+   * auto-meshing every layer and preserving an explicit compatibility loss report.
+   */
+  static from_psd_bytes(psd_bytes: Uint8Array, project_name: string, auto_mesh_density: number): HayatWasmEngine;
   /**
    * Number of draw items in the evaluated DrawList.
    */
@@ -86,6 +92,10 @@ export class HayatWasmEngine {
    */
   copy_draw_item_indices(index: number): Uint32Array;
   /**
+   * Returns JSON PsdImportReport if this engine was imported from a PSD file, else null.
+   */
+  last_import_report_json(): string | undefined;
+  /**
    * Serializes the persisted document state into the canonical versioned native `.hayat` format.
    */
   serialize_document_json(): string;
@@ -114,6 +124,11 @@ export class HayatWasmEngine {
    * rather than serializing large binary pixel arrays through JSON.
    */
   replace_texture_command_json(command_id: string, base_revision: number, actor_label: string, texture_id: number, width: number, height: number, straight_srgb_rgba: Uint8Array): string;
+  /**
+   * Applies an atomic, undoable `ImportPartLayer` command with binary RGBA bytes and Rust
+   * alpha-contour auto-meshing so Studio can add PNG/WebP artwork layers without JSON bloat.
+   */
+  import_part_layer_command_json(command_id: string, base_revision: number, actor_label: string, name: string, parent_id: number | null | undefined, draw_order: number, width: number, height: number, pos_x: number, pos_y: number, target_width: number, opacity: number, visible: boolean, auto_mesh_density: number, straight_srgb_rgba: Uint8Array): string;
   /**
    * Constructs an engine handle preloaded with one of the canonical Slice 01–04 fixtures.
    */
@@ -144,7 +159,10 @@ export interface InitOutput {
   readonly hayatwasmengine_draw_item_meta_json: (a: number, b: number) => [number, number, number, number];
   readonly hayatwasmengine_evaluate: (a: number) => [number, number];
   readonly hayatwasmengine_from_document_json: (a: number, b: number) => [number, number, number];
+  readonly hayatwasmengine_from_psd_bytes: (a: number, b: number, c: number, d: number, e: number) => [number, number, number];
   readonly hayatwasmengine_history_json: (a: number) => [number, number, number, number];
+  readonly hayatwasmengine_import_part_layer_command_json: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number, m: number, n: number, o: number, p: number, q: number, r: number, s: number, t: number) => [number, number, number, number];
+  readonly hayatwasmengine_last_import_report_json: (a: number) => [number, number, number, number];
   readonly hayatwasmengine_new: (a: number, b: number) => [number, number, number];
   readonly hayatwasmengine_parameters_json: (a: number) => [number, number, number, number];
   readonly hayatwasmengine_project_id: (a: number) => [number, number];
@@ -156,6 +174,7 @@ export interface InitOutput {
   readonly hayatwasmengine_set_parameter_preview: (a: number, b: number, c: number) => [number, number, number, number];
   readonly hayatwasmengine_texture_meta_json: (a: number, b: number) => [number, number, number, number];
   readonly hayatwasmengine_validate_mesh: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => [number, number, number];
+  readonly sample_psd_bytes: () => [number, number];
   readonly __wbindgen_export_0: WebAssembly.Table;
   readonly __wbindgen_free: (a: number, b: number, c: number) => void;
   readonly __externref_table_dealloc: (a: number) => void;

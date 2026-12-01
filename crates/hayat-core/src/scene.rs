@@ -138,6 +138,7 @@ pub struct SceneNodeSummary {
 #[derive(Debug, Clone)]
 struct PersistedSnapshot {
     textures: BTreeMap<TextureId, Arc<TextureAsset>>,
+    meshes: BTreeMap<MeshId, MeshRestData>,
     nodes: BTreeMap<NodeId, SceneNode>,
     parameters: BTreeMap<ParamId, Parameter1D>,
 }
@@ -226,6 +227,161 @@ impl CoreDocument {
 
     pub fn textures_iter(&self) -> impl Iterator<Item = &TextureAsset> {
         self.textures.values().map(|arc| arc.as_ref())
+    }
+
+    /// Imports a binary Adobe Photoshop PSD v1 (`8BPS`) document into a canonical Hayat2D
+    /// CoreDocument with alpha-contour auto-meshed parts and an explicit loss report.
+    pub fn from_psd_bytes(
+        bytes: &[u8],
+        project_name: &str,
+        auto_mesh_density: u32,
+    ) -> Result<(Self, crate::psd::PsdImportReport), CoreError> {
+        crate::psd::import_psd_document(bytes, project_name, auto_mesh_density)
+    }
+
+    fn next_texture_id(&self) -> TextureId {
+        TextureId(
+            self.textures
+                .keys()
+                .map(|id| id.0)
+                .max()
+                .unwrap_or(0)
+                .saturating_add(1),
+        )
+    }
+
+    fn next_mesh_id(&self) -> MeshId {
+        MeshId(
+            self.meshes
+                .keys()
+                .map(|id| id.0)
+                .max()
+                .unwrap_or(0)
+                .saturating_add(1),
+        )
+    }
+
+    fn next_node_id(&self) -> NodeId {
+        NodeId(
+            self.nodes
+                .keys()
+                .map(|id| id.0)
+                .max()
+                .unwrap_or(0)
+                .saturating_add(1),
+        )
+    }
+
+    /// Runs the Rust alpha-contour auto-mesher on an existing node's texture while preserving
+    /// its full UV world bounds and smoothly remapping any bound 1D parameter keyforms.
+    pub fn auto_mesh_node(
+        &mut self,
+        node_id: NodeId,
+        options: crate::automesher::AutoMeshOptions,
+    ) -> Result<crate::automesher::AutoMeshStats, CoreError> {
+        let node = self
+            .nodes
+            .get(&node_id)
+            .ok_or(CoreError::UnknownNode { node_id })?;
+        let mesh_id = node.mesh_id;
+        let texture_id = node.texture_id;
+
+        let old_mesh = self
+            .meshes
+            .get(&mesh_id)
+            .ok_or(CoreError::UnknownMesh { mesh_id })?
+            .clone();
+        let texture = self
+            .textures
+            .get(&texture_id)
+            .ok_or(CoreError::UnknownTexture { texture_id })?
+            .clone();
+
+        let full_rect = crate::automesher::MeshWorldRect::from_existing_mesh(&old_mesh);
+        let output = crate::automesher::generate_alpha_mesh(mesh_id, &texture, full_rect, options)?;
+
+        // Remap any 1D parameters bound to this node so animations keep working cleanly!
+        for param in self.parameters.values_mut() {
+            if param.node_id == node_id {
+                crate::automesher::remap_parameter_to_new_mesh(param, &old_mesh, &output.mesh);
+            }
+        }
+
+        self.meshes.insert(mesh_id, output.mesh);
+        Ok(output.stats)
+    }
+
+    /// Creates a new textured, auto-meshed SceneNode layer atomically inside this document.
+    #[allow(clippy::too_many_arguments)]
+    pub fn import_part_layer(
+        &mut self,
+        name: String,
+        parent_id: Option<NodeId>,
+        draw_order: i32,
+        width: u32,
+        height: u32,
+        position: [f32; 2],
+        target_width: f32,
+        opacity: f32,
+        visible: bool,
+        auto_mesh_density: u32,
+        straight_srgb_rgba: Vec<u8>,
+    ) -> Result<(NodeId, crate::automesher::AutoMeshStats), CoreError> {
+        let trimmed = name.trim();
+        let next_nid = self.next_node_id();
+        if trimmed.is_empty() || trimmed.len() > 64 {
+            return Err(CoreError::EmptyNodeName { node_id: next_nid });
+        }
+        if !target_width.is_finite() || target_width <= 0.01 || target_width > 20.0 {
+            return Err(CoreError::NonFiniteValue {
+                field: "import.target_width",
+            });
+        }
+        if !position[0].is_finite() || !position[1].is_finite() {
+            return Err(CoreError::NonFiniteValue {
+                field: "import.position",
+            });
+        }
+        if !opacity.is_finite() || !(0.0..=1.0).contains(&opacity) {
+            return Err(CoreError::InvalidOpacity {
+                node_id: next_nid,
+                opacity,
+            });
+        }
+
+        let tex_id = self.next_texture_id();
+        let mesh_id = self.next_mesh_id();
+        let texture = TextureAsset::new(tex_id, width, height, straight_srgb_rgba)?;
+        let aspect = (height as f32) / (width as f32);
+        let world_rect = crate::automesher::MeshWorldRect::centered(
+            target_width,
+            target_width * aspect,
+        );
+        let auto = crate::automesher::generate_alpha_mesh(
+            mesh_id,
+            &texture,
+            world_rect,
+            crate::automesher::AutoMeshOptions {
+                density: auto_mesh_density,
+                ..crate::automesher::AutoMeshOptions::default()
+            },
+        )?;
+
+        self.add_texture(texture)?;
+        self.add_mesh(auto.mesh)?;
+        self.add_node(SceneNode {
+            id: next_nid,
+            name: trimmed.to_string(),
+            parent_id,
+            mesh_id,
+            texture_id: tex_id,
+            transform: Transform2D::new(position, 0.0, [1.0, 1.0]),
+            draw_order,
+            linear_tint: [1.0, 1.0, 1.0],
+            opacity,
+            visible,
+        })?;
+        Ok((next_nid, auto.stats))
     }
 
     pub fn meshes_iter(&self) -> impl Iterator<Item = &MeshRestData> {
@@ -819,6 +975,7 @@ impl CoreDocument {
     fn persisted_snapshot(&self) -> PersistedSnapshot {
         PersistedSnapshot {
             textures: self.textures.clone(),
+            meshes: self.meshes.clone(),
             nodes: self.nodes.clone(),
             parameters: self.parameters.clone(),
         }
@@ -826,6 +983,7 @@ impl CoreDocument {
 
     fn restore_persisted_snapshot(&mut self, snapshot: &PersistedSnapshot) {
         self.textures = snapshot.textures.clone();
+        self.meshes = snapshot.meshes.clone();
         self.nodes = snapshot.nodes.clone();
         self.parameters = snapshot.parameters.clone();
         self.preview_parameters.clear();
@@ -1122,6 +1280,68 @@ impl CoreDocument {
                             self.document_revision = self.document_revision.saturating_add(1);
                             format!("Replace texture #{} ({width}x{height})", texture_id.0)
                         }),
+                    CommandPayload::AutoMeshNode {
+                        node_id,
+                        density,
+                        alpha_threshold,
+                        padding_px,
+                    } => {
+                        let name = self
+                            .nodes
+                            .get(&node_id)
+                            .map(|n| n.name.clone())
+                            .unwrap_or_else(|| format!("Node#{}", node_id.0));
+                        self.auto_mesh_node(
+                            node_id,
+                            crate::automesher::AutoMeshOptions {
+                                density,
+                                alpha_threshold,
+                                padding_px,
+                            },
+                        )
+                        .map(|stats| {
+                            self.document_revision = self.document_revision.saturating_add(1);
+                            format!(
+                                "Auto-Mesh {name} ({}v · {}t, pruned {} empty)",
+                                stats.vertex_count, stats.triangle_count, stats.pruned_cells
+                            )
+                        })
+                    }
+                    CommandPayload::ImportPartLayer {
+                        name,
+                        parent_id,
+                        draw_order,
+                        width,
+                        height,
+                        position,
+                        target_width,
+                        opacity,
+                        visible,
+                        auto_mesh_density,
+                        straight_srgb_rgba,
+                    } => {
+                        let label = name.trim().to_string();
+                        self.import_part_layer(
+                            name,
+                            parent_id,
+                            draw_order,
+                            width,
+                            height,
+                            position,
+                            target_width,
+                            opacity,
+                            visible,
+                            auto_mesh_density,
+                            straight_srgb_rgba,
+                        )
+                        .map(|(_, stats)| {
+                            self.document_revision = self.document_revision.saturating_add(1);
+                            format!(
+                                "Import part '{label}' ({width}x{height}, {}v · {}t)",
+                                stats.vertex_count, stats.triangle_count
+                            )
+                        })
+                    }
                     CommandPayload::Undo | CommandPayload::Redo => unreachable!(),
                 };
 
@@ -1130,6 +1350,7 @@ impl CoreDocument {
                     Err(core_err) => {
                         // Roll back completely on any error for strict atomicity.
                         self.textures = before.textures;
+                        self.meshes = before.meshes;
                         self.nodes = before.nodes;
                         self.parameters = before.parameters;
                         self.preview_parameters = before_previews;

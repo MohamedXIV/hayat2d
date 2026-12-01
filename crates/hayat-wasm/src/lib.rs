@@ -1,6 +1,7 @@
 use hayat_core::{
-    fixtures, CommandApplyResult, CommandEnvelope, CommandRejection, CoreDocument, DrawList,
-    MeshId, MeshRestData, NodeId, ParamId, TextureId, Transform2D,
+    build_sample_psd_bytes, fixtures, CommandApplyResult, CommandEnvelope, CommandRejection,
+    CoreDocument, DrawList, MeshId, MeshRestData, NodeId, ParamId, PsdImportReport, TextureId,
+    Transform2D,
 };
 use serde::Serialize;
 use wasm_bindgen::prelude::*;
@@ -43,9 +44,15 @@ enum WasmCommandResponse {
 ///   invalidate views held by TypeScript callers or renderer adapters.
 /// - Callers must call `free()` (wrapped by SDK `dispose()`) when done.
 #[wasm_bindgen]
+pub fn sample_psd_bytes() -> Vec<u8> {
+    build_sample_psd_bytes()
+}
+
+#[wasm_bindgen]
 pub struct HayatWasmEngine {
     document: CoreDocument,
     last_draw_list: Option<DrawList>,
+    last_import_report: Option<PsdImportReport>,
 }
 
 #[wasm_bindgen]
@@ -58,6 +65,7 @@ impl HayatWasmEngine {
         let mut engine = HayatWasmEngine {
             document,
             last_draw_list: None,
+            last_import_report: None,
         };
         engine.evaluate()?;
         Ok(engine)
@@ -70,9 +78,39 @@ impl HayatWasmEngine {
         let mut engine = HayatWasmEngine {
             document,
             last_draw_list: None,
+            last_import_report: None,
         };
         engine.evaluate()?;
         Ok(engine)
+    }
+
+    /// Imports a binary Adobe Photoshop PSD v1 (`8BPS`) file into a Hayat2D document,
+    /// auto-meshing every layer and preserving an explicit compatibility loss report.
+    pub fn from_psd_bytes(
+        psd_bytes: &[u8],
+        project_name: &str,
+        auto_mesh_density: u32,
+    ) -> Result<HayatWasmEngine, JsValue> {
+        let (document, report) =
+            CoreDocument::from_psd_bytes(psd_bytes, project_name, auto_mesh_density)
+                .map_err(|err| JsValue::from_str(&err.to_string()))?;
+        let mut engine = HayatWasmEngine {
+            document,
+            last_draw_list: None,
+            last_import_report: Some(report),
+        };
+        engine.evaluate()?;
+        Ok(engine)
+    }
+
+    /// Returns JSON PsdImportReport if this engine was imported from a PSD file, else null.
+    pub fn last_import_report_json(&self) -> Result<Option<String>, JsValue> {
+        match &self.last_import_report {
+            Some(report) => serde_json::to_string(report)
+                .map(Some)
+                .map_err(|err| JsValue::from_str(&err.to_string())),
+            None => Ok(None),
+        }
     }
 
     /// Serializes the persisted document state into the canonical versioned native `.hayat` format.
@@ -161,6 +199,59 @@ impl HayatWasmEngine {
                 texture_id: TextureId(texture_id as u64),
                 width,
                 height,
+                straight_srgb_rgba: straight_srgb_rgba.to_vec(),
+            },
+        };
+
+        let response = match self.document.apply_command(envelope) {
+            Ok(result) => {
+                self.evaluate()?;
+                WasmCommandResponse::Ok { result }
+            }
+            Err(rejection) => WasmCommandResponse::Rejected { rejection },
+        };
+
+        serde_json::to_string(&response).map_err(|err| JsValue::from_str(&err.to_string()))
+    }
+
+    /// Applies an atomic, undoable `ImportPartLayer` command with binary RGBA bytes and Rust
+    /// alpha-contour auto-meshing so Studio can add PNG/WebP artwork layers without JSON bloat.
+    #[allow(clippy::too_many_arguments)]
+    pub fn import_part_layer_command_json(
+        &mut self,
+        command_id: &str,
+        base_revision: u32,
+        actor_label: &str,
+        name: &str,
+        parent_id: Option<u32>,
+        draw_order: i32,
+        width: u32,
+        height: u32,
+        pos_x: f32,
+        pos_y: f32,
+        target_width: f32,
+        opacity: f32,
+        visible: bool,
+        auto_mesh_density: u32,
+        straight_srgb_rgba: &[u8],
+    ) -> Result<String, JsValue> {
+        let envelope = CommandEnvelope {
+            version: hayat_core::COMMAND_SCHEMA_VERSION,
+            command_id: command_id.to_string(),
+            project_id: self.document.project_id().to_string(),
+            base_revision,
+            actor: hayat_core::CommandActor::human(actor_label),
+            payload: hayat_core::CommandPayload::ImportPartLayer {
+                name: name.to_string(),
+                parent_id: parent_id.map(|id| NodeId(id as u64)),
+                draw_order,
+                width,
+                height,
+                position: [pos_x, pos_y],
+                target_width,
+                opacity,
+                visible,
+                auto_mesh_density,
                 straight_srgb_rgba: straight_srgb_rgba.to_vec(),
             },
         };

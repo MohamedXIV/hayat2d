@@ -18,6 +18,27 @@ function getStringFromWasm0(ptr, len) {
     return cachedTextDecoder.decode(getUint8ArrayMemory0().subarray(ptr, ptr + len));
 }
 
+function getArrayU8FromWasm0(ptr, len) {
+    ptr = ptr >>> 0;
+    return getUint8ArrayMemory0().subarray(ptr / 1, ptr / 1 + len);
+}
+/**
+ * Thin WASM host handle owning a single CoreDocument and its latest evaluated DrawList.
+ *
+ * Buffer ownership contract:
+ * - All geometry, matrix, and texture getters return freshly copied JS TypedArrays (`Vec<T>` ->
+ *   `Float32Array` / `Uint32Array` / `Uint8Array`) so WASM linear memory growth can never
+ *   invalidate views held by TypeScript callers or renderer adapters.
+ * - Callers must call `free()` (wrapped by SDK `dispose()`) when done.
+ * @returns {Uint8Array}
+ */
+export function sample_psd_bytes() {
+    const ret = wasm.sample_psd_bytes();
+    var v1 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
+    wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
+    return v1;
+}
+
 function takeFromExternrefTable0(idx) {
     const value = wasm.__wbindgen_export_0.get(idx);
     wasm.__externref_table_dealloc(idx);
@@ -58,9 +79,11 @@ function passArray32ToWasm0(arg, malloc) {
     return ptr;
 }
 
-function getArrayU8FromWasm0(ptr, len) {
-    ptr = ptr >>> 0;
-    return getUint8ArrayMemory0().subarray(ptr / 1, ptr / 1 + len);
+function passArray8ToWasm0(arg, malloc) {
+    const ptr = malloc(arg.length * 1, 1) >>> 0;
+    getUint8ArrayMemory0().set(arg, ptr / 1);
+    WASM_VECTOR_LEN = arg.length;
+    return ptr;
 }
 
 const cachedTextEncoder = (typeof TextEncoder !== 'undefined' ? new TextEncoder('utf-8') : { encode: () => { throw Error('TextEncoder not available') } } );
@@ -127,25 +150,14 @@ function getArrayU32FromWasm0(ptr, len) {
     return getUint32ArrayMemory0().subarray(ptr / 4, ptr / 4 + len);
 }
 
-function passArray8ToWasm0(arg, malloc) {
-    const ptr = malloc(arg.length * 1, 1) >>> 0;
-    getUint8ArrayMemory0().set(arg, ptr / 1);
-    WASM_VECTOR_LEN = arg.length;
-    return ptr;
+function isLikeNone(x) {
+    return x === undefined || x === null;
 }
 
 const HayatWasmEngineFinalization = (typeof FinalizationRegistry === 'undefined')
     ? { register: () => {}, unregister: () => {} }
     : new FinalizationRegistry(ptr => wasm.__wbg_hayatwasmengine_free(ptr >>> 0, 1));
-/**
- * Thin WASM host handle owning a single CoreDocument and its latest evaluated DrawList.
- *
- * Buffer ownership contract:
- * - All geometry, matrix, and texture getters return freshly copied JS TypedArrays (`Vec<T>` ->
- *   `Float32Array` / `Uint32Array` / `Uint8Array`) so WASM linear memory growth can never
- *   invalidate views held by TypeScript callers or renderer adapters.
- * - Callers must call `free()` (wrapped by SDK `dispose()`) when done.
- */
+
 export class HayatWasmEngine {
 
     static __wrap(ptr) {
@@ -225,6 +237,25 @@ export class HayatWasmEngine {
             throw takeFromExternrefTable0(ret[1]);
         }
         return ret[0];
+    }
+    /**
+     * Imports a binary Adobe Photoshop PSD v1 (`8BPS`) file into a Hayat2D document,
+     * auto-meshing every layer and preserving an explicit compatibility loss report.
+     * @param {Uint8Array} psd_bytes
+     * @param {string} project_name
+     * @param {number} auto_mesh_density
+     * @returns {HayatWasmEngine}
+     */
+    static from_psd_bytes(psd_bytes, project_name, auto_mesh_density) {
+        const ptr0 = passArray8ToWasm0(psd_bytes, wasm.__wbindgen_malloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ptr1 = passStringToWasm0(project_name, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len1 = WASM_VECTOR_LEN;
+        const ret = wasm.hayatwasmengine_from_psd_bytes(ptr0, len0, ptr1, len1, auto_mesh_density);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return HayatWasmEngine.__wrap(ret[0]);
     }
     /**
      * Number of draw items in the evaluated DrawList.
@@ -488,6 +519,22 @@ export class HayatWasmEngine {
         return v1;
     }
     /**
+     * Returns JSON PsdImportReport if this engine was imported from a PSD file, else null.
+     * @returns {string | undefined}
+     */
+    last_import_report_json() {
+        const ret = wasm.hayatwasmengine_last_import_report_json(this.__wbg_ptr);
+        if (ret[3]) {
+            throw takeFromExternrefTable0(ret[2]);
+        }
+        let v1;
+        if (ret[0] !== 0) {
+            v1 = getStringFromWasm0(ret[0], ret[1]).slice();
+            wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
+        }
+        return v1;
+    }
+    /**
      * Serializes the persisted document state into the canonical versioned native `.hayat` format.
      * @returns {string}
      */
@@ -640,6 +687,52 @@ export class HayatWasmEngine {
             return getStringFromWasm0(ptr4, len4);
         } finally {
             wasm.__wbindgen_free(deferred5_0, deferred5_1, 1);
+        }
+    }
+    /**
+     * Applies an atomic, undoable `ImportPartLayer` command with binary RGBA bytes and Rust
+     * alpha-contour auto-meshing so Studio can add PNG/WebP artwork layers without JSON bloat.
+     * @param {string} command_id
+     * @param {number} base_revision
+     * @param {string} actor_label
+     * @param {string} name
+     * @param {number | null | undefined} parent_id
+     * @param {number} draw_order
+     * @param {number} width
+     * @param {number} height
+     * @param {number} pos_x
+     * @param {number} pos_y
+     * @param {number} target_width
+     * @param {number} opacity
+     * @param {boolean} visible
+     * @param {number} auto_mesh_density
+     * @param {Uint8Array} straight_srgb_rgba
+     * @returns {string}
+     */
+    import_part_layer_command_json(command_id, base_revision, actor_label, name, parent_id, draw_order, width, height, pos_x, pos_y, target_width, opacity, visible, auto_mesh_density, straight_srgb_rgba) {
+        let deferred6_0;
+        let deferred6_1;
+        try {
+            const ptr0 = passStringToWasm0(command_id, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            const len0 = WASM_VECTOR_LEN;
+            const ptr1 = passStringToWasm0(actor_label, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            const len1 = WASM_VECTOR_LEN;
+            const ptr2 = passStringToWasm0(name, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            const len2 = WASM_VECTOR_LEN;
+            const ptr3 = passArray8ToWasm0(straight_srgb_rgba, wasm.__wbindgen_malloc);
+            const len3 = WASM_VECTOR_LEN;
+            const ret = wasm.hayatwasmengine_import_part_layer_command_json(this.__wbg_ptr, ptr0, len0, base_revision, ptr1, len1, ptr2, len2, isLikeNone(parent_id) ? 0x100000001 : (parent_id) >>> 0, draw_order, width, height, pos_x, pos_y, target_width, opacity, visible, auto_mesh_density, ptr3, len3);
+            var ptr5 = ret[0];
+            var len5 = ret[1];
+            if (ret[3]) {
+                ptr5 = 0; len5 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred6_0 = ptr5;
+            deferred6_1 = len5;
+            return getStringFromWasm0(ptr5, len5);
+        } finally {
+            wasm.__wbindgen_free(deferred6_0, deferred6_1, 1);
         }
     }
     /**

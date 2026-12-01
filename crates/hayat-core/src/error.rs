@@ -31,6 +31,7 @@ pub enum CoreError {
     TextureTooLarge { texture_id: TextureId, width: u32, height: u32, max_dimension: u32 },
     UnsupportedFormatVersion { version: u32, expected: u32 },
     InvalidFormat { message: String },
+    InvalidPsd { message: String },
 }
 
 impl fmt::Display for CoreError {
@@ -118,6 +119,9 @@ impl fmt::Display for CoreError {
             }
             Self::InvalidFormat { message } => {
                 write!(f, "invalid .hayat project format: {message}")
+            }
+            Self::InvalidPsd { message } => {
+                write!(f, "invalid PSD document: {message}")
             }
         }
     }

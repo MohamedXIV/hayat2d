@@ -1,4 +1,4 @@
-import initWasmModule, { HayatWasmEngine } from '../wasm/hayat_wasm.js';
+import initWasmModule, { HayatWasmEngine, sample_psd_bytes } from '../wasm/hayat_wasm.js';
 import artifactMeta from '../wasm/artifact-meta.json';
 import {
   COMMAND_SCHEMA_VERSION,
@@ -16,6 +16,7 @@ import {
   type FixtureName,
   type HistoryStateSnapshot,
   type ParameterSnapshot,
+  type PsdImportReport,
   type SceneInspectionSnapshot,
   type SceneNodeSummary,
   type TextureSnapshot,
@@ -318,6 +319,42 @@ export class HayatEngine {
     }
   }
 
+  /**
+   * Imports a binary Adobe Photoshop PSD v1 (`8BPS`) file into a Hayat2D document,
+   * auto-meshing every opaque layer and returning an explicit compatibility loss report.
+   */
+  static async fromPsdBytes(
+    psdBytes: Uint8Array,
+    projectName = 'imported.psd',
+    autoMeshDensity = 6,
+    wasmSource?: BufferSource | URL | string
+  ): Promise<{ engine: HayatEngine; report: PsdImportReport }> {
+    await initHayatWasm(wasmSource);
+    try {
+      const handle = HayatWasmEngine.from_psd_bytes(psdBytes, projectName, autoMeshDensity);
+      const engine = new HayatEngine(handle, 'loaded-project');
+      const report = engine.getLastImportReport();
+      if (!report) {
+        engine.dispose();
+        throw new HayatSdkError('CORE_VALIDATION_ERROR', 'PSD import did not emit an import report.');
+      }
+      return { engine, report };
+    } catch (err) {
+      throw normalizeCoreError(err);
+    }
+  }
+
+  /**
+   * Generates a real, spec-compliant PackBits RLE-compressed binary PSD v1 (`8BPS`) fixture
+   * directly from Rust/WASM for demos and end-to-end compatibility testing.
+   */
+  static async buildSamplePsdBytes(
+    wasmSource?: BufferSource | URL | string
+  ): Promise<Uint8Array> {
+    await initHayatWasm(wasmSource);
+    return new Uint8Array(sample_psd_bytes());
+  }
+
   isDisposed(): boolean {
     return this.disposed;
   }
@@ -511,6 +548,91 @@ export class HayatEngine {
         params.textureId,
         params.width,
         params.height,
+        params.straightSrgbRgba
+      );
+      response = JSON.parse(rawJson) as RawWasmCommandResponse;
+    } catch (err) {
+      throw normalizeCoreError(err);
+    }
+
+    if (response.status === 'rejected') {
+      throw new HayatCommandError(mapCommandRejection(response.rejection));
+    }
+    return mapCommandResult(response.result);
+  }
+
+  /**
+   * Returns the structured PSD compatibility loss report if this engine was imported from a PSD.
+   */
+  getLastImportReport(): PsdImportReport | null {
+    const handle = this.requireHandle();
+    try {
+      const rawJson = handle.last_import_report_json();
+      if (!rawJson) return null;
+      const raw = JSON.parse(rawJson) as {
+        source_width: number;
+        source_height: number;
+        total_layers_seen: number;
+        imported_parts: number;
+        skipped_layers: number;
+        losses: Array<{ layer_name: string; kind: string; detail: string }>;
+      };
+      return {
+        sourceWidth: raw.source_width,
+        sourceHeight: raw.source_height,
+        totalLayersSeen: raw.total_layers_seen,
+        importedParts: raw.imported_parts,
+        skippedLayers: raw.skipped_layers,
+        losses: raw.losses.map((l) => ({
+          layerName: l.layer_name,
+          kind: l.kind,
+          detail: l.detail,
+        })),
+      };
+    } catch (err) {
+      throw normalizeCoreError(err);
+    }
+  }
+
+  /**
+   * Adds a new textured, Rust auto-meshed part layer atomically as a single undoable command,
+   * passing raw RGBA bytes directly across WASM without JSON bloat.
+   */
+  importPartLayerCommand(params: {
+    commandId?: string;
+    baseRevision?: number;
+    actorLabel?: string;
+    name: string;
+    parentId?: number | null;
+    drawOrder: number;
+    width: number;
+    height: number;
+    position?: [number, number];
+    targetWidth?: number;
+    opacity?: number;
+    visible?: boolean;
+    autoMeshDensity?: number;
+    straightSrgbRgba: Uint8Array;
+  }): CommandApplyResult {
+    const handle = this.requireHandle();
+    let response: RawWasmCommandResponse;
+    try {
+      const pos = params.position ?? [0, 0];
+      const rawJson = handle.import_part_layer_command_json(
+        params.commandId ?? createCommandId('human-import'),
+        params.baseRevision ?? this.getDocumentRevision(),
+        params.actorLabel ?? 'Human',
+        params.name,
+        params.parentId ?? undefined,
+        params.drawOrder,
+        params.width,
+        params.height,
+        pos[0],
+        pos[1],
+        params.targetWidth ?? 1.0,
+        params.opacity ?? 1.0,
+        params.visible ?? true,
+        params.autoMeshDensity ?? 6,
         params.straightSrgbRgba
       );
       response = JSON.parse(rawJson) as RawWasmCommandResponse;

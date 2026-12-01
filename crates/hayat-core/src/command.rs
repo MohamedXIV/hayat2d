@@ -87,8 +87,37 @@ pub enum CommandPayload {
         height: u32,
         straight_srgb_rgba: Vec<u8>,
     },
+    AutoMeshNode {
+        node_id: NodeId,
+        density: u32,
+        #[serde(default = "default_alpha_threshold")]
+        alpha_threshold: u8,
+        #[serde(default = "default_padding_px")]
+        padding_px: u32,
+    },
+    ImportPartLayer {
+        name: String,
+        parent_id: Option<NodeId>,
+        draw_order: i32,
+        width: u32,
+        height: u32,
+        position: [f32; 2],
+        target_width: f32,
+        opacity: f32,
+        visible: bool,
+        auto_mesh_density: u32,
+        straight_srgb_rgba: Vec<u8>,
+    },
     Undo,
     Redo,
+}
+
+fn default_alpha_threshold() -> u8 {
+    12
+}
+
+fn default_padding_px() -> u32 {
+    3
 }
 
 impl CommandPayload {
@@ -105,6 +134,8 @@ impl CommandPayload {
             Self::ReparentNode { .. } => "reparent_node",
             Self::RenameNode { .. } => "rename_node",
             Self::ReplaceTexture { .. } => "replace_texture",
+            Self::AutoMeshNode { .. } => "auto_mesh_node",
+            Self::ImportPartLayer { .. } => "import_part_layer",
             Self::Undo => "undo",
             Self::Redo => "redo",
         }

@@ -129,11 +129,33 @@ export type CommandPayload =
       straight_srgb_rgba: number[];
     }
   | {
+      type: 'auto_mesh_node';
+      node_id: number;
+      density: number;
+      alpha_threshold?: number;
+      padding_px?: number;
+    }
+  | {
       type: 'undo';
     }
   | {
       type: 'redo';
     };
+
+export interface PsdImportLoss {
+  layerName: string;
+  kind: string;
+  detail: string;
+}
+
+export interface PsdImportReport {
+  sourceWidth: number;
+  sourceHeight: number;
+  totalLayersSeen: number;
+  importedParts: number;
+  skippedLayers: number;
+  losses: PsdImportLoss[];
+}
 
 export interface CommandEnvelope {
   version: number;

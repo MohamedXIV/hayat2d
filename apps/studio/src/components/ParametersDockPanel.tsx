@@ -346,9 +346,9 @@ export function ParametersDockPanel({
             className="rounded border border-dashed p-3 text-center text-xs text-[var(--fg-muted)]"
             style={{ borderColor: 'var(--dcc-border)' }}
           >
-            No 1D parameters bound to this conformance fixture. Switch to{' '}
-            <strong className="text-[var(--fg-secondary)]">Coral Banner 3×3</strong> to edit live
-            Bend keyforms.
+            No 1D parameters authored on this scene yet. Switch to{' '}
+            <strong className="text-[var(--fg-secondary)]">Living Coral Puppet</strong> to test
+            live Hair Sway, Blink &amp; Breathing keyforms.
           </div>
         ) : (
           parameters.map((param) => (

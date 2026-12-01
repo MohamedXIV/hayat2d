@@ -295,6 +295,7 @@ export function createHayatMcpServer(
         'set_node_draw_order',
         'reparent_node',
         'rename_node',
+        'auto_mesh_node',
       ]),
       command_id: z.string().min(1).max(128).optional(),
       base_revision: z.number().int().min(1),
@@ -306,6 +307,9 @@ export function createHayatMcpServer(
       visible: z.boolean().optional(),
       draw_order: z.number().int().optional(),
       name: z.string().min(1).max(64).optional(),
+      density: z.number().int().min(2).max(12).optional(),
+      alpha_threshold: z.number().int().min(0).max(255).optional(),
+      padding_px: z.number().int().min(0).max(32).optional(),
       translation_x: FiniteNumberSchema.optional(),
       translation_y: FiniteNumberSchema.optional(),
       rotation_rad: FiniteNumberSchema.optional(),
@@ -406,6 +410,21 @@ export function createHayatMcpServer(
             type: 'rename_node',
             node_id: args.node_id,
             name: args.name,
+          };
+        } else if (args.action === 'auto_mesh_node') {
+          if (args.node_id === undefined) {
+            throw new McpTargetError(
+              'validation_error',
+              'auto_mesh_node requires node_id',
+              400
+            );
+          }
+          payload = {
+            type: 'auto_mesh_node',
+            node_id: args.node_id,
+            density: args.density ?? 6,
+            alpha_threshold: args.alpha_threshold ?? 12,
+            padding_px: args.padding_px ?? 3,
           };
         } else {
           if (args.node_id === undefined) {

@@ -240,3 +240,50 @@ test('Slice 04: MCP agent edits Coral Puppet visibility and receives structured 
   }
 });
 
+test('Slice 05: MCP agent triggers auto_mesh_node cleanly via 4-tool surface and supports undo', async () => {
+  const engine = await HayatEngine.createFixture('coral-puppet');
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  const target = new DirectWasmTarget(engine, {
+    expectedToken: 'automesh-token',
+    providedToken: 'automesh-token',
+  });
+  const server = createHayatMcpServer(target, { agentLabel: 'AutoMesh MCP Agent' });
+  const client = new Client({ name: 'automesh-mcp-client', version: '0.1.0' });
+
+  try {
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+
+    const listed = await client.listTools();
+    assert.equal(listed.tools.length, 4);
+
+    assert.equal(engine.getSceneNodes().find((n) => n.nodeId === 5)!.vertexCount, 16);
+
+    const autoMeshRes = await client.callTool({
+      name: 'apply_parameter_command',
+      arguments: {
+        action: 'auto_mesh_node',
+        command_id: 'mcp-automesh-5',
+        base_revision: 1,
+        node_id: 5,
+        density: 7,
+      },
+    });
+    assert.notEqual(autoMeshRes.isError, true);
+    const updatedCount = engine.getSceneNodes().find((n) => n.nodeId === 5)!.vertexCount;
+    assert.notEqual(updatedCount, 16);
+    assert.ok(updatedCount < 64);
+
+    const undoRes = await client.callTool({
+      name: 'undo_command',
+      arguments: { command_id: 'mcp-undo-automesh', base_revision: 2 },
+    });
+    assert.notEqual(undoRes.isError, true);
+    assert.equal(engine.getSceneNodes().find((n) => n.nodeId === 5)!.vertexCount, 16);
+  } finally {
+    await client.close();
+    await server.close();
+    engine.dispose();
+  }
+});
+
+

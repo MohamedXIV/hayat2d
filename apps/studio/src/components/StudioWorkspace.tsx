@@ -5,6 +5,7 @@ import {
   AlertTriangle,
   Crosshair,
   Grid2x2,
+  Layers,
   Maximize2,
   Square,
   X,
@@ -21,6 +22,7 @@ import {
   type FixtureName,
   type HistoryStateSnapshot,
   type ParameterSnapshot,
+  type PsdImportReport,
   type SceneNodeSummary,
   type Transform2DInput,
 } from '@hayat2d/sdk';
@@ -68,6 +70,14 @@ declare global {
       setBackdrop: (backdrop: ViewportBackdrop) => void;
       serializeDocumentJson: () => string | null;
       loadDocumentJson: (rawJson: string) => Promise<{ ok: boolean; error?: string }>;
+      importPsdBytes: (
+        bytes: Uint8Array | number[],
+        fileName?: string,
+        density?: number
+      ) => Promise<{ ok: boolean; report?: PsdImportReport; error?: string }>;
+      importSamplePsd: () => Promise<{ ok: boolean; report?: PsdImportReport; error?: string }>;
+      getLastImportReport: () => PsdImportReport | null;
+      autoMeshNode: (nodeId: number, density?: number) => void;
       clearLocalAutosave: () => Promise<void>;
       flushAutosave: () => Promise<boolean>;
       worldToCanvasPixel: (x: number, y: number) => { x: number; y: number } | null;
@@ -128,6 +138,7 @@ export function StudioWorkspace() {
   const [zoomPercent, setZoomPercent] = useState(100);
   const [initError, setInitError] = useState<string | null>(null);
   const [projectAlert, setProjectAlert] = useState<string | null>(null);
+  const [psdImportReport, setPsdImportReport] = useState<PsdImportReport | null>(null);
   const [autosaveStatus, setAutosaveStatus] = useState<AutosaveStatus>({
     kind: 'idle',
     savedAt: null,
@@ -348,6 +359,7 @@ export function StudioWorkspace() {
         }
         const nextEngine = await HayatEngine.createFixture(nextFixture);
         setProjectAlert(null);
+        setPsdImportReport(null);
         mountNewEngine(nextEngine, nextFixture, { persistAutosave: false });
       } catch (err) {
         setInitError(err instanceof Error ? err.message : String(err));
@@ -366,6 +378,7 @@ export function StudioWorkspace() {
       try {
         const nextEngine = await HayatEngine.fromDocumentJson(rawJson);
         setProjectAlert(null);
+        setPsdImportReport(null);
         mountNewEngine(nextEngine, 'loaded-project', { persistAutosave: true });
         return { ok: true };
       } catch (err) {
@@ -376,6 +389,43 @@ export function StudioWorkspace() {
     },
     [mountNewEngine]
   );
+
+  const importPsdBytes = useCallback(
+    async (
+      bytes: Uint8Array | number[],
+      fileName = 'imported.psd',
+      density = 6
+    ): Promise<{ ok: boolean; report?: PsdImportReport; error?: string }> => {
+      try {
+        const rawBytes = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+        const { engine: nextEngine, report } = await HayatEngine.fromPsdBytes(
+          rawBytes,
+          fileName,
+          density
+        );
+        setProjectAlert(null);
+        setPsdImportReport(report);
+        mountNewEngine(nextEngine, 'loaded-project', { persistAutosave: true });
+        return { ok: true, report };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        setProjectAlert(`Could not import PSD '${fileName}': ${msg}`);
+        return { ok: false, error: msg };
+      }
+    },
+    [mountNewEngine]
+  );
+
+  const handleImportSamplePsd = useCallback(async () => {
+    try {
+      const bytes = await HayatEngine.buildSamplePsdBytes();
+      return await importPsdBytes(bytes, 'living-coral-emblem.psd', 6);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setProjectAlert(`Could not generate sample PSD: ${msg}`);
+      return { ok: false, error: msg };
+    }
+  }, [importPsdBytes]);
 
   const executeHumanCommand = useCallback(
     (payload: CommandPayload) => {
@@ -579,6 +629,12 @@ export function StudioWorkspace() {
       },
       serializeDocumentJson: () => engineRef.current?.serializeDocumentJson() ?? null,
       loadDocumentJson,
+      importPsdBytes,
+      importSamplePsd: handleImportSamplePsd,
+      getLastImportReport: () => engineRef.current?.getLastImportReport() ?? null,
+      autoMeshNode: (nodeId: number, density = 6) => {
+        executeHumanCommand({ type: 'auto_mesh_node', node_id: nodeId, density });
+      },
       clearLocalAutosave,
       flushAutosave: flushAutosaveNow,
       worldToCanvasPixel: (x: number, y: number) =>
@@ -591,7 +647,14 @@ export function StudioWorkspace() {
     return () => {
       delete window.__HAYAT_STUDIO__;
     };
-  }, [loadFixture, loadDocumentJson, flushAutosaveNow]);
+  }, [
+    loadFixture,
+    loadDocumentJson,
+    importPsdBytes,
+    handleImportSamplePsd,
+    executeHumanCommand,
+    flushAutosaveNow,
+  ]);
 
   // Global DCC keyboard shortcuts (Undo, Redo, Tools, Fit, Space-Pan)
   useEffect(() => {
@@ -738,6 +801,77 @@ export function StudioWorkspace() {
       });
     },
     [executeHumanCommand]
+  );
+
+  const handleAutoMeshNode = useCallback(
+    (nodeId: number, density: number) => {
+      executeHumanCommand({
+        type: 'auto_mesh_node',
+        node_id: nodeId,
+        density,
+      });
+    },
+    [executeHumanCommand]
+  );
+
+  const handleImportPngLayer = useCallback(
+    async (file: File) => {
+      const engine = engineRef.current;
+      if (!engine || engine.isDisposed()) return;
+      try {
+        const decoded = await decodeImageFileToStraightRgba(file);
+        const existing = engine.getSceneNodes();
+        const maxDrawOrder = existing.reduce((acc, n) => Math.max(acc, n.drawOrder), 0);
+        const baseName = file.name.replace(/\.[^.]+$/, '').trim() || 'Imported Part';
+        engine.importPartLayerCommand({
+          commandId: createCommandId('human-import'),
+          baseRevision: engine.getDocumentRevision(),
+          actorLabel: 'Human',
+          name: baseName,
+          parentId: null,
+          drawOrder: maxDrawOrder + 10,
+          width: decoded.width,
+          height: decoded.height,
+          position: [0, 0],
+          targetWidth: 0.9,
+          opacity: 1.0,
+          visible: true,
+          autoMeshDensity: 6,
+          straightSrgbRgba: decoded.straightSrgbRgba,
+        });
+        const updatedNodes = engine.getSceneNodes();
+        const newestNode = updatedNodes[updatedNodes.length - 1];
+        setProjectAlert(null);
+        setRejectedNotice(null);
+        syncFromEngine(true);
+        if (newestNode) {
+          setSelectedNodeId(newestNode.nodeId);
+        }
+        void syncBridgeSnapshot();
+        scheduleAutosave();
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        setProjectAlert(`Could not import PNG '${file.name}': ${msg}`);
+      }
+    },
+    [syncFromEngine, syncBridgeSnapshot, scheduleAutosave]
+  );
+
+  const handleImportArtFile = useCallback(
+    async (file: File) => {
+      if (file.name.toLowerCase().endsWith('.psd')) {
+        try {
+          const buf = await file.arrayBuffer();
+          await importPsdBytes(new Uint8Array(buf), file.name, 6);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          setProjectAlert(`Could not read PSD '${file.name}': ${msg}`);
+        }
+        return;
+      }
+      await handleImportPngLayer(file);
+    },
+    [importPsdBytes, handleImportPngLayer]
   );
 
   const handleReplaceNodeTexture = useCallback(
@@ -969,6 +1103,8 @@ export function StudioWorkspace() {
         onSelectFixture={(next) => void loadFixture(next, { clearAutosave: true })}
         onSaveProject={handleSaveProject}
         onOpenProjectFile={(file) => void handleOpenProjectFile(file)}
+        onImportArtFile={(file) => void handleImportArtFile(file)}
+        onImportSamplePsd={() => void handleImportSamplePsd()}
         documentRevision={documentRevision}
         history={history}
         onUndo={() => executeHumanCommand({ type: 'undo' })}
@@ -1008,6 +1144,7 @@ export function StudioWorkspace() {
             selectedNodeId={selectedNode?.nodeId ?? null}
             onSelectNode={setSelectedNodeId}
             onToggleNodeVisibility={handleToggleNodeVisibility}
+            onImportPngLayer={(file) => void handleImportPngLayer(file)}
           />
           <ParametersDockPanel
             parameters={parameters}
@@ -1058,7 +1195,7 @@ export function StudioWorkspace() {
             <div
               role="alert"
               data-testid="project-io-alert"
-              className="absolute inset-x-6 top-4 flex items-center justify-between gap-2 rounded border px-3 py-2 text-xs font-medium"
+              className="absolute inset-x-6 top-4 z-20 flex items-center justify-between gap-2 rounded border px-3 py-2 text-xs font-medium"
               style={{
                 backgroundColor: 'var(--dcc-panel)',
                 borderColor: 'var(--semantic-warning)',
@@ -1081,6 +1218,88 @@ export function StudioWorkspace() {
                 <X className="h-3.5 w-3.5" aria-hidden="true" />
               </button>
             </div>
+          )}
+
+          {psdImportReport && (
+            <section
+              aria-label="PSD compatibility import report"
+              data-testid="psd-import-report"
+              className="absolute left-3 top-3 z-10 w-[340px] max-w-[calc(100%-24px)] rounded border p-2.5 text-xs shadow-lg backdrop-blur-sm"
+              style={{
+                backgroundColor: 'color-mix(in srgb, var(--dcc-panel) 94%, transparent)',
+                borderColor:
+                  psdImportReport.losses.length > 0
+                    ? 'var(--semantic-warning)'
+                    : 'var(--accent-lagoon)',
+              }}
+            >
+              <div className="mb-1.5 flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5">
+                  <Layers
+                    className="h-3.5 w-3.5 shrink-0 text-[var(--accent-lagoon)]"
+                    aria-hidden="true"
+                  />
+                  <h2 className="font-display text-[11px] font-bold uppercase tracking-wider text-[var(--fg-primary)]">
+                    PSD Import Report
+                  </h2>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setPsdImportReport(null)}
+                  aria-label="Dismiss PSD import report"
+                  className="rounded p-0.5 text-[var(--fg-muted)] transition-colors hover:bg-[var(--dcc-panel-hover)] hover:text-[var(--fg-primary)]"
+                >
+                  <X className="h-3.5 w-3.5" aria-hidden="true" />
+                </button>
+              </div>
+
+              <div className="tabular-nums mb-2 flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-[10px] text-[var(--fg-secondary)]">
+                <span>
+                  Canvas {psdImportReport.sourceWidth}×{psdImportReport.sourceHeight}px
+                </span>
+                <span>{psdImportReport.importedParts} imported</span>
+                <span>{psdImportReport.skippedLayers} skipped</span>
+              </div>
+
+              {psdImportReport.losses.length === 0 ? (
+                <p className="text-[11px] text-[var(--semantic-success)]">
+                  Lossless layer import — no compatibility fallbacks required.
+                </p>
+              ) : (
+                <div className="space-y-1">
+                  <div className="flex items-center gap-1 text-[10px] font-semibold uppercase tracking-wider text-[var(--semantic-warning)]">
+                    <AlertTriangle className="h-3 w-3 shrink-0" aria-hidden="true" />
+                    <span>
+                      {psdImportReport.losses.length} Compatibility{' '}
+                      {psdImportReport.losses.length === 1 ? 'Loss' : 'Losses'} Reported
+                    </span>
+                  </div>
+                  <ul className="dcc-scroll max-h-32 space-y-1 overflow-y-auto pr-0.5">
+                    {psdImportReport.losses.map((loss, idx) => (
+                      <li
+                        key={`${loss.layerName}-${loss.kind}-${idx}`}
+                        data-testid={`psd-loss-item-${idx}`}
+                        className="rounded border px-2 py-1 text-[11px] leading-snug"
+                        style={{
+                          backgroundColor: 'var(--dcc-bar)',
+                          borderColor: 'var(--dcc-border)',
+                        }}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="truncate font-semibold text-[var(--fg-primary)]">
+                            {loss.layerName}
+                          </span>
+                          <span className="shrink-0 font-mono text-[9px] text-[var(--semantic-warning)]">
+                            {loss.kind}
+                          </span>
+                        </div>
+                        <p className="mt-0.5 text-[10px] text-[var(--fg-muted)]">{loss.detail}</p>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+            </section>
           )}
 
           {/* Minimal Bottom-Right Corner Viewport Overlay Micro-Strip */}
@@ -1162,6 +1381,7 @@ export function StudioWorkspace() {
           onSetNodeDrawOrder={handleSetNodeDrawOrder}
           onReparentNode={handleReparentNode}
           onReplaceNodeTexture={(texId, file) => void handleReplaceNodeTexture(texId, file)}
+          onAutoMeshNode={handleAutoMeshNode}
           onSnapToKeyform={handlePreviewChange}
           history={history}
           onUndo={() => executeHumanCommand({ type: 'undo' })}
