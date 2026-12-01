@@ -27,6 +27,10 @@ pub enum CoreError {
     UnsortedOrDuplicateKeyform { param_id: ParamId, key_value: f32 },
     MismatchedKeyformVertexCount { param_id: ParamId, expected: usize, actual: usize },
     UnknownParameter { param_id: ParamId },
+    EmptyNodeName { node_id: NodeId },
+    TextureTooLarge { texture_id: TextureId, width: u32, height: u32, max_dimension: u32 },
+    UnsupportedFormatVersion { version: u32, expected: u32 },
+    InvalidFormat { message: String },
 }
 
 impl fmt::Display for CoreError {
@@ -96,6 +100,24 @@ impl fmt::Display for CoreError {
             }
             Self::UnknownParameter { param_id } => {
                 write!(f, "referenced {param_id} does not exist")
+            }
+            Self::EmptyNodeName { node_id } => {
+                write!(f, "{node_id} name must be non-empty and up to 64 characters")
+            }
+            Self::TextureTooLarge { texture_id, width, height, max_dimension } => {
+                write!(
+                    f,
+                    "{texture_id} dimensions {width}x{height} exceed maximum allowed {max_dimension}px"
+                )
+            }
+            Self::UnsupportedFormatVersion { version, expected } => {
+                write!(
+                    f,
+                    "unsupported .hayat project format version {version} (expected {expected})"
+                )
+            }
+            Self::InvalidFormat { message } => {
+                write!(f, "invalid .hayat project format: {message}")
             }
         }
     }

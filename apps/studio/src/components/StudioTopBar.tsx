@@ -1,7 +1,9 @@
 'use client';
 
-import React from 'react';
+import React, { useRef } from 'react';
 import {
+  Download,
+  FolderOpen,
   Maximize2,
   Moon,
   Plug,
@@ -15,7 +17,10 @@ import { STUDIO_FIXTURES, type McpSessionClientState } from './dccTypes';
 
 interface StudioTopBarProps {
   fixture: FixtureName;
-  onSelectFixture: (fixture: FixtureName) => void;
+  projectId: string;
+  onSelectFixture: (fixture: Exclude<FixtureName, 'loaded-project'>) => void;
+  onSaveProject: () => void;
+  onOpenProjectFile: (file: File) => void;
   documentRevision: number;
   history: HistoryStateSnapshot | null;
   onUndo: () => void;
@@ -30,7 +35,10 @@ interface StudioTopBarProps {
 
 export function StudioTopBar({
   fixture,
+  projectId,
   onSelectFixture,
+  onSaveProject,
+  onOpenProjectFile,
   documentRevision,
   history,
   onUndo,
@@ -42,6 +50,7 @@ export function StudioTopBar({
   theme,
   onToggleTheme,
 }: StudioTopBarProps) {
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
   const canUndo = history?.canUndo ?? false;
   const canRedo = history?.canRedo ?? false;
   const mcpConnected = mcpSession !== null && mcpSession.streamStatus !== 'disconnected';
@@ -54,8 +63,8 @@ export function StudioTopBar({
         borderColor: 'var(--dcc-border)',
       }}
     >
-      {/* Left: Brand emblem + Scene selector + Document Revision */}
-      <div className="flex min-w-0 items-center gap-2">
+      {/* Left: Brand emblem + Scene selector + Native Save/Open + Document Revision */}
+      <div className="flex min-w-0 items-center gap-1.5">
         <div className="flex items-center gap-1.5 pr-1">
           <svg
             width="18"
@@ -93,19 +102,75 @@ export function StudioTopBar({
           id="studio-scene-select"
           aria-label="Active scene fixture"
           value={fixture}
-          onChange={(e) => onSelectFixture(e.target.value as FixtureName)}
-          className="h-7 max-w-[220px] truncate rounded border px-2 text-xs font-medium text-[var(--fg-primary)] transition-colors hover:border-[var(--dcc-border-strong)]"
+          onChange={(e) => {
+            const val = e.target.value as FixtureName;
+            if (val !== 'loaded-project') {
+              onSelectFixture(val);
+            }
+          }}
+          className="h-7 max-w-[232px] truncate rounded border px-2 text-xs font-medium text-[var(--fg-primary)] transition-colors hover:border-[var(--dcc-border-strong)]"
           style={{
             backgroundColor: 'var(--dcc-panel)',
             borderColor: 'var(--dcc-border)',
           }}
         >
+          {fixture === 'loaded-project' && (
+            <option value="loaded-project">Loaded: {projectId}</option>
+          )}
           {STUDIO_FIXTURES.map((item) => (
             <option key={item.id} value={item.id}>
               {item.label}
             </option>
           ))}
         </select>
+
+        {/* Native .hayat Save / Open */}
+        <div
+          className="flex items-center overflow-hidden rounded border"
+          style={{
+            backgroundColor: 'var(--dcc-panel)',
+            borderColor: 'var(--dcc-border)',
+          }}
+        >
+          <button
+            type="button"
+            onClick={onSaveProject}
+            aria-label="Save .hayat project file"
+            title="Export native .hayat project"
+            data-testid="topbar-save-project-btn"
+            className="flex h-7 items-center gap-1 px-2 text-xs font-medium text-[var(--fg-primary)] transition-colors hover:bg-[var(--dcc-panel-hover)]"
+          >
+            <Download className="h-3.5 w-3.5 text-[var(--accent-lagoon)]" aria-hidden="true" />
+            <span className="hidden md:inline">Save</span>
+          </button>
+          <div className="h-4 w-px bg-[var(--dcc-border)]" aria-hidden="true" />
+          <button
+            type="button"
+            onClick={() => fileInputRef.current?.click()}
+            aria-label="Open .hayat project file"
+            title="Open native .hayat project"
+            data-testid="topbar-open-project-btn"
+            className="flex h-7 items-center gap-1 px-2 text-xs font-medium text-[var(--fg-primary)] transition-colors hover:bg-[var(--dcc-panel-hover)]"
+          >
+            <FolderOpen className="h-3.5 w-3.5 text-[var(--accent-sunlight)]" aria-hidden="true" />
+            <span className="hidden md:inline">Open</span>
+          </button>
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept=".hayat,application/json"
+            data-testid="open-project-file-input"
+            aria-label="Choose .hayat file to open"
+            className="hidden"
+            onChange={(e) => {
+              const file = e.target.files?.[0];
+              if (file) {
+                onOpenProjectFile(file);
+              }
+              e.target.value = '';
+            }}
+          />
+        </div>
 
         <span
           data-testid="topbar-revision"

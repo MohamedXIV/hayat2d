@@ -1,4 +1,4 @@
-use crate::ids::{NodeId, ParamId};
+use crate::ids::{NodeId, ParamId, TextureId};
 use crate::math::Transform2D;
 use crate::param::ParameterSnapshot;
 use serde::{Deserialize, Serialize};
@@ -65,6 +65,28 @@ pub enum CommandPayload {
         node_id: NodeId,
         opacity: f32,
     },
+    SetNodeVisibility {
+        node_id: NodeId,
+        visible: bool,
+    },
+    SetNodeDrawOrder {
+        node_id: NodeId,
+        draw_order: i32,
+    },
+    ReparentNode {
+        node_id: NodeId,
+        parent_id: Option<NodeId>,
+    },
+    RenameNode {
+        node_id: NodeId,
+        name: String,
+    },
+    ReplaceTexture {
+        texture_id: TextureId,
+        width: u32,
+        height: u32,
+        straight_srgb_rgba: Vec<u8>,
+    },
     Undo,
     Redo,
 }
@@ -78,6 +100,11 @@ impl CommandPayload {
             Self::UpsertParameterKeyform { .. } => "upsert_parameter_keyform",
             Self::SetNodeTransform { .. } => "set_node_transform",
             Self::SetNodeOpacity { .. } => "set_node_opacity",
+            Self::SetNodeVisibility { .. } => "set_node_visibility",
+            Self::SetNodeDrawOrder { .. } => "set_node_draw_order",
+            Self::ReparentNode { .. } => "reparent_node",
+            Self::RenameNode { .. } => "rename_node",
+            Self::ReplaceTexture { .. } => "replace_texture",
             Self::Undo => "undo",
             Self::Redo => "redo",
         }

@@ -299,3 +299,131 @@ test('Slice 03 #22 WASM/SDK parity: canonical commands, idempotency, revision co
     engine.dispose();
   }
 });
+
+test('Slice 04 WASM/SDK parity: Coral Puppet multi-part hierarchy, visibility, reparenting, texture replace, and .hayat round-trip', async () => {
+  const { COMMAND_SCHEMA_VERSION, HAYAT_FORMAT_MAGIC, HAYAT_FORMAT_VERSION, HayatCommandError } =
+    await import('./index');
+  const engine = await HayatEngine.createFixture('coral-puppet');
+  try {
+    const nodes = engine.getSceneNodes();
+    assert.equal(nodes.length, 6);
+    assert.equal(engine.getParameters().length, 3);
+
+    const drawList = engine.getDrawList();
+    assert.equal(drawList.items.length, 6);
+    // Sorted ascending back-to-front by draw_order
+    assert.deepEqual(
+      drawList.items.map((i) => i.drawOrder),
+      [6, 10, 14, 20, 25, 30]
+    );
+
+    // Rotate Head (node 4) by +30 deg -> Eyes (6) & Hair Crest (5) world translations move
+    const beforeEyes = nodes.find((n) => n.nodeId === 6)!.worldTranslation;
+    engine.applyCommand({
+      version: COMMAND_SCHEMA_VERSION,
+      command_id: 's04-rot-head',
+      project_id: engine.getProjectId(),
+      base_revision: engine.getDocumentRevision(),
+      actor: { kind: 'human', label: 'Human' },
+      payload: {
+        type: 'set_node_transform',
+        node_id: 4,
+        transform: {
+          translation: [0, 0.34],
+          rotation: Math.PI / 6,
+          scale: [1, 1],
+        },
+      },
+    });
+    const afterEyes = engine.getSceneNodes().find((n) => n.nodeId === 6)!.worldTranslation;
+    assert.ok(
+      Math.hypot(afterEyes[0] - beforeEyes[0], afterEyes[1] - beforeEyes[1]) > 0.05,
+      'Eyes should inherit Head rotation'
+    );
+
+    // Cycle rejection: reparenting Torso (1) under Eyes (6) must fail cleanly
+    assert.throws(
+      () =>
+        engine.applyCommand({
+          version: COMMAND_SCHEMA_VERSION,
+          command_id: 's04-cycle',
+          project_id: engine.getProjectId(),
+          base_revision: engine.getDocumentRevision(),
+          actor: { kind: 'human', label: 'Human' },
+          payload: { type: 'reparent_node', node_id: 1, parent_id: 6 },
+        }),
+      (err: unknown) =>
+        err instanceof HayatCommandError && err.rejection.code === 'validation_error'
+    );
+
+    // Hiding Head (4) hides Head, Eyes (6), Hair Crest (5) -> 3 draw items remain
+    engine.applyCommand({
+      version: COMMAND_SCHEMA_VERSION,
+      command_id: 's04-hide-head',
+      project_id: engine.getProjectId(),
+      base_revision: engine.getDocumentRevision(),
+      actor: { kind: 'human', label: 'Human' },
+      payload: { type: 'set_node_visibility', node_id: 4, visible: false },
+    });
+    assert.equal(engine.getDrawList().items.length, 3);
+
+    // Undo restores all 6 visible parts
+    engine.applyCommand({
+      version: COMMAND_SCHEMA_VERSION,
+      command_id: 's04-undo-hide',
+      project_id: engine.getProjectId(),
+      base_revision: engine.getDocumentRevision(),
+      actor: { kind: 'human', label: 'Human' },
+      payload: { type: 'undo' },
+    });
+    assert.equal(engine.getDrawList().items.length, 6);
+
+    // Binary texture replacement + undo
+    const rgba = new Uint8Array(4 * 4 * 4);
+    rgba.fill(200);
+    engine.replaceTextureCommand({
+      commandId: 's04-tex-replace',
+      baseRevision: engine.getDocumentRevision(),
+      actorLabel: 'Human',
+      textureId: 2,
+      width: 4,
+      height: 4,
+      straightSrgbRgba: rgba,
+    });
+    assert.equal(engine.getTexture(2).width, 4);
+
+    // Serialize to native .hayat JSON and reload cleanly into a fresh engine
+    const serialized = engine.serializeDocumentJson();
+    const parsed = JSON.parse(serialized) as {
+      magic: string;
+      format_version: number;
+      document_revision: number;
+    };
+    assert.equal(parsed.magic, HAYAT_FORMAT_MAGIC);
+    assert.equal(parsed.format_version, HAYAT_FORMAT_VERSION);
+    assert.equal(parsed.document_revision, engine.getDocumentRevision());
+
+    const reloaded = await HayatEngine.fromDocumentJson(serialized);
+    try {
+      assert.equal(reloaded.getProjectId(), engine.getProjectId());
+      assert.equal(reloaded.getDocumentRevision(), engine.getDocumentRevision());
+      assert.equal(reloaded.getSceneNodes().length, 6);
+      assert.equal(reloaded.getTexture(2).width, 4);
+      const reloadedEyes = reloaded.getSceneNodes().find((n) => n.nodeId === 6)!.worldTranslation;
+      assertClose(reloadedEyes[0], afterEyes[0], 'reloaded eyes.x');
+      assertClose(reloadedEyes[1], afterEyes[1], 'reloaded eyes.y');
+    } finally {
+      reloaded.dispose();
+    }
+
+    // Corrupt .hayat JSON rejected cleanly
+    await assert.rejects(
+      () => HayatEngine.fromDocumentJson('{"magic":"WRONG","format_version":99}'),
+      (err: unknown) =>
+        err instanceof HayatSdkError && err.code === 'CORE_VALIDATION_ERROR'
+    );
+  } finally {
+    engine.dispose();
+  }
+});
+

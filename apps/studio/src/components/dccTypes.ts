@@ -21,10 +21,15 @@ export interface RejectedCommandNotice {
 }
 
 export const STUDIO_FIXTURES: Array<{
-  id: FixtureName;
+  id: Exclude<FixtureName, 'loaded-project'>;
   label: string;
   shortLabel: string;
 }> = [
+  {
+    id: 'coral-puppet',
+    label: 'Living Coral Puppet (6 Parts)',
+    shortLabel: 'Coral Puppet',
+  },
   {
     id: 'deformable-3x3-bend',
     label: 'Coral Banner 3×3 (Bend 1D)',

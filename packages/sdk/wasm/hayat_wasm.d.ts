@@ -65,6 +65,10 @@ export class HayatWasmEngine {
    */
   copy_draw_item_uvs(index: number): Float32Array;
   /**
+   * Constructs a validated engine handle directly from a native `.hayat` JSON project file.
+   */
+  static from_document_json(project_json: string): HayatWasmEngine;
+  /**
    * Updates a node's canonical 2D transform (radians CCW, column-vector T*R*S).
    */
   set_node_transform(node_id: number, tx: number, ty: number, rotation_rad: number, sx: number, sy: number): void;
@@ -81,6 +85,10 @@ export class HayatWasmEngine {
    * Copied Uint32Array of authored triangle indices.
    */
   copy_draw_item_indices(index: number): Uint32Array;
+  /**
+   * Serializes the persisted document state into the canonical versioned native `.hayat` format.
+   */
+  serialize_document_json(): string;
   /**
    * Commits the current effective parameter value as the persisted default in the document.
    */
@@ -102,7 +110,12 @@ export class HayatWasmEngine {
    */
   copy_draw_item_world_matrix(index: number): Float32Array;
   /**
-   * Constructs an engine handle preloaded with one of the canonical Slice 01/02/03 fixtures.
+   * Applies an atomic, undoable `ReplaceTexture` command passing RGBA pixels as a Uint8Array
+   * rather than serializing large binary pixel arrays through JSON.
+   */
+  replace_texture_command_json(command_id: string, base_revision: number, actor_label: string, texture_id: number, width: number, height: number, straight_srgb_rgba: Uint8Array): string;
+  /**
+   * Constructs an engine handle preloaded with one of the canonical Slice 01–04 fixtures.
    */
   constructor(fixture_name: string);
   /**
@@ -130,11 +143,14 @@ export interface InitOutput {
   readonly hayatwasmengine_draw_item_count: (a: number) => number;
   readonly hayatwasmengine_draw_item_meta_json: (a: number, b: number) => [number, number, number, number];
   readonly hayatwasmengine_evaluate: (a: number) => [number, number];
+  readonly hayatwasmengine_from_document_json: (a: number, b: number) => [number, number, number];
   readonly hayatwasmengine_history_json: (a: number) => [number, number, number, number];
   readonly hayatwasmengine_new: (a: number, b: number) => [number, number, number];
   readonly hayatwasmengine_parameters_json: (a: number) => [number, number, number, number];
   readonly hayatwasmengine_project_id: (a: number) => [number, number];
+  readonly hayatwasmengine_replace_texture_command_json: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number) => [number, number, number, number];
   readonly hayatwasmengine_scene_nodes_json: (a: number) => [number, number, number, number];
+  readonly hayatwasmengine_serialize_document_json: (a: number) => [number, number, number, number];
   readonly hayatwasmengine_set_node_opacity: (a: number, b: number, c: number) => [number, number];
   readonly hayatwasmengine_set_node_transform: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number];
   readonly hayatwasmengine_set_parameter_preview: (a: number, b: number, c: number) => [number, number, number, number];

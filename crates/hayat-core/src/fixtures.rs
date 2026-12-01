@@ -80,6 +80,7 @@ pub fn asymmetric_quad_fixture() -> Result<CoreDocument, CoreError> {
         draw_order: 0,
         linear_tint: [1.0, 1.0, 1.0],
         opacity: 1.0,
+        visible: true,
     })?;
     Ok(doc)
 }
@@ -108,6 +109,7 @@ pub fn alpha_red_over_blue_fixture() -> Result<CoreDocument, CoreError> {
         draw_order: 0,
         linear_tint: [1.0, 1.0, 1.0],
         opacity: 1.0,
+        visible: true,
     })?;
     doc.add_node(SceneNode {
         id: NodeId(2),
@@ -119,6 +121,7 @@ pub fn alpha_red_over_blue_fixture() -> Result<CoreDocument, CoreError> {
         draw_order: 1,
         linear_tint: [1.0, 1.0, 1.0],
         opacity: 0.5,
+        visible: true,
     })?;
     Ok(doc)
 }
@@ -140,6 +143,7 @@ pub fn linear_white_over_black_fixture() -> Result<CoreDocument, CoreError> {
         draw_order: 0,
         linear_tint: [1.0, 1.0, 1.0],
         opacity: 1.0,
+        visible: true,
     })?;
     doc.add_node(SceneNode {
         id: NodeId(2),
@@ -151,6 +155,7 @@ pub fn linear_white_over_black_fixture() -> Result<CoreDocument, CoreError> {
         draw_order: 1,
         linear_tint: [1.0, 1.0, 1.0],
         opacity: 0.5,
+        visible: true,
     })?;
     Ok(doc)
 }
@@ -171,6 +176,7 @@ pub fn half_alpha_red_transparent_fixture() -> Result<CoreDocument, CoreError> {
         draw_order: 0,
         linear_tint: [1.0, 1.0, 1.0],
         opacity: 0.5,
+        visible: true,
     })?;
     Ok(doc)
 }
@@ -191,24 +197,31 @@ pub fn transparent_edge_filtering_fixture() -> Result<CoreDocument, CoreError> {
         draw_order: 0,
         linear_tint: [1.0, 1.0, 1.0],
         opacity: 1.0,
+        visible: true,
     })?;
     Ok(doc)
 }
 
-/// Canonical 3x3 subdivided mesh covering [-1, 1] x [-1, 1]:
+/// Canonical 3x3 subdivided mesh covering `[min_x, max_x] x [min_y, max_y]`:
 /// - 4x4 = 16 vertices ordered bottom-to-top (row 0..=3), left-to-right (col 0..=3)
 /// - Canonical top-left UVs: u = col / 3, v = 1 - row / 3
-/// - 9 cells x 2 CCW triangles = 18 triangles (54 indices), rest signed area = 4.0
-pub fn grid_3x3_unit_mesh(id: MeshId) -> Result<MeshRestData, CoreError> {
+/// - 9 cells x 2 CCW triangles = 18 triangles (54 indices)
+pub fn grid_3x3_rect_mesh(
+    id: MeshId,
+    min_x: f32,
+    max_x: f32,
+    min_y: f32,
+    max_y: f32,
+) -> Result<MeshRestData, CoreError> {
     let mut positions = Vec::with_capacity(16);
     let mut uvs = Vec::with_capacity(16);
     for row in 0..4usize {
         let t_y = (row as f32) / 3.0;
-        let y = -1.0 + 2.0 * t_y;
+        let y = min_y + (max_y - min_y) * t_y;
         let v = 1.0 - t_y;
         for col in 0..4usize {
             let t_x = (col as f32) / 3.0;
-            let x = -1.0 + 2.0 * t_x;
+            let x = min_x + (max_x - min_x) * t_x;
             let u = t_x;
             positions.push([x, y]);
             uvs.push([u, v]);
@@ -227,6 +240,30 @@ pub fn grid_3x3_unit_mesh(id: MeshId) -> Result<MeshRestData, CoreError> {
     }
 
     MeshRestData::new(id, positions, uvs, indices)
+}
+
+/// Canonical rectangular quad mesh covering `[min_x, max_x] x [min_y, max_y]` (CCW, top-left UV).
+pub fn rect_quad_mesh(
+    id: MeshId,
+    min_x: f32,
+    max_x: f32,
+    min_y: f32,
+    max_y: f32,
+) -> Result<MeshRestData, CoreError> {
+    MeshRestData::new(
+        id,
+        vec![[min_x, min_y], [max_x, min_y], [max_x, max_y], [min_x, max_y]],
+        vec![[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]],
+        vec![0, 1, 2, 0, 2, 3],
+    )
+}
+
+/// Canonical 3x3 subdivided mesh covering [-1, 1] x [-1, 1]:
+/// - 4x4 = 16 vertices ordered bottom-to-top (row 0..=3), left-to-right (col 0..=3)
+/// - Canonical top-left UVs: u = col / 3, v = 1 - row / 3
+/// - 9 cells x 2 CCW triangles = 18 triangles (54 indices), rest signed area = 4.0
+pub fn grid_3x3_unit_mesh(id: MeshId) -> Result<MeshRestData, CoreError> {
+    grid_3x3_rect_mesh(id, -1.0, 1.0, -1.0, 1.0)
 }
 
 /// Analytic keyform delta formula for the Slice 02 `Bend` parameter at knot `k` in [-1, 1]:
@@ -257,6 +294,7 @@ pub fn deformable_bend_3x3_fixture() -> Result<CoreDocument, CoreError> {
         draw_order: 0,
         linear_tint: [1.0, 1.0, 1.0],
         opacity: 1.0,
+        visible: true,
     })?;
 
     let bend_param = Parameter1D::new(
@@ -286,8 +324,501 @@ pub fn deformable_bend_3x3_fixture() -> Result<CoreDocument, CoreError> {
     Ok(doc)
 }
 
+// ---------------------------------------------------------------------------
+// Slice 04 Synthetic Straight-Alpha Anti-Aliased Puppet Artwork Generators
+// ---------------------------------------------------------------------------
+
+fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+fn aa_cov(signed_dist: f32, feather: f32) -> f32 {
+    1.0 - smoothstep(-feather, feather, signed_dist)
+}
+
+fn sd_rounded_box(px: f32, py: f32, bx: f32, by: f32, r: f32) -> f32 {
+    let qx = px.abs() - bx + r;
+    let qy = py.abs() - by + r;
+    let out = (qx.max(0.0).hypot(qy.max(0.0))) + qx.max(qy).min(0.0) - r;
+    out
+}
+
+fn sd_ellipse(px: f32, py: f32, rx: f32, ry: f32) -> f32 {
+    let nx = px / rx;
+    let ny = py / ry;
+    ((nx * nx + ny * ny).sqrt() - 1.0) * rx.min(ry)
+}
+
+fn sd_capsule(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32, r: f32) -> f32 {
+    let pax = px - ax;
+    let pay = py - ay;
+    let bax = bx - ax;
+    let bay = by - ay;
+    let denom = (bax * bax + bay * bay).max(1e-6);
+    let h = ((pax * bax + pay * bay) / denom).clamp(0.0, 1.0);
+    (pax - bax * h).hypot(pay - bay * h) - r
+}
+
+fn composite_straight(dst: &mut [f32; 4], src_rgb: [f32; 3], src_a: f32) {
+    let a = src_a.clamp(0.0, 1.0);
+    if a <= 1e-5 {
+        return;
+    }
+    let out_a = a + dst[3] * (1.0 - a);
+    if out_a <= 1e-5 {
+        *dst = [0.0, 0.0, 0.0, 0.0];
+        return;
+    }
+    for c in 0..3 {
+        dst[c] = (src_rgb[c] * a + dst[c] * dst[3] * (1.0 - a)) / out_a;
+    }
+    dst[3] = out_a;
+}
+
+fn render_sdf_texture<F>(
+    id: TextureId,
+    width: u32,
+    height: u32,
+    paint: F,
+) -> Result<TextureAsset, CoreError>
+where
+    F: Fn(f32, f32) -> [f32; 4],
+{
+    let mut rgba = Vec::with_capacity((width * height * 4) as usize);
+    for py in 0..height {
+        // Canonical top-left UV: v=0 top, v=1 bottom -> map to normalized [-1, 1] with +Y up
+        let ny = 1.0 - 2.0 * ((py as f32 + 0.5) / height as f32);
+        for px in 0..width {
+            let nx = -1.0 + 2.0 * ((px as f32 + 0.5) / width as f32);
+            let col = paint(nx, ny);
+            let a = (col[3].clamp(0.0, 1.0) * 255.0).round() as u8;
+            if a == 0 {
+                rgba.extend_from_slice(&[0, 0, 0, 0]);
+            } else {
+                let r = (col[0].clamp(0.0, 1.0) * 255.0).round() as u8;
+                let g = (col[1].clamp(0.0, 1.0) * 255.0).round() as u8;
+                let b = (col[2].clamp(0.0, 1.0) * 255.0).round() as u8;
+                rgba.extend_from_slice(&[r, g, b, a]);
+            }
+        }
+    }
+    TextureAsset::new(id, width, height, rgba)
+}
+
+fn puppet_torso_texture(id: TextureId) -> Result<TextureAsset, CoreError> {
+    let ink = [0.09, 0.12, 0.21];
+    let navy = [0.14, 0.19, 0.31];
+    let navy_hi = [0.20, 0.27, 0.42];
+    let coral = [1.0, 0.42, 0.47];
+    let lagoon = [0.22, 0.85, 0.82];
+    let sun = [1.0, 0.82, 0.40];
+
+    render_sdf_texture(id, 128, 128, |x, y| {
+        let mut p = [0.0f32; 4];
+        let body_d = sd_rounded_box(x, y + 0.05, 0.56 - (y * 0.10), 0.78, 0.32);
+        // Dark ink outer silhouette
+        composite_straight(&mut p, ink, aa_cov(body_d - 0.055, 0.025));
+        // Navy tunic interior with gentle vertical gradient
+        let grad = ((y + 0.8) / 1.6).clamp(0.0, 1.0);
+        let tunic = [
+            navy[0] + (navy_hi[0] - navy[0]) * grad,
+            navy[1] + (navy_hi[1] - navy[1]) * grad,
+            navy[2] + (navy_hi[2] - navy[2]) * grad,
+        ];
+        composite_straight(&mut p, tunic, aa_cov(body_d, 0.025));
+
+        // Living Coral collar / scarf across upper shoulders
+        let scarf_d = sd_rounded_box(x, y - 0.48, 0.56, 0.20, 0.16);
+        composite_straight(&mut p, ink, aa_cov(scarf_d - 0.04, 0.025));
+        composite_straight(&mut p, coral, aa_cov(scarf_d, 0.025));
+
+        // Lagoon scarf tail & sunlit diamond emblem on chest
+        let diamond_d = (x.abs() + (y - 0.04).abs()) - 0.22;
+        composite_straight(&mut p, ink, aa_cov(diamond_d - 0.035, 0.02));
+        composite_straight(&mut p, lagoon, aa_cov(diamond_d, 0.02));
+        let inner_d = (x.abs() + (y - 0.04).abs()) - 0.11;
+        composite_straight(&mut p, sun, aa_cov(inner_d, 0.02));
+        p
+    })
+}
+
+fn puppet_arm_texture(id: TextureId, mirrored: bool) -> Result<TextureAsset, CoreError> {
+    let ink = [0.09, 0.12, 0.21];
+    let coral = [1.0, 0.42, 0.47];
+    let cuff = [0.96, 0.94, 0.92];
+    let skin = [1.0, 0.90, 0.84];
+
+    render_sdf_texture(id, 96, 96, |raw_x, y| {
+        let x = if mirrored { -raw_x } else { raw_x };
+        let mut p = [0.0f32; 4];
+        // Sleeve extending from shoulder (top-right in local left-arm space) to hand (bottom-left)
+        let sleeve_d = sd_capsule(x, y, 0.34, 0.36, -0.34, -0.32, 0.26);
+        composite_straight(&mut p, ink, aa_cov(sleeve_d - 0.055, 0.03));
+        composite_straight(&mut p, coral, aa_cov(sleeve_d, 0.03));
+
+        // Wrist cuff
+        let cuff_d = sd_ellipse(x + 0.30, y + 0.28, 0.22, 0.20);
+        composite_straight(&mut p, ink, aa_cov(cuff_d - 0.04, 0.025));
+        composite_straight(&mut p, cuff, aa_cov(cuff_d, 0.025));
+
+        // Hand mitt
+        let hand_d = sd_ellipse(x + 0.44, y + 0.42, 0.21, 0.21);
+        composite_straight(&mut p, ink, aa_cov(hand_d - 0.045, 0.025));
+        composite_straight(&mut p, skin, aa_cov(hand_d, 0.025));
+        p
+    })
+}
+
+fn puppet_head_texture(id: TextureId) -> Result<TextureAsset, CoreError> {
+    let ink = [0.09, 0.12, 0.21];
+    let skin = [1.0, 0.92, 0.87];
+    let skin_shade = [0.97, 0.84, 0.79];
+    let blush = [1.0, 0.44, 0.50];
+
+    render_sdf_texture(id, 160, 160, |x, y| {
+        let mut p = [0.0f32; 4];
+        // Ears
+        let ear_l = sd_ellipse(x + 0.76, y - 0.02, 0.14, 0.18);
+        let ear_r = sd_ellipse(x - 0.76, y - 0.02, 0.14, 0.18);
+        let ears = ear_l.min(ear_r);
+        composite_straight(&mut p, ink, aa_cov(ears - 0.045, 0.02));
+        composite_straight(&mut p, skin_shade, aa_cov(ears, 0.02));
+
+        // Soft chibi head contour
+        let head_d = sd_ellipse(x, y - 0.02, 0.74, 0.70);
+        composite_straight(&mut p, ink, aa_cov(head_d - 0.05, 0.02));
+        let shade_t = smoothstep(-0.72, 0.20, y);
+        let face_col = [
+            skin_shade[0] + (skin[0] - skin_shade[0]) * shade_t,
+            skin_shade[1] + (skin[1] - skin_shade[1]) * shade_t,
+            skin_shade[2] + (skin[2] - skin_shade[2]) * shade_t,
+        ];
+        composite_straight(&mut p, face_col, aa_cov(head_d, 0.02));
+
+        // Soft Living Coral rosy cheeks
+        let blush_l = sd_ellipse(x + 0.40, y + 0.20, 0.16, 0.10);
+        let blush_r = sd_ellipse(x - 0.40, y + 0.20, 0.16, 0.10);
+        let blush_cov = aa_cov(blush_l.min(blush_r), 0.08) * 0.42;
+        composite_straight(&mut p, blush, blush_cov);
+
+        // Warm little smile arc
+        let smile_r = ((x * x) + (y + 0.22) * (y + 0.22)).sqrt();
+        let smile_d = (smile_r - 0.16).abs() - 0.022;
+        if y < -0.24 && x.abs() < 0.17 {
+            composite_straight(&mut p, ink, aa_cov(smile_d, 0.015));
+        }
+        p
+    })
+}
+
+fn puppet_hair_crest_texture(id: TextureId) -> Result<TextureAsset, CoreError> {
+    let ink = [0.09, 0.12, 0.21];
+    let coral = [1.0, 0.42, 0.47];
+    let coral_deep = [0.85, 0.26, 0.36];
+    let lagoon = [0.22, 0.85, 0.82];
+    let sun = [1.0, 0.84, 0.45];
+
+    render_sdf_texture(id, 160, 128, |x, y| {
+        let mut p = [0.0f32; 4];
+        // Layered flowing coral bangs & crown
+        let crown = sd_ellipse(x, y - 0.10, 0.78, 0.56);
+        let tuft_c = sd_capsule(x, y, 0.0, 0.25, 0.16, 0.76, 0.16);
+        let tuft_l = sd_capsule(x, y, -0.44, 0.08, -0.74, -0.46, 0.20);
+        let tuft_r = sd_capsule(x, y, 0.44, 0.08, 0.74, -0.46, 0.20);
+        let bang_l = sd_capsule(x, y, -0.22, 0.06, -0.34, -0.46, 0.15);
+        let bang_m = sd_capsule(x, y, 0.0, 0.10, 0.04, -0.42, 0.16);
+        let bang_r = sd_capsule(x, y, 0.24, 0.06, 0.36, -0.46, 0.15);
+
+        let hair_d = crown
+            .min(tuft_c)
+            .min(tuft_l)
+            .min(tuft_r)
+            .min(bang_l)
+            .min(bang_m)
+            .min(bang_r);
+
+        composite_straight(&mut p, ink, aa_cov(hair_d - 0.05, 0.025));
+
+        let grad = smoothstep(-0.55, 0.55, y);
+        let base_col = [
+            coral_deep[0] + (coral[0] - coral_deep[0]) * grad,
+            coral_deep[1] + (coral[1] - coral_deep[1]) * grad,
+            coral_deep[2] + (coral[2] - coral_deep[2]) * grad,
+        ];
+        composite_straight(&mut p, base_col, aa_cov(hair_d, 0.025));
+
+        // Soft sunlit highlight band across upper crown (clipped to hair)
+        if hair_d < 0.0 {
+            let hi_d = sd_ellipse(x + 0.06, y - 0.28, 0.42, 0.12);
+            composite_straight(&mut p, sun, aa_cov(hi_d, 0.06) * 0.45);
+        }
+
+        // Lagoon hairpin ribbon on the right side
+        let pin_d = sd_rounded_box(x - 0.42, y - 0.06, 0.16, 0.075, 0.05);
+        composite_straight(&mut p, ink, aa_cov(pin_d - 0.03, 0.02));
+        composite_straight(&mut p, lagoon, aa_cov(pin_d, 0.02));
+        p
+    })
+}
+
+fn puppet_eyes_texture(id: TextureId) -> Result<TextureAsset, CoreError> {
+    let ink = [0.08, 0.11, 0.20];
+    let white = [0.99, 0.99, 1.0];
+    let iris_top = [0.11, 0.46, 0.52];
+    let iris_bot = [0.22, 0.85, 0.82];
+    let sun = [1.0, 0.86, 0.48];
+
+    render_sdf_texture(id, 128, 64, |x, y| {
+        let mut p = [0.0f32; 4];
+        for side in [-1.0f32, 1.0f32] {
+            let ex = x - side * 0.46;
+            let ey = y;
+            let eye_d = sd_ellipse(ex, ey, 0.28, 0.56);
+            // Crisp upper lash frame
+            let lash_d = sd_ellipse(ex, ey - 0.08, 0.32, 0.58);
+            composite_straight(&mut p, ink, aa_cov(lash_d, 0.04));
+            // Sclera
+            composite_straight(&mut p, white, aa_cov(eye_d, 0.035));
+
+            // Lagoon gradient iris
+            let iris_d = sd_ellipse(ex, ey - 0.02, 0.19, 0.42);
+            let t = smoothstep(-0.42, 0.36, ey);
+            let iris_col = [
+                iris_bot[0] + (iris_top[0] - iris_bot[0]) * t,
+                iris_bot[1] + (iris_top[1] - iris_bot[1]) * t,
+                iris_bot[2] + (iris_top[2] - iris_bot[2]) * t,
+            ];
+            composite_straight(&mut p, iris_col, aa_cov(iris_d, 0.03));
+
+            // Deep pupil
+            let pupil_d = sd_ellipse(ex, ey - 0.02, 0.095, 0.21);
+            composite_straight(&mut p, ink, aa_cov(pupil_d, 0.03));
+
+            // Primary specular highlight & sunlit lower sparkle
+            let spec1 = sd_ellipse(ex + 0.08, ey - 0.20, 0.065, 0.13);
+            composite_straight(&mut p, white, aa_cov(spec1, 0.025));
+            let spec2 = sd_ellipse(ex - 0.07, ey + 0.18, 0.045, 0.09);
+            composite_straight(&mut p, sun, aa_cov(spec2, 0.025));
+        }
+        p
+    })
+}
+
+/// Fixture 8 (Slice 04): 6-part Living Coral Mascot Puppet proving:
+/// - True multi-level parent-child hierarchy (`Torso -> Head -> Hair Crest / Eyes`, `Torso -> Arms`)
+/// - Deterministic back-to-front draw ordering across 6 separate straight-alpha textures
+/// - 3 bound 1D parameters (`Hair Sway [-1,1]`, `Blink [0,1]`, `Breathing [0,1]`)
+/// - Stable IDs across native `.hayat` save/load round-trips
+pub fn coral_puppet_fixture() -> Result<CoreDocument, CoreError> {
+    let mut doc = CoreDocument::new();
+    doc.set_project_id("hayat-coral-puppet");
+
+    // 6 distinct synthetic straight-alpha textures
+    doc.add_texture(puppet_torso_texture(TextureId(1))?)?;
+    doc.add_texture(puppet_arm_texture(TextureId(2), false)?)?;
+    doc.add_texture(puppet_arm_texture(TextureId(3), true)?)?;
+    doc.add_texture(puppet_head_texture(TextureId(4))?)?;
+    doc.add_texture(puppet_hair_crest_texture(TextureId(5))?)?;
+    doc.add_texture(puppet_eyes_texture(TextureId(6))?)?;
+
+    // 6 stable authored rest meshes (pivots positioned at natural joints: neck & shoulders)
+    let torso_mesh = grid_3x3_rect_mesh(MeshId(1), -0.56, 0.56, -0.62, 0.42)?;
+    let torso_rest = torso_mesh.positions.clone();
+    doc.add_mesh(torso_mesh)?;
+
+    doc.add_mesh(rect_quad_mesh(MeshId(2), -0.46, 0.16, -0.46, 0.16)?)?;
+    doc.add_mesh(rect_quad_mesh(MeshId(3), -0.16, 0.46, -0.46, 0.16)?)?;
+    doc.add_mesh(grid_3x3_rect_mesh(MeshId(4), -0.58, 0.58, -0.14, 0.94)?)?;
+
+    let hair_mesh = grid_3x3_rect_mesh(MeshId(5), -0.74, 0.74, -0.26, 0.54)?;
+    let hair_rest = hair_mesh.positions.clone();
+    doc.add_mesh(hair_mesh)?;
+
+    let eyes_mesh = grid_3x3_rect_mesh(MeshId(6), -0.40, 0.40, -0.15, 0.15)?;
+    let eyes_rest = eyes_mesh.positions.clone();
+    doc.add_mesh(eyes_mesh)?;
+
+    // Multi-level scene graph:
+    // Torso (1, root)
+    //  ├── Left Arm (2, Z:6)
+    //  ├── Right Arm (3, Z:14)
+    //  └── Head (4, Z:20)
+    //       ├── Eyes (6, Z:25)
+    //       └── Hair Crest (5, Z:30)
+    doc.add_node(SceneNode {
+        id: NodeId(1),
+        name: "Torso".to_string(),
+        parent_id: None,
+        mesh_id: MeshId(1),
+        texture_id: TextureId(1),
+        transform: Transform2D::new([0.0, -0.34], 0.0, [1.0, 1.0]),
+        draw_order: 10,
+        linear_tint: [1.0, 1.0, 1.0],
+        opacity: 1.0,
+        visible: true,
+    })?;
+
+    doc.add_node(SceneNode {
+        id: NodeId(2),
+        name: "Left Arm".to_string(),
+        parent_id: Some(NodeId(1)),
+        mesh_id: MeshId(2),
+        texture_id: TextureId(2),
+        transform: Transform2D::new([-0.35, 0.14], 0.0, [1.0, 1.0]),
+        draw_order: 6,
+        linear_tint: [1.0, 1.0, 1.0],
+        opacity: 1.0,
+        visible: true,
+    })?;
+
+    doc.add_node(SceneNode {
+        id: NodeId(3),
+        name: "Right Arm".to_string(),
+        parent_id: Some(NodeId(1)),
+        mesh_id: MeshId(3),
+        texture_id: TextureId(3),
+        transform: Transform2D::new([0.35, 0.14], 0.24, [1.0, 1.0]),
+        draw_order: 14,
+        linear_tint: [1.0, 1.0, 1.0],
+        opacity: 1.0,
+        visible: true,
+    })?;
+
+    doc.add_node(SceneNode {
+        id: NodeId(4),
+        name: "Head".to_string(),
+        parent_id: Some(NodeId(1)),
+        mesh_id: MeshId(4),
+        texture_id: TextureId(4),
+        transform: Transform2D::new([0.0, 0.34], 0.0, [1.0, 1.0]),
+        draw_order: 20,
+        linear_tint: [1.0, 1.0, 1.0],
+        opacity: 1.0,
+        visible: true,
+    })?;
+
+    doc.add_node(SceneNode {
+        id: NodeId(5),
+        name: "Hair Crest".to_string(),
+        parent_id: Some(NodeId(4)),
+        mesh_id: MeshId(5),
+        texture_id: TextureId(5),
+        transform: Transform2D::new([0.0, 0.62], 0.0, [1.0, 1.0]),
+        draw_order: 30,
+        linear_tint: [1.0, 1.0, 1.0],
+        opacity: 1.0,
+        visible: true,
+    })?;
+
+    doc.add_node(SceneNode {
+        id: NodeId(6),
+        name: "Eyes".to_string(),
+        parent_id: Some(NodeId(4)),
+        mesh_id: MeshId(6),
+        texture_id: TextureId(6),
+        transform: Transform2D::new([0.0, 0.38], 0.0, [1.0, 1.0]),
+        draw_order: 25,
+        linear_tint: [1.0, 1.0, 1.0],
+        opacity: 1.0,
+        visible: true,
+    })?;
+
+    // Parameter 1: Hair Sway [-1, 1] on Hair Crest (NodeId 5)
+    let hair_deltas = |k: f32| -> Vec<[f32; 2]> {
+        hair_rest
+            .iter()
+            .map(|[x, y]| {
+                let weight = ((y + 0.26) / 0.80).clamp(0.0, 1.0);
+                [k * 0.26 * weight * weight, -k.abs() * 0.05 * x * x]
+            })
+            .collect()
+    };
+    doc.add_parameter(Parameter1D::new(
+        ParamId(1),
+        "Hair Sway",
+        NodeId(5),
+        -1.0,
+        1.0,
+        0.0,
+        InterpolateMode::Linear,
+        vec![
+            Keyform1D {
+                key_value: -1.0,
+                vertex_deltas: hair_deltas(-1.0),
+            },
+            Keyform1D {
+                key_value: 0.0,
+                vertex_deltas: hair_deltas(0.0),
+            },
+            Keyform1D {
+                key_value: 1.0,
+                vertex_deltas: hair_deltas(1.0),
+            },
+        ],
+    )?)?;
+
+    // Parameter 2: Blink [0, 1] on Eyes (NodeId 6) — non-[-1,1] custom range!
+    let blink_open = vec![[0.0, 0.0]; eyes_rest.len()];
+    let blink_closed: Vec<[f32; 2]> = eyes_rest
+        .iter()
+        .map(|[_x, y]| [0.0, -y * 0.88])
+        .collect();
+    doc.add_parameter(Parameter1D::new(
+        ParamId(2),
+        "Blink",
+        NodeId(6),
+        0.0,
+        1.0,
+        0.0,
+        InterpolateMode::Linear,
+        vec![
+            Keyform1D {
+                key_value: 0.0,
+                vertex_deltas: blink_open,
+            },
+            Keyform1D {
+                key_value: 1.0,
+                vertex_deltas: blink_closed,
+            },
+        ],
+    )?)?;
+
+    // Parameter 3: Breathing [0, 1] on Torso (NodeId 1)
+    let breathe_rest = vec![[0.0, 0.0]; torso_rest.len()];
+    let breathe_inhale: Vec<[f32; 2]> = torso_rest
+        .iter()
+        .map(|[x, y]| {
+            let lift = ((y + 0.62) / 1.04).clamp(0.0, 1.0);
+            [x * 0.07 * lift, 0.055 * lift]
+        })
+        .collect();
+    doc.add_parameter(Parameter1D::new(
+        ParamId(3),
+        "Breathing",
+        NodeId(1),
+        0.0,
+        1.0,
+        0.0,
+        InterpolateMode::Linear,
+        vec![
+            Keyform1D {
+                key_value: 0.0,
+                vertex_deltas: breathe_rest,
+            },
+            Keyform1D {
+                key_value: 1.0,
+                vertex_deltas: breathe_inhale,
+            },
+        ],
+    )?)?;
+
+    Ok(doc)
+}
+
 pub fn build_named_fixture(name: &str) -> Result<CoreDocument, CoreError> {
     match name {
+        "coral-puppet" => coral_puppet_fixture(),
         "asymmetric-quad" => asymmetric_quad_fixture(),
         "mirrored-quad" => mirrored_quad_fixture(),
         "alpha-red-over-blue" => alpha_red_over_blue_fixture(),

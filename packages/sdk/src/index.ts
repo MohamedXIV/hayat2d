@@ -70,9 +70,14 @@ interface RawSceneNodeSummary {
   parent_id: number | null;
   mesh_id: number;
   texture_id: number;
+  texture_width: number;
+  texture_height: number;
   draw_order: number;
   transform: Transform2DInput;
+  world_translation: [number, number];
   opacity: number;
+  visible: boolean;
+  effective_visible: boolean;
   vertex_count: number;
   triangle_count: number;
 }
@@ -146,9 +151,14 @@ function mapSceneNodeSummary(raw: RawSceneNodeSummary): SceneNodeSummary {
     parentId: raw.parent_id,
     meshId: raw.mesh_id,
     textureId: raw.texture_id,
+    textureWidth: raw.texture_width,
+    textureHeight: raw.texture_height,
     drawOrder: raw.draw_order,
     transform: raw.transform,
+    worldTranslation: raw.world_translation,
     opacity: raw.opacity,
+    visible: raw.visible,
+    effectiveVisible: raw.effective_visible,
     vertexCount: raw.vertex_count,
     triangleCount: raw.triangle_count,
   };
@@ -291,6 +301,23 @@ export class HayatEngine {
     }
   }
 
+  /**
+   * Loads and validates a native versioned `.hayat` JSON project document into Rust/WASM.
+   * Rejects malformed JSON, unsupported versions, cycles, and invalid geometry cleanly.
+   */
+  static async fromDocumentJson(
+    projectJson: string,
+    wasmSource?: BufferSource | URL | string
+  ): Promise<HayatEngine> {
+    await initHayatWasm(wasmSource);
+    try {
+      const handle = HayatWasmEngine.from_document_json(projectJson);
+      return new HayatEngine(handle, 'loaded-project');
+    } catch (err) {
+      throw normalizeCoreError(err);
+    }
+  }
+
   isDisposed(): boolean {
     return this.disposed;
   }
@@ -421,11 +448,70 @@ export class HayatEngine {
     const handle = this.requireHandle();
     let response: RawWasmCommandResponse;
     try {
+      const normalizedPayload =
+        envelope.payload.type === 'set_node_transform'
+          ? {
+              ...envelope.payload,
+              transform: {
+                ...envelope.payload.transform,
+                pivot: envelope.payload.transform.pivot ?? [0, 0],
+              },
+            }
+          : envelope.payload;
       const rawJson = handle.apply_command_json(
         JSON.stringify({
           ...envelope,
           version: envelope.version ?? COMMAND_SCHEMA_VERSION,
+          payload: normalizedPayload,
         })
+      );
+      response = JSON.parse(rawJson) as RawWasmCommandResponse;
+    } catch (err) {
+      throw normalizeCoreError(err);
+    }
+
+    if (response.status === 'rejected') {
+      throw new HayatCommandError(mapCommandRejection(response.rejection));
+    }
+    return mapCommandResult(response.result);
+  }
+
+  /**
+   * Serializes the persisted document state into the canonical versioned native `.hayat` JSON format.
+   */
+  serializeDocumentJson(): string {
+    const handle = this.requireHandle();
+    try {
+      return handle.serialize_document_json();
+    } catch (err) {
+      throw normalizeCoreError(err);
+    }
+  }
+
+  /**
+   * Executes an atomic, undoable `replace_texture` command passing straight-alpha 8-bit sRGB RGBA
+   * bytes directly as a `Uint8Array` across WASM without JSON-encoding raw pixels.
+   */
+  replaceTextureCommand(params: {
+    commandId?: string;
+    baseRevision?: number;
+    actorLabel?: string;
+    textureId: number;
+    width: number;
+    height: number;
+    straightSrgbRgba: Uint8Array;
+  }): CommandApplyResult {
+    const handle = this.requireHandle();
+    let response: RawWasmCommandResponse;
+    try {
+      const rawJson = handle.replace_texture_command_json(
+        params.commandId ?? createCommandId('human-tex'),
+        params.baseRevision ?? this.getDocumentRevision(),
+        params.actorLabel ?? 'Human',
+        params.textureId,
+        params.width,
+        params.height,
+        params.straightSrgbRgba
       );
       response = JSON.parse(rawJson) as RawWasmCommandResponse;
     } catch (err) {

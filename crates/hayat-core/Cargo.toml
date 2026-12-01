@@ -9,3 +9,4 @@ description = "Headless, renderer-independent pure Rust 2D rigging and evaluatio
 [dependencies]
 glam.workspace = true
 serde.workspace = true
+serde_json.workspace = true

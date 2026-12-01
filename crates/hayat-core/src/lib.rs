@@ -2,6 +2,7 @@ pub mod command;
 pub mod draw_list;
 pub mod error;
 pub mod fixtures;
+pub mod format;
 pub mod ids;
 pub mod math;
 pub mod mesh;
@@ -15,6 +16,10 @@ pub use command::{
 };
 pub use draw_list::{CoordinateConventions, DrawItem, DrawList};
 pub use error::CoreError;
+pub use format::{
+    base64_decode, base64_encode, HayatProjectFileV1, SerializedTexture, HAYAT_FORMAT_MAGIC,
+    HAYAT_FORMAT_VERSION,
+};
 pub use ids::{MeshId, NodeId, ParamId, TextureId};
 pub use math::{
     compose_world_matrix, linear_channel_to_srgb, linear_to_srgb_u8, premultiply_linear_rgba,
@@ -24,7 +29,10 @@ pub use math::{
 };
 pub use mesh::MeshRestData;
 pub use param::{InterpolateMode, Keyform1D, Parameter1D, ParameterSnapshot, KEYFORM_MATCH_EPSILON};
-pub use scene::{CoreDocument, SceneNode, SceneNodeSummary, TextureAsset, DEFAULT_PROJECT_ID};
+pub use scene::{
+    CoreDocument, SceneNode, SceneNodeSummary, TextureAsset, DEFAULT_PROJECT_ID,
+    MAX_TEXTURE_DIMENSION,
+};
 
 #[cfg(test)]
 mod tests {
@@ -202,6 +210,7 @@ mod tests {
                 draw_order: 0,
                 linear_tint: [1.0, 1.0, 1.0],
                 opacity: 1.0,
+                visible: true,
             })
             .unwrap_err();
         assert!(matches!(err, CoreError::UnknownTexture { .. }));
@@ -594,5 +603,195 @@ mod tests {
         assert_eq!(hist.undo_count, 2);
         assert_eq!(hist.undo_stack[0].command_id, "cmd-bounded-1");
         assert_eq!(hist.undo_stack[1].command_id, "cmd-bounded-2");
+    }
+
+    #[test]
+    fn coral_puppet_hierarchy_draw_order_visibility_opacity_and_cycle_rejection() {
+        let mut doc = fixtures::coral_puppet_fixture().expect("coral-puppet fixture valid");
+        let project_id = doc.project_id().to_string();
+        assert_eq!(project_id, "hayat-coral-puppet");
+
+        // 6 parts ordered strictly back-to-front by draw_order
+        let dl = doc.evaluate_draw_list().unwrap();
+        assert_eq!(dl.items.len(), 6);
+        let order: Vec<u64> = dl.items.iter().map(|i| i.node_id.0).collect();
+        assert_eq!(order, vec![2, 1, 3, 4, 6, 5]); // Left Arm(6), Torso(10), Right Arm(14), Head(20), Eyes(25), Hair Crest(30)
+
+        // Verify multi-level W_child = W_parent * L_child:
+        // Torso=(0,-0.34), Head=(0,0.34) => Head world origin=(0, 0.0)
+        // Hair Crest local=(0,0.62) => Hair Crest world origin=(0, 0.62)
+        let hair_world = doc.compute_world_matrix(NodeId(5)).unwrap();
+        assert_vec2_close(transform_point_2d(hair_world, [0.0, 0.0]), [0.0, 0.62]);
+
+        // Rotate Head (NodeId 4) by +pi/2 -> Hair Crest local (0, 0.62) rotates around neck (0,0) to (-0.62, 0.0)!
+        doc.apply_command(CommandEnvelope {
+            version: COMMAND_SCHEMA_VERSION,
+            command_id: "cmd-rot-head".to_string(),
+            project_id: project_id.clone(),
+            base_revision: doc.document_revision(),
+            actor: CommandActor::human("Human"),
+            payload: CommandPayload::SetNodeTransform {
+                node_id: NodeId(4),
+                transform: Transform2D::new([0.0, 0.34], FRAC_PI_2, [1.0, 1.0]),
+            },
+        })
+        .unwrap();
+        let hair_world_rot = doc.compute_world_matrix(NodeId(5)).unwrap();
+        assert_vec2_close(transform_point_2d(hair_world_rot, [0.0, 0.0]), [-0.62, 0.0]);
+
+        // Hiding Head (NodeId 4) cascades to its children Eyes (6) and Hair Crest (5) in DrawList
+        doc.apply_command(CommandEnvelope {
+            version: COMMAND_SCHEMA_VERSION,
+            command_id: "cmd-hide-head".to_string(),
+            project_id: project_id.clone(),
+            base_revision: doc.document_revision(),
+            actor: CommandActor::human("Human"),
+            payload: CommandPayload::SetNodeVisibility {
+                node_id: NodeId(4),
+                visible: false,
+            },
+        })
+        .unwrap();
+        let dl_hidden = doc.evaluate_draw_list().unwrap();
+        let visible_ids: Vec<u64> = dl_hidden.items.iter().map(|i| i.node_id.0).collect();
+        assert_eq!(visible_ids, vec![2, 1, 3]); // Only Torso + Arms remain visible
+
+        // Undo restores Head, Eyes, and Hair Crest cleanly
+        doc.apply_command(CommandEnvelope {
+            version: COMMAND_SCHEMA_VERSION,
+            command_id: "cmd-undo-hide".to_string(),
+            project_id: project_id.clone(),
+            base_revision: doc.document_revision(),
+            actor: CommandActor::human("Human"),
+            payload: CommandPayload::Undo,
+        })
+        .unwrap();
+        assert_eq!(doc.evaluate_draw_list().unwrap().items.len(), 6);
+
+        // Opacity propagates from parent (Head = 0.5) to child (Eyes = 1.0 -> effective 0.5)
+        doc.apply_command(CommandEnvelope {
+            version: COMMAND_SCHEMA_VERSION,
+            command_id: "cmd-head-opacity".to_string(),
+            project_id: project_id.clone(),
+            base_revision: doc.document_revision(),
+            actor: CommandActor::human("Human"),
+            payload: CommandPayload::SetNodeOpacity {
+                node_id: NodeId(4),
+                opacity: 0.5,
+            },
+        })
+        .unwrap();
+        let dl_op = doc.evaluate_draw_list().unwrap();
+        let eyes_item = dl_op.items.iter().find(|i| i.node_id == NodeId(6)).unwrap();
+        assert!((eyes_item.opacity - 0.5).abs() <= GEOMETRY_TOLERANCE);
+
+        // Indirect cycle rejection: reparenting Torso (1) under Hair Crest (5, grandchild of Torso) MUST fail atomically!
+        let rev_before = doc.document_revision();
+        let cycle_err = doc
+            .apply_command(CommandEnvelope {
+                version: COMMAND_SCHEMA_VERSION,
+                command_id: "cmd-bad-cycle".to_string(),
+                project_id: project_id.clone(),
+                base_revision: rev_before,
+                actor: CommandActor::mcp_agent("MCP Agent"),
+                payload: CommandPayload::ReparentNode {
+                    node_id: NodeId(1),
+                    parent_id: Some(NodeId(5)),
+                },
+            })
+            .unwrap_err();
+        assert_eq!(cycle_err.code, CommandErrorCode::ValidationError);
+        assert_eq!(doc.document_revision(), rev_before);
+        assert_eq!(doc.node(NodeId(1)).unwrap().parent_id, None);
+    }
+
+    #[test]
+    fn native_hayat_format_roundtrip_preserves_stable_ids_and_recovers_from_corrupt_files() {
+        let mut doc = fixtures::coral_puppet_fixture().unwrap();
+        let project_id = doc.project_id().to_string();
+
+        // Apply edits: parameter default, draw order, visibility, and texture replacement
+        doc.apply_command(CommandEnvelope {
+            version: COMMAND_SCHEMA_VERSION,
+            command_id: "cmd-rt-1".to_string(),
+            project_id: project_id.clone(),
+            base_revision: doc.document_revision(),
+            actor: CommandActor::human("Human"),
+            payload: CommandPayload::SetParameterDefault {
+                param_id: ParamId(2),
+                default_value: 0.65,
+            },
+        })
+        .unwrap();
+        doc.apply_command(CommandEnvelope {
+            version: COMMAND_SCHEMA_VERSION,
+            command_id: "cmd-rt-2".to_string(),
+            project_id: project_id.clone(),
+            base_revision: doc.document_revision(),
+            actor: CommandActor::human("Human"),
+            payload: CommandPayload::SetNodeDrawOrder {
+                node_id: NodeId(2),
+                draw_order: 35,
+            },
+        })
+        .unwrap();
+        let custom_rgba = vec![255, 107, 120, 255, 56, 217, 210, 255, 255, 209, 102, 255, 155, 114, 242, 255];
+        doc.apply_command(CommandEnvelope {
+            version: COMMAND_SCHEMA_VERSION,
+            command_id: "cmd-rt-3".to_string(),
+            project_id: project_id.clone(),
+            base_revision: doc.document_revision(),
+            actor: CommandActor::human("Human"),
+            payload: CommandPayload::ReplaceTexture {
+                texture_id: TextureId(2),
+                width: 2,
+                height: 2,
+                straight_srgb_rgba: custom_rgba.clone(),
+            },
+        })
+        .unwrap();
+
+        let saved_json = doc.to_hayat_json().expect("serialization must succeed");
+        let loaded = CoreDocument::from_hayat_json(&saved_json).expect("round-trip load must succeed");
+
+        assert_eq!(loaded.project_id(), doc.project_id());
+        assert_eq!(loaded.document_revision(), doc.document_revision());
+        assert_eq!(loaded.scene_nodes_summary(), doc.scene_nodes_summary());
+        assert_eq!(loaded.parameter_snapshots(), doc.parameter_snapshots());
+        assert_eq!(
+            loaded.texture(TextureId(2)).unwrap().straight_srgb_rgba,
+            custom_rgba
+        );
+        assert_eq!(
+            loaded.evaluate_draw_list().unwrap(),
+            doc.evaluate_draw_list().unwrap()
+        );
+
+        // Recovery tests: malformed JSON, wrong magic, unsupported version, and cyclic hierarchy
+        assert!(matches!(
+            CoreDocument::from_hayat_json("{not valid json"),
+            Err(CoreError::InvalidFormat { .. })
+        ));
+
+        let wrong_magic = saved_json.replace(HAYAT_FORMAT_MAGIC, "UNKNOWN_APP");
+        assert!(matches!(
+            CoreDocument::from_hayat_json(&wrong_magic),
+            Err(CoreError::InvalidFormat { .. })
+        ));
+
+        let wrong_version = saved_json.replace("\"format_version\":1", "\"format_version\":99");
+        assert!(matches!(
+            CoreDocument::from_hayat_json(&wrong_version),
+            Err(CoreError::UnsupportedFormatVersion { version: 99, expected: 1 })
+        ));
+
+        // Inject a cycle directly into JSON (Node 1 -> parent 5, where 5 -> 4 -> 1)
+        let mut parsed: HayatProjectFileV1 = serde_json::from_str(&saved_json).unwrap();
+        parsed.nodes.iter_mut().find(|n| n.id == NodeId(1)).unwrap().parent_id = Some(NodeId(5));
+        let cyclic_json = serde_json::to_string(&parsed).unwrap();
+        assert!(matches!(
+            CoreDocument::from_hayat_json(&cyclic_json),
+            Err(CoreError::HierarchyCycle { .. })
+        ));
     }
 }

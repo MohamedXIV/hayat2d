@@ -281,21 +281,31 @@ export function createHayatMcpServer(
     }
   );
 
-  // 2. Canonical shared parameter & node transform command tool
+  // 2. Canonical shared parameter & scene-graph command tool
   server.tool(
     'apply_parameter_command',
-    'Apply a validated canonical command to the active Hayat2D document (set_parameter_default, commit_parameter_keyform, or set_node_transform) with optimistic base_revision and idempotent command_id.',
+    'Apply a validated canonical command to the active Hayat2D document (parameter defaults/keyforms or part transform, opacity, visibility, draw order, reparenting, rename) with optimistic base_revision and idempotent command_id.',
     {
       action: z.enum([
         'set_parameter_default',
         'commit_parameter_keyform',
         'set_node_transform',
+        'set_node_opacity',
+        'set_node_visibility',
+        'set_node_draw_order',
+        'reparent_node',
+        'rename_node',
       ]),
       command_id: z.string().min(1).max(128).optional(),
       base_revision: z.number().int().min(1),
       param_id: z.number().int().positive().optional(),
       default_value: FiniteNumberSchema.optional(),
       node_id: z.number().int().positive().optional(),
+      parent_id: z.number().int().positive().nullable().optional(),
+      opacity: FiniteNumberSchema.optional(),
+      visible: z.boolean().optional(),
+      draw_order: z.number().int().optional(),
+      name: z.string().min(1).max(64).optional(),
       translation_x: FiniteNumberSchema.optional(),
       translation_y: FiniteNumberSchema.optional(),
       rotation_rad: FiniteNumberSchema.optional(),
@@ -331,6 +341,71 @@ export function createHayatMcpServer(
           payload = {
             type: 'commit_parameter_keyform',
             param_id: args.param_id,
+          };
+        } else if (args.action === 'set_node_opacity') {
+          if (args.node_id === undefined || args.opacity === undefined) {
+            throw new McpTargetError(
+              'validation_error',
+              'set_node_opacity requires node_id and finite opacity',
+              400
+            );
+          }
+          payload = {
+            type: 'set_node_opacity',
+            node_id: args.node_id,
+            opacity: args.opacity,
+          };
+        } else if (args.action === 'set_node_visibility') {
+          if (args.node_id === undefined || args.visible === undefined) {
+            throw new McpTargetError(
+              'validation_error',
+              'set_node_visibility requires node_id and boolean visible',
+              400
+            );
+          }
+          payload = {
+            type: 'set_node_visibility',
+            node_id: args.node_id,
+            visible: args.visible,
+          };
+        } else if (args.action === 'set_node_draw_order') {
+          if (args.node_id === undefined || args.draw_order === undefined) {
+            throw new McpTargetError(
+              'validation_error',
+              'set_node_draw_order requires node_id and integer draw_order',
+              400
+            );
+          }
+          payload = {
+            type: 'set_node_draw_order',
+            node_id: args.node_id,
+            draw_order: args.draw_order,
+          };
+        } else if (args.action === 'reparent_node') {
+          if (args.node_id === undefined) {
+            throw new McpTargetError(
+              'validation_error',
+              'reparent_node requires node_id',
+              400
+            );
+          }
+          payload = {
+            type: 'reparent_node',
+            node_id: args.node_id,
+            parent_id: args.parent_id ?? null,
+          };
+        } else if (args.action === 'rename_node') {
+          if (args.node_id === undefined || args.name === undefined) {
+            throw new McpTargetError(
+              'validation_error',
+              'rename_node requires node_id and name',
+              400
+            );
+          }
+          payload = {
+            type: 'rename_node',
+            node_id: args.node_id,
+            name: args.name,
           };
         } else {
           if (args.node_id === undefined) {

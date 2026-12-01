@@ -2,10 +2,12 @@
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   Crosshair,
   Grid2x2,
   Maximize2,
   Square,
+  X,
 } from 'lucide-react';
 import {
   COMMAND_SCHEMA_VERSION,
@@ -20,23 +22,35 @@ import {
   type HistoryStateSnapshot,
   type ParameterSnapshot,
   type SceneNodeSummary,
+  type Transform2DInput,
 } from '@hayat2d/sdk';
 import {
   BabylonDrawListRenderer,
   type RendererDiagnostics,
   type ViewportBackdrop,
 } from '@hayat2d/renderer-babylon';
+import {
+  buildAutosaveRecord,
+  buildProjectExportFilename,
+  clearLocalAutosave,
+  loadLocalAutosave,
+  saveLocalAutosave,
+  validateHayatEnvelopeHeader,
+  type AutosaveStatus,
+} from '@/lib/localAutosave';
+import { decodeImageFileToStraightRgba } from '@/lib/pngDecoder';
 import { StudioTopBar } from './StudioTopBar';
 import { ToolRail } from './ToolRail';
 import { PartsHierarchyPanel } from './PartsHierarchyPanel';
 import { ParametersDockPanel } from './ParametersDockPanel';
 import { RightDockPanel } from './RightDockPanel';
 import { StatusBar } from './StatusBar';
-import type {
-  ActiveTool,
-  McpSessionClientState,
-  RejectedCommandNotice,
-  RightDockTab,
+import {
+  STUDIO_FIXTURES,
+  type ActiveTool,
+  type McpSessionClientState,
+  type RejectedCommandNotice,
+  type RightDockTab,
 } from './dccTypes';
 
 declare global {
@@ -44,13 +58,18 @@ declare global {
     __HAYAT_STUDIO__?: {
       getDiagnostics: () => RendererDiagnostics | null;
       getDrawList: () => DrawListSnapshot | null;
+      getSceneNodes: () => SceneNodeSummary[];
       getParameters: () => ParameterSnapshot[];
       getHistory: () => HistoryStateSnapshot | null;
       getDocumentRevision: () => number;
       getWasmMeta: () => typeof WASM_ARTIFACT_META;
       getMcpSession: () => { sessionId: string; token: string; bridgeUrl: string } | null;
-      setFixture: (name: FixtureName) => Promise<void>;
+      setFixture: (name: Exclude<FixtureName, 'loaded-project'>) => Promise<void>;
       setBackdrop: (backdrop: ViewportBackdrop) => void;
+      serializeDocumentJson: () => string | null;
+      loadDocumentJson: (rawJson: string) => Promise<{ ok: boolean; error?: string }>;
+      clearLocalAutosave: () => Promise<void>;
+      flushAutosave: () => Promise<boolean>;
       worldToCanvasPixel: (x: number, y: number) => { x: number; y: number } | null;
       readPresentationPixel: (x: number, y: number) => [number, number, number, number] | null;
       readLinearTargetPixel: (
@@ -65,6 +84,15 @@ declare global {
 }
 
 const DEFAULT_HALF_HEIGHT = 1.65;
+const DEFAULT_FIXTURE: Exclude<FixtureName, 'loaded-project'> = 'coral-puppet';
+const AUTOSAVE_DEBOUNCE_MS = 450;
+
+const KNOWN_FIXTURE_IDS = new Set<string>(STUDIO_FIXTURES.map((f) => f.id));
+
+function inferFixtureFromProjectId(projectId: string): FixtureName {
+  if (projectId === 'hayat-coral-puppet') return 'coral-puppet';
+  return 'loaded-project';
+}
 
 export function StudioWorkspace() {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -72,6 +100,7 @@ export function StudioWorkspace() {
   const engineRef = useRef<HayatEngine | null>(null);
   const mcpSessionRef = useRef<McpSessionClientState | null>(null);
   const eventSourceRef = useRef<EventSource | null>(null);
+  const autosaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const panDragRef = useRef<{ active: boolean; lastX: number; lastY: number }>({
     active: false,
     lastX: 0,
@@ -80,15 +109,14 @@ export function StudioWorkspace() {
   const spacePressedRef = useRef(false);
 
   const [theme, setTheme] = useState<'dark' | 'light'>('dark');
-  const [fixture, setFixture] = useState<FixtureName>('deformable-3x3-bend');
+  const [fixture, setFixture] = useState<FixtureName>(DEFAULT_FIXTURE);
   const [activeTool, setActiveTool] = useState<ActiveTool>('deform');
   const [rightTab, setRightTab] = useState<RightDockTab>('inspector');
 
-  const [projectId, setProjectId] = useState('hayat-local-demo');
+  const [projectId, setProjectId] = useState('hayat-coral-puppet');
   const [documentRevision, setDocumentRevision] = useState(1);
   const [nodes, setNodes] = useState<SceneNodeSummary[]>([]);
   const [selectedNodeId, setSelectedNodeId] = useState<number | null>(1);
-  const [hiddenNodeIds, setHiddenNodeIds] = useState<Set<number>>(() => new Set());
   const [parameters, setParameters] = useState<ParameterSnapshot[]>([]);
   const [selectedParamId, setSelectedParamId] = useState<number | null>(1);
   const [history, setHistory] = useState<HistoryStateSnapshot | null>(null);
@@ -99,6 +127,11 @@ export function StudioWorkspace() {
   const [useCheckerboard, setUseCheckerboard] = useState(true);
   const [zoomPercent, setZoomPercent] = useState(100);
   const [initError, setInitError] = useState<string | null>(null);
+  const [projectAlert, setProjectAlert] = useState<string | null>(null);
+  const [autosaveStatus, setAutosaveStatus] = useState<AutosaveStatus>({
+    kind: 'idle',
+    savedAt: null,
+  });
 
   const [mcpSession, setMcpSession] = useState<McpSessionClientState | null>(null);
   const [mcpBusy, setMcpBusy] = useState(false);
@@ -130,17 +163,79 @@ export function StudioWorkspace() {
     renderer.setBackdrop(backdrop);
   }, [theme, useCheckerboard]);
 
+  const selectedNode = useMemo(
+    () => nodes.find((n) => n.nodeId === selectedNodeId) ?? nodes[0] ?? null,
+    [nodes, selectedNodeId]
+  );
+
+  const selectedDrawItem = useMemo(
+    () =>
+      drawList?.items.find((i) => i.nodeId === selectedNode?.nodeId) ??
+      drawList?.items[0] ??
+      null,
+    [drawList, selectedNode]
+  );
+
+  const selectedParameter = useMemo(
+    () => parameters.find((p) => p.paramId === selectedParamId) ?? parameters[0] ?? null,
+    [parameters, selectedParamId]
+  );
+
   useEffect(() => {
     const renderer = rendererRef.current;
     if (!renderer) return;
     renderer.setOverlayOptions({
       showWireframe,
       showVertices,
+      selectedNodeId: selectedNode?.nodeId ?? null,
       opacity: 0.85,
       wireframeColorHex: theme === 'dark' ? '#38D9D2' : '#0B7F77',
       vertexColorHex: theme === 'dark' ? '#FFD166' : '#D4334A',
     });
-  }, [showWireframe, showVertices, theme]);
+  }, [showWireframe, showVertices, theme, selectedNode?.nodeId]);
+
+  const flushAutosaveNow = useCallback(async (): Promise<boolean> => {
+    if (autosaveTimerRef.current) {
+      clearTimeout(autosaveTimerRef.current);
+      autosaveTimerRef.current = null;
+    }
+    const engine = engineRef.current;
+    if (!engine || engine.isDisposed()) return false;
+    try {
+      setAutosaveStatus((prev) => ({ kind: 'saving', savedAt: prev.savedAt }));
+      const hayatJson = engine.serializeDocumentJson();
+      const record = buildAutosaveRecord({
+        projectId: engine.getProjectId(),
+        documentRevision: engine.getDocumentRevision(),
+        hayatJson,
+      });
+      const res = await saveLocalAutosave(record);
+      if (res.ok) {
+        setAutosaveStatus({ kind: 'saved', savedAt: record.savedAt });
+        return true;
+      }
+      setAutosaveStatus({ kind: 'error', savedAt: null, detail: res.error });
+      return false;
+    } catch (err) {
+      setAutosaveStatus({
+        kind: 'error',
+        savedAt: null,
+        detail: err instanceof Error ? err.message : String(err),
+      });
+      return false;
+    }
+  }, []);
+
+  const scheduleAutosave = useCallback(() => {
+    if (autosaveTimerRef.current) {
+      clearTimeout(autosaveTimerRef.current);
+    }
+    setAutosaveStatus((prev) => ({ kind: 'saving', savedAt: prev.savedAt }));
+    autosaveTimerRef.current = setTimeout(() => {
+      autosaveTimerRef.current = null;
+      void flushAutosaveNow();
+    }, AUTOSAVE_DEBOUNCE_MS);
+  }, [flushAutosaveNow]);
 
   const syncBridgeSnapshot = useCallback(
     async (ack?: {
@@ -170,79 +265,116 @@ export function StudioWorkspace() {
     []
   );
 
-  const syncFromEngine = useCallback(
-    (forceTextureUpload = false, hiddenOverride?: ReadonlySet<number>) => {
-      const engine = engineRef.current;
-      const renderer = rendererRef.current;
-      if (!engine || !renderer || engine.isDisposed()) return;
+  const syncFromEngine = useCallback((forceTextureUpload = false) => {
+    const engine = engineRef.current;
+    const renderer = rendererRef.current;
+    if (!engine || !renderer || engine.isDisposed()) return;
 
-      const dl = engine.getDrawList();
-      const hidden = hiddenOverride ?? hiddenNodeIds;
-      const visibleDrawList: DrawListSnapshot = {
-        conventions: dl.conventions,
-        items: dl.items.filter((item) => !hidden.has(item.nodeId)),
-      };
+    const dl = engine.getDrawList();
 
-      const uploadedIds = new Set<number>();
-      for (const item of visibleDrawList.items) {
-        if (!uploadedIds.has(item.textureId)) {
-          if (forceTextureUpload || !renderer.hasTexture(item.textureId)) {
-            renderer.uploadTexture(engine.getTexture(item.textureId));
-          }
-          uploadedIds.add(item.textureId);
+    const uploadedIds = new Set<number>();
+    for (const item of dl.items) {
+      if (!uploadedIds.has(item.textureId)) {
+        if (forceTextureUpload || !renderer.hasTexture(item.textureId)) {
+          renderer.uploadTexture(engine.getTexture(item.textureId));
         }
+        uploadedIds.add(item.textureId);
+      }
+    }
+
+    renderer.applyDrawList(dl);
+
+    const nextNodes = engine.getSceneNodes();
+    const nextParams = engine.getParameters();
+    const nextHistory = engine.getHistory();
+
+    setProjectId(engine.getProjectId());
+    setDocumentRevision(engine.getDocumentRevision());
+    setNodes(nextNodes);
+    setParameters(nextParams);
+    setHistory(nextHistory);
+    setDrawList(dl);
+
+    setSelectedNodeId((prev) =>
+      nextNodes.some((n) => n.nodeId === prev) ? prev : (nextNodes[0]?.nodeId ?? null)
+    );
+    setSelectedParamId((prev) =>
+      nextParams.some((p) => p.paramId === prev) ? prev : (nextParams[0]?.paramId ?? null)
+    );
+  }, []);
+
+  const mountNewEngine = useCallback(
+    (
+      nextEngine: HayatEngine,
+      nextFixture: FixtureName,
+      options?: { persistAutosave?: boolean }
+    ) => {
+      const prevEngine = engineRef.current;
+      engineRef.current = nextEngine;
+      if (prevEngine) prevEngine.dispose();
+
+      setFixture(nextFixture);
+      setRejectedNotice(null);
+      setInitError(null);
+
+      if (rendererRef.current) {
+        rendererRef.current.clearTextures();
+        rendererRef.current.resetView(DEFAULT_HALF_HEIGHT);
+        setZoomPercent(100);
       }
 
-      renderer.applyDrawList(visibleDrawList);
-
-      const nextNodes = engine.getSceneNodes();
-      const nextParams = engine.getParameters();
-      const nextHistory = engine.getHistory();
-
-      setProjectId(engine.getProjectId());
-      setDocumentRevision(engine.getDocumentRevision());
-      setNodes(nextNodes);
-      setParameters(nextParams);
-      setHistory(nextHistory);
-      setDrawList(dl);
-
-      setSelectedNodeId((prev) =>
-        nextNodes.some((n) => n.nodeId === prev) ? prev : (nextNodes[0]?.nodeId ?? null)
-      );
-      setSelectedParamId((prev) =>
-        nextParams.some((p) => p.paramId === prev) ? prev : (nextParams[0]?.paramId ?? null)
-      );
+      syncFromEngine(true);
+      void syncBridgeSnapshot();
+      if (options?.persistAutosave) {
+        scheduleAutosave();
+      }
     },
-    [hiddenNodeIds]
+    [syncFromEngine, syncBridgeSnapshot, scheduleAutosave]
   );
 
   const loadFixture = useCallback(
-    async (nextFixture: FixtureName) => {
+    async (
+      nextFixture: Exclude<FixtureName, 'loaded-project'>,
+      options?: { clearAutosave?: boolean }
+    ) => {
       try {
-        setInitError(null);
-        const nextEngine = await HayatEngine.createFixture(nextFixture);
-        const prevEngine = engineRef.current;
-        engineRef.current = nextEngine;
-        if (prevEngine) prevEngine.dispose();
-
-        const nextHidden = new Set<number>();
-        setHiddenNodeIds(nextHidden);
-        setFixture(nextFixture);
-        setRejectedNotice(null);
-
-        if (rendererRef.current) {
-          rendererRef.current.clearTextures();
-          rendererRef.current.resetView(DEFAULT_HALF_HEIGHT);
-          setZoomPercent(100);
+        if (autosaveTimerRef.current) {
+          clearTimeout(autosaveTimerRef.current);
+          autosaveTimerRef.current = null;
         }
-
-        syncFromEngine(true, nextHidden);
-        void syncBridgeSnapshot();
+        if (options?.clearAutosave) {
+          await clearLocalAutosave();
+          setAutosaveStatus({ kind: 'idle', savedAt: null });
+        }
+        const nextEngine = await HayatEngine.createFixture(nextFixture);
+        setProjectAlert(null);
+        mountNewEngine(nextEngine, nextFixture, { persistAutosave: false });
       } catch (err) {
         setInitError(err instanceof Error ? err.message : String(err));
       }
     },
-    [syncFromEngine, syncBridgeSnapshot]
+    [mountNewEngine]
+  );
+
+  const loadDocumentJson = useCallback(
+    async (rawJson: string): Promise<{ ok: boolean; error?: string }> => {
+      const header = validateHayatEnvelopeHeader(rawJson);
+      if (!header.ok) {
+        setProjectAlert(`Could not open project: ${header.reason}`);
+        return { ok: false, error: header.reason };
+      }
+      try {
+        const nextEngine = await HayatEngine.fromDocumentJson(rawJson);
+        setProjectAlert(null);
+        mountNewEngine(nextEngine, 'loaded-project', { persistAutosave: true });
+        return { ok: true };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        setProjectAlert(`Could not open project: ${msg}`);
+        return { ok: false, error: msg };
+      }
+    },
+    [mountNewEngine]
   );
 
   const executeHumanCommand = useCallback(
@@ -259,8 +391,11 @@ export function StudioWorkspace() {
           payload,
         });
         setRejectedNotice(null);
-        syncFromEngine(false);
+        // Undo/redo can restore replaced textures so force texture check on undo/redo
+        const needsTexRefresh = payload.type === 'undo' || payload.type === 'redo';
+        syncFromEngine(needsTexRefresh);
         void syncBridgeSnapshot();
+        scheduleAutosave();
       } catch (err) {
         if (err instanceof HayatCommandError) {
           setRejectedNotice({
@@ -272,7 +407,7 @@ export function StudioWorkspace() {
         }
       }
     },
-    [syncFromEngine, syncBridgeSnapshot]
+    [syncFromEngine, syncBridgeSnapshot, scheduleAutosave]
   );
 
   // Execute incoming authorized MCP command via the EXACT SAME Rust/WASM engine path
@@ -289,7 +424,10 @@ export function StudioWorkspace() {
           },
         });
         setRejectedNotice(null);
-        syncFromEngine(false);
+        const needsTexRefresh =
+          envelope.payload.type === 'undo' || envelope.payload.type === 'redo';
+        syncFromEngine(needsTexRefresh);
+        scheduleAutosave();
         await syncBridgeSnapshot({
           requestId,
           outcome: { ok: true, result },
@@ -316,10 +454,10 @@ export function StudioWorkspace() {
         });
       }
     },
-    [syncFromEngine, syncBridgeSnapshot]
+    [syncFromEngine, syncBridgeSnapshot, scheduleAutosave]
   );
 
-  // Mount Babylon.js WebGL2 renderer once and load initial fixture
+  // Mount Babylon.js WebGL2 renderer once and bootstrap from URL fixture or local autosave
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
@@ -332,10 +470,76 @@ export function StudioWorkspace() {
     });
     resizeObserver.observe(canvas);
 
-    void loadFixture('deformable-3x3-bend');
+    let cancelled = false;
+    const bootstrapWorkspace = async () => {
+      try {
+        const params = new URLSearchParams(window.location.search);
+        const requestedFixture = params.get('fixture');
+        if (requestedFixture && KNOWN_FIXTURE_IDS.has(requestedFixture)) {
+          await loadFixture(requestedFixture as Exclude<FixtureName, 'loaded-project'>);
+          return;
+        }
+
+        const saved = await loadLocalAutosave();
+        if (cancelled) return;
+
+        if (saved.status === 'valid') {
+          try {
+            const recoveredEngine = await HayatEngine.fromDocumentJson(saved.record.hayatJson);
+            if (cancelled) {
+              recoveredEngine.dispose();
+              return;
+            }
+            mountNewEngine(
+              recoveredEngine,
+              inferFixtureFromProjectId(recoveredEngine.getProjectId()),
+              { persistAutosave: false }
+            );
+            setAutosaveStatus({ kind: 'recovered', savedAt: saved.record.savedAt });
+            return;
+          } catch (err) {
+            await clearLocalAutosave();
+            if (cancelled) return;
+            const reason = err instanceof Error ? err.message : String(err);
+            await loadFixture(DEFAULT_FIXTURE);
+            setProjectAlert(
+              `Corrupt local autosave could not be loaded (${reason}). Cleared autosave and restored Coral Puppet.`
+            );
+            return;
+          }
+        }
+
+        if (saved.status === 'corrupt') {
+          await clearLocalAutosave();
+          if (cancelled) return;
+          await loadFixture(DEFAULT_FIXTURE);
+          setProjectAlert(
+            `Corrupt local autosave detected (${saved.reason}). Cleared autosave and restored Coral Puppet.`
+          );
+          return;
+        }
+
+        if (saved.status === 'unavailable') {
+          setAutosaveStatus({ kind: 'unavailable', savedAt: null });
+        }
+
+        await loadFixture(DEFAULT_FIXTURE);
+      } catch (err) {
+        if (!cancelled) {
+          setInitError(err instanceof Error ? err.message : String(err));
+        }
+      }
+    };
+
+    void bootstrapWorkspace();
 
     return () => {
+      cancelled = true;
       resizeObserver.disconnect();
+      if (autosaveTimerRef.current) {
+        clearTimeout(autosaveTimerRef.current);
+        autosaveTimerRef.current = null;
+      }
       if (eventSourceRef.current) {
         eventSourceRef.current.close();
         eventSourceRef.current = null;
@@ -351,11 +555,12 @@ export function StudioWorkspace() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Expose read-only inspection hooks for deterministic verification
+  // Expose read-only & deterministic test inspection hooks
   useEffect(() => {
     window.__HAYAT_STUDIO__ = {
       getDiagnostics: () => rendererRef.current?.getDiagnostics() ?? null,
       getDrawList: () => engineRef.current?.getDrawList() ?? null,
+      getSceneNodes: () => engineRef.current?.getSceneNodes() ?? [],
       getParameters: () => engineRef.current?.getParameters() ?? [],
       getHistory: () => engineRef.current?.getHistory() ?? null,
       getDocumentRevision: () => engineRef.current?.getDocumentRevision() ?? 0,
@@ -368,10 +573,14 @@ export function StudioWorkspace() {
               bridgeUrl: mcpSessionRef.current.bridgeUrl,
             }
           : null,
-      setFixture: loadFixture,
+      setFixture: (name) => loadFixture(name, { clearAutosave: true }),
       setBackdrop: (backdrop: ViewportBackdrop) => {
         rendererRef.current?.setBackdrop(backdrop);
       },
+      serializeDocumentJson: () => engineRef.current?.serializeDocumentJson() ?? null,
+      loadDocumentJson,
+      clearLocalAutosave,
+      flushAutosave: flushAutosaveNow,
       worldToCanvasPixel: (x: number, y: number) =>
         rendererRef.current?.worldToCanvasPixel(x, y) ?? null,
       readPresentationPixel: (x: number, y: number) =>
@@ -382,7 +591,7 @@ export function StudioWorkspace() {
     return () => {
       delete window.__HAYAT_STUDIO__;
     };
-  }, [loadFixture]);
+  }, [loadFixture, loadDocumentJson, flushAutosaveNow]);
 
   // Global DCC keyboard shortcuts (Undo, Redo, Tools, Fit, Space-Pan)
   useEffect(() => {
@@ -477,32 +686,122 @@ export function StudioWorkspace() {
   );
 
   const handleApplyNodeTransform = useCallback(
-    (nodeId: number, tx: number, ty: number) => {
-      const node = nodes.find((n) => n.nodeId === nodeId);
+    (nodeId: number, transform: Transform2DInput) => {
       executeHumanCommand({
         type: 'set_node_transform',
         node_id: nodeId,
-        transform: {
-          translation: [tx, ty],
-          rotation: node?.transform.rotation ?? 0,
-          scale: node?.transform.scale ?? [1, 1],
-        },
+        transform,
       });
     },
-    [nodes, executeHumanCommand]
+    [executeHumanCommand]
+  );
+
+  const handleSetNodeOpacity = useCallback(
+    (nodeId: number, opacity: number) => {
+      executeHumanCommand({
+        type: 'set_node_opacity',
+        node_id: nodeId,
+        opacity,
+      });
+    },
+    [executeHumanCommand]
+  );
+
+  const handleSetNodeDrawOrder = useCallback(
+    (nodeId: number, drawOrder: number) => {
+      executeHumanCommand({
+        type: 'set_node_draw_order',
+        node_id: nodeId,
+        draw_order: drawOrder,
+      });
+    },
+    [executeHumanCommand]
+  );
+
+  const handleReparentNode = useCallback(
+    (nodeId: number, parentId: number | null) => {
+      executeHumanCommand({
+        type: 'reparent_node',
+        node_id: nodeId,
+        parent_id: parentId,
+      });
+    },
+    [executeHumanCommand]
   );
 
   const handleToggleNodeVisibility = useCallback(
-    (nodeId: number) => {
-      setHiddenNodeIds((prev) => {
-        const next = new Set(prev);
-        if (next.has(nodeId)) next.delete(nodeId);
-        else next.add(nodeId);
-        syncFromEngine(false, next);
-        return next;
+    (nodeId: number, nextVisible: boolean) => {
+      executeHumanCommand({
+        type: 'set_node_visibility',
+        node_id: nodeId,
+        visible: nextVisible,
       });
     },
-    [syncFromEngine]
+    [executeHumanCommand]
+  );
+
+  const handleReplaceNodeTexture = useCallback(
+    async (textureId: number, file: File) => {
+      const engine = engineRef.current;
+      if (!engine || engine.isDisposed()) return;
+      try {
+        const decoded = await decodeImageFileToStraightRgba(file);
+        engine.replaceTextureCommand({
+          commandId: createCommandId('human'),
+          baseRevision: engine.getDocumentRevision(),
+          actorLabel: 'Human',
+          textureId,
+          width: decoded.width,
+          height: decoded.height,
+          straightSrgbRgba: decoded.straightSrgbRgba,
+        });
+        setProjectAlert(null);
+        setRejectedNotice(null);
+        syncFromEngine(true);
+        void syncBridgeSnapshot();
+        scheduleAutosave();
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        setProjectAlert(`Could not replace texture: ${msg}`);
+      }
+    },
+    [syncFromEngine, syncBridgeSnapshot, scheduleAutosave]
+  );
+
+  const handleSaveProject = useCallback(() => {
+    const engine = engineRef.current;
+    if (!engine || engine.isDisposed()) return;
+    try {
+      const json = engine.serializeDocumentJson();
+      const blob = new Blob([json], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const anchor = document.createElement('a');
+      anchor.href = url;
+      anchor.download = buildProjectExportFilename(engine.getProjectId());
+      document.body.appendChild(anchor);
+      anchor.click();
+      document.body.removeChild(anchor);
+      URL.revokeObjectURL(url);
+      setProjectAlert(null);
+    } catch (err) {
+      setProjectAlert(
+        `Could not export .hayat project: ${err instanceof Error ? err.message : String(err)}`
+      );
+    }
+  }, []);
+
+  const handleOpenProjectFile = useCallback(
+    async (file: File) => {
+      try {
+        const rawText = await file.text();
+        await loadDocumentJson(rawText);
+      } catch (err) {
+        setProjectAlert(
+          `Could not read file '${file.name}': ${err instanceof Error ? err.message : String(err)}`
+        );
+      }
+    },
+    [loadDocumentJson]
   );
 
   // Local MCP Bridge Session Start & Disconnect
@@ -657,24 +956,6 @@ export function StudioWorkspace() {
     }
   }, []);
 
-  const selectedNode = useMemo(
-    () => nodes.find((n) => n.nodeId === selectedNodeId) ?? nodes[0] ?? null,
-    [nodes, selectedNodeId]
-  );
-
-  const selectedDrawItem = useMemo(
-    () =>
-      drawList?.items.find((i) => i.nodeId === selectedNode?.nodeId) ??
-      drawList?.items[0] ??
-      null,
-    [drawList, selectedNode]
-  );
-
-  const selectedParameter = useMemo(
-    () => parameters.find((p) => p.paramId === selectedParamId) ?? parameters[0] ?? null,
-    [parameters, selectedParamId]
-  );
-
   return (
     <div
       className="flex h-screen w-screen flex-col overflow-hidden"
@@ -684,7 +965,10 @@ export function StudioWorkspace() {
       {/* Top 40px DCC Command Bar */}
       <StudioTopBar
         fixture={fixture}
-        onSelectFixture={(next) => void loadFixture(next)}
+        projectId={projectId}
+        onSelectFixture={(next) => void loadFixture(next, { clearAutosave: true })}
+        onSaveProject={handleSaveProject}
+        onOpenProjectFile={(file) => void handleOpenProjectFile(file)}
         documentRevision={documentRevision}
         history={history}
         onUndo={() => executeHumanCommand({ type: 'undo' })}
@@ -722,7 +1006,6 @@ export function StudioWorkspace() {
             projectId={projectId}
             nodes={nodes}
             selectedNodeId={selectedNode?.nodeId ?? null}
-            hiddenNodeIds={hiddenNodeIds}
             onSelectNode={setSelectedNodeId}
             onToggleNodeVisibility={handleToggleNodeVisibility}
           />
@@ -771,7 +1054,36 @@ export function StudioWorkspace() {
             </div>
           )}
 
-          {/* Minimal Bottom-Right Corner Viewport Overlay Micro-Strip (unobtrusive) */}
+          {projectAlert && (
+            <div
+              role="alert"
+              data-testid="project-io-alert"
+              className="absolute inset-x-6 top-4 flex items-center justify-between gap-2 rounded border px-3 py-2 text-xs font-medium"
+              style={{
+                backgroundColor: 'var(--dcc-panel)',
+                borderColor: 'var(--semantic-warning)',
+                color: 'var(--fg-primary)',
+              }}
+            >
+              <span className="inline-flex items-center gap-1.5">
+                <AlertTriangle
+                  className="h-3.5 w-3.5 shrink-0 text-[var(--semantic-warning)]"
+                  aria-hidden="true"
+                />
+                {projectAlert}
+              </span>
+              <button
+                type="button"
+                onClick={() => setProjectAlert(null)}
+                aria-label="Dismiss project notice"
+                className="text-[var(--fg-muted)] hover:text-[var(--fg-primary)]"
+              >
+                <X className="h-3.5 w-3.5" aria-hidden="true" />
+              </button>
+            </div>
+          )}
+
+          {/* Minimal Bottom-Right Corner Viewport Overlay Micro-Strip */}
           <div
             className="absolute right-2.5 bottom-2.5 flex items-center gap-1 rounded border p-0.5 backdrop-blur-sm"
             style={{
@@ -841,10 +1153,15 @@ export function StudioWorkspace() {
         <RightDockPanel
           activeTab={rightTab}
           onTabChange={setRightTab}
+          nodes={nodes}
           selectedNode={selectedNode}
           selectedDrawItem={selectedDrawItem}
           selectedParameter={selectedParameter}
           onApplyNodeTransform={handleApplyNodeTransform}
+          onSetNodeOpacity={handleSetNodeOpacity}
+          onSetNodeDrawOrder={handleSetNodeDrawOrder}
+          onReparentNode={handleReparentNode}
+          onReplaceNodeTexture={(texId, file) => void handleReplaceNodeTexture(texId, file)}
           onSnapToKeyform={handlePreviewChange}
           history={history}
           onUndo={() => executeHumanCommand({ type: 'undo' })}
@@ -865,6 +1182,7 @@ export function StudioWorkspace() {
         documentRevision={documentRevision}
         history={history}
         mcpSession={mcpSession}
+        autosaveStatus={autosaveStatus}
         zoomPercent={zoomPercent}
       />
     </div>

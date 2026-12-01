@@ -185,3 +185,58 @@ test('Slice 03 #23: Real stdio subprocess MCP transport round-trip', async () =>
     await client.close();
   }
 });
+
+test('Slice 04: MCP agent edits Coral Puppet visibility and receives structured error on cycle reparent', async () => {
+  const engine = await HayatEngine.createFixture('coral-puppet');
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  const target = new DirectWasmTarget(engine, {
+    expectedToken: 'puppet-token',
+    providedToken: 'puppet-token',
+  });
+  const server = createHayatMcpServer(target, { agentLabel: 'Puppet MCP Agent' });
+  const client = new Client({ name: 'puppet-mcp-client', version: '0.1.0' });
+
+  try {
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+
+    const hideRes = await client.callTool({
+      name: 'apply_parameter_command',
+      arguments: {
+        action: 'set_node_visibility',
+        command_id: 'mcp-hide-head',
+        base_revision: 1,
+        node_id: 4,
+        visible: false,
+      },
+    });
+    assert.notEqual(hideRes.isError, true);
+    assert.equal(engine.getDrawList().items.length, 3);
+
+    const cycleRes = await client.callTool({
+      name: 'apply_parameter_command',
+      arguments: {
+        action: 'reparent_node',
+        command_id: 'mcp-cycle-reject',
+        base_revision: 2,
+        node_id: 1,
+        parent_id: 6,
+      },
+    });
+    assert.equal(cycleRes.isError, true);
+    const cycleBody = parseToolJson(cycleRes);
+    assert.equal(cycleBody.code, 'validation_error');
+    assert.equal(engine.getDocumentRevision(), 2);
+
+    const undoRes = await client.callTool({
+      name: 'undo_command',
+      arguments: { command_id: 'mcp-undo-hide', base_revision: 2 },
+    });
+    assert.notEqual(undoRes.isError, true);
+    assert.equal(engine.getDrawList().items.length, 6);
+  } finally {
+    await client.close();
+    await server.close();
+    engine.dispose();
+  }
+});
+

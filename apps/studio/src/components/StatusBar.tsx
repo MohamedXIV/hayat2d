@@ -2,6 +2,7 @@
 
 import React from 'react';
 import type { HistoryStateSnapshot, SceneNodeSummary } from '@hayat2d/sdk';
+import type { AutosaveStatus } from '@/lib/localAutosave';
 import type { ActiveTool, McpSessionClientState } from './dccTypes';
 
 interface StatusBarProps {
@@ -10,6 +11,7 @@ interface StatusBarProps {
   documentRevision: number;
   history: HistoryStateSnapshot | null;
   mcpSession: McpSessionClientState | null;
+  autosaveStatus: AutosaveStatus;
   zoomPercent: number;
 }
 
@@ -19,12 +21,30 @@ const TOOL_LABELS: Record<ActiveTool, string> = {
   pan: 'Pan Canvas (Space+Drag)',
 };
 
+function formatAutosaveLabel(status: AutosaveStatus): string {
+  switch (status.kind) {
+    case 'saving':
+      return 'Autosaving…';
+    case 'saved':
+      return 'Saved locally';
+    case 'recovered':
+      return 'Recovered autosave';
+    case 'unavailable':
+      return 'Local storage off';
+    case 'error':
+      return 'Autosave error';
+    default:
+      return 'Local ready';
+  }
+}
+
 export function StatusBar({
   activeTool,
   selectedNode,
   documentRevision,
   history,
   mcpSession,
+  autosaveStatus,
   zoomPercent,
 }: StatusBarProps) {
   const mcpConnected = mcpSession !== null && mcpSession.streamStatus !== 'disconnected';
@@ -48,7 +68,7 @@ export function StatusBar({
         {selectedNode ? (
           <span className="tabular-nums truncate">
             Part: <strong className="font-medium text-[var(--fg-primary)]">{selectedNode.name}</strong>{' '}
-            ({selectedNode.vertexCount} verts · {selectedNode.triangleCount} tris)
+            (Z:{selectedNode.drawOrder} · {selectedNode.vertexCount}v · {selectedNode.triangleCount}t)
           </span>
         ) : (
           <span>No part selected</span>
@@ -56,7 +76,19 @@ export function StatusBar({
       </div>
 
       <div className="tabular-nums flex shrink-0 items-center gap-3 font-mono">
-        <span>Rust/WASM</span>
+        <span
+          data-testid="statusbar-autosave"
+          style={{
+            color:
+              autosaveStatus.kind === 'error'
+                ? 'var(--semantic-warning)'
+                : autosaveStatus.kind === 'recovered'
+                  ? 'var(--accent-lagoon)'
+                  : 'var(--fg-muted)',
+          }}
+        >
+          {formatAutosaveLabel(autosaveStatus)}
+        </span>
         <span className="text-[var(--dcc-border-strong)]" aria-hidden="true">
           |
         </span>

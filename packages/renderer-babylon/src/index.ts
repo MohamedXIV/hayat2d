@@ -43,6 +43,8 @@ export interface OverlayOptions {
   opacity: number;
   wireframeColorHex: string;
   vertexColorHex: string;
+  /** When set, draws wireframe/vertex overlays only for the selected part so multi-part rigs stay crisp. */
+  selectedNodeId?: number | null;
 }
 
 export interface RendererDiagnostics {
@@ -757,12 +759,16 @@ export class BabylonDrawListRenderer {
 
     const [wr, wg, wb] = hexToRgbTuple(this.overlay.wireframeColorHex);
     const [vr, vg, vb] = hexToRgbTuple(this.overlay.vertexColorHex);
+    const overlayItems =
+      this.overlay.selectedNodeId != null
+        ? drawList.items.filter((item) => item.nodeId === this.overlay.selectedNodeId)
+        : drawList.items;
 
     if (this.overlay.showWireframe) {
       const wirePositions: number[] = [];
       const wireIndices: number[] = [];
       let nextIdx = 0;
-      for (const item of drawList.items) {
+      for (const item of overlayItems) {
         for (let t = 0; t + 2 < item.indices.length; t += 3) {
           const i0 = item.indices[t];
           const i1 = item.indices[t + 1];
@@ -804,9 +810,9 @@ export class BabylonDrawListRenderer {
       const vtxPositions: number[] = [];
       const vtxIndices: number[] = [];
       let baseVtx = 0;
-      const handleSize = this.viewHalfHeight * 0.022;
+      const handleSize = this.viewHalfHeight * 0.011;
 
-      for (const item of drawList.items) {
+      for (const item of overlayItems) {
         for (let v = 0; v < item.vertexCount; v++) {
           const vx = item.positions[v * 2];
           const vy = item.positions[v * 2 + 1];

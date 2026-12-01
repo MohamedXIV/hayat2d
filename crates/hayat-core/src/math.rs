@@ -15,6 +15,7 @@ pub struct Transform2D {
     pub rotation: f32,
     pub scale: [f32; 2],
     /// Local pivot point in project units.
+    #[serde(default)]
     pub pivot: [f32; 2],
 }
 

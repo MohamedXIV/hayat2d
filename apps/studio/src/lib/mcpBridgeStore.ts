@@ -41,6 +41,26 @@ export const BridgeCommandPayloadSchema = z.discriminatedUnion('type', [
     opacity: FiniteNumber,
   }),
   z.object({
+    type: z.literal('set_node_visibility'),
+    node_id: z.number().int().positive(),
+    visible: z.boolean(),
+  }),
+  z.object({
+    type: z.literal('set_node_draw_order'),
+    node_id: z.number().int().positive(),
+    draw_order: z.number().int(),
+  }),
+  z.object({
+    type: z.literal('reparent_node'),
+    node_id: z.number().int().positive(),
+    parent_id: z.number().int().positive().nullable(),
+  }),
+  z.object({
+    type: z.literal('rename_node'),
+    node_id: z.number().int().positive(),
+    name: z.string().trim().min(1).max(64),
+  }),
+  z.object({
     type: z.literal('undo'),
   }),
   z.object({

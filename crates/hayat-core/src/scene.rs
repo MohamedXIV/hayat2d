@@ -14,8 +14,14 @@ use crate::param::{Parameter1D, ParameterSnapshot};
 use glam::Mat4;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::sync::Arc;
 
 pub const DEFAULT_PROJECT_ID: &str = "hayat-local-demo";
+pub const MAX_TEXTURE_DIMENSION: u32 = 4096;
+
+fn default_true() -> bool {
+    true
+}
 
 /// Source texture asset preserved in straight (unassociated) 8-bit sRGB RGBA.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -38,6 +44,14 @@ impl TextureAsset {
                 texture_id: id,
                 width,
                 height,
+            });
+        }
+        if width > MAX_TEXTURE_DIMENSION || height > MAX_TEXTURE_DIMENSION {
+            return Err(CoreError::TextureTooLarge {
+                texture_id: id,
+                width,
+                height,
+                max_dimension: MAX_TEXTURE_DIMENSION,
             });
         }
         let expected = (width as usize)
@@ -75,10 +89,16 @@ pub struct SceneNode {
     pub draw_order: i32,
     pub linear_tint: [f32; 3],
     pub opacity: f32,
+    #[serde(default = "default_true")]
+    pub visible: bool,
 }
 
 impl SceneNode {
     pub fn validate(&self) -> Result<(), CoreError> {
+        let trimmed = self.name.trim();
+        if trimmed.is_empty() || trimmed.len() > 64 {
+            return Err(CoreError::EmptyNodeName { node_id: self.id });
+        }
         self.transform.validate()?;
         if !self.opacity.is_finite() || self.opacity < 0.0 || self.opacity > 1.0 {
             return Err(CoreError::InvalidOpacity {
@@ -103,15 +123,21 @@ pub struct SceneNodeSummary {
     pub parent_id: Option<u64>,
     pub mesh_id: u64,
     pub texture_id: u64,
+    pub texture_width: u32,
+    pub texture_height: u32,
     pub draw_order: i32,
     pub transform: Transform2D,
+    pub world_translation: [f32; 2],
     pub opacity: f32,
+    pub visible: bool,
+    pub effective_visible: bool,
     pub vertex_count: usize,
     pub triangle_count: usize,
 }
 
 #[derive(Debug, Clone)]
 struct PersistedSnapshot {
+    textures: BTreeMap<TextureId, Arc<TextureAsset>>,
     nodes: BTreeMap<NodeId, SceneNode>,
     parameters: BTreeMap<ParamId, Parameter1D>,
 }
@@ -129,7 +155,7 @@ struct UndoRecord {
 #[derive(Debug, Clone)]
 pub struct CoreDocument {
     project_id: String,
-    textures: BTreeMap<TextureId, TextureAsset>,
+    textures: BTreeMap<TextureId, Arc<TextureAsset>>,
     meshes: BTreeMap<MeshId, MeshRestData>,
     nodes: BTreeMap<NodeId, SceneNode>,
     parameters: BTreeMap<ParamId, Parameter1D>,
@@ -194,6 +220,26 @@ impl CoreDocument {
         self.document_revision
     }
 
+    pub(crate) fn set_document_revision_internal(&mut self, rev: u32) {
+        self.document_revision = rev.max(1);
+    }
+
+    pub fn textures_iter(&self) -> impl Iterator<Item = &TextureAsset> {
+        self.textures.values().map(|arc| arc.as_ref())
+    }
+
+    pub fn meshes_iter(&self) -> impl Iterator<Item = &MeshRestData> {
+        self.meshes.values()
+    }
+
+    pub fn nodes_iter(&self) -> impl Iterator<Item = &SceneNode> {
+        self.nodes.values()
+    }
+
+    pub fn parameters_iter(&self) -> impl Iterator<Item = &Parameter1D> {
+        self.parameters.values()
+    }
+
     pub fn add_texture(&mut self, texture: TextureAsset) -> Result<(), CoreError> {
         if self.textures.contains_key(&texture.id) {
             return Err(CoreError::DuplicateId {
@@ -201,7 +247,7 @@ impl CoreDocument {
                 id: texture.id.0,
             });
         }
-        self.textures.insert(texture.id, texture);
+        self.textures.insert(texture.id, Arc::new(texture));
         Ok(())
     }
 
@@ -301,6 +347,94 @@ impl CoreDocument {
             .get_mut(&node_id)
             .ok_or(CoreError::UnknownNode { node_id })?;
         node.opacity = opacity;
+        Ok(())
+    }
+
+    pub fn set_node_visibility(&mut self, node_id: NodeId, visible: bool) -> Result<(), CoreError> {
+        let node = self
+            .nodes
+            .get_mut(&node_id)
+            .ok_or(CoreError::UnknownNode { node_id })?;
+        node.visible = visible;
+        Ok(())
+    }
+
+    pub fn set_node_draw_order(
+        &mut self,
+        node_id: NodeId,
+        draw_order: i32,
+    ) -> Result<(), CoreError> {
+        let node = self
+            .nodes
+            .get_mut(&node_id)
+            .ok_or(CoreError::UnknownNode { node_id })?;
+        node.draw_order = draw_order;
+        Ok(())
+    }
+
+    pub fn rename_node(&mut self, node_id: NodeId, name: String) -> Result<(), CoreError> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() || trimmed.len() > 64 {
+            return Err(CoreError::EmptyNodeName { node_id });
+        }
+        let node = self
+            .nodes
+            .get_mut(&node_id)
+            .ok_or(CoreError::UnknownNode { node_id })?;
+        node.name = trimmed.to_string();
+        Ok(())
+    }
+
+    /// Reparents `node_id` to `parent_id`, rejecting unknown parents and any direct or indirect
+    /// hierarchy cycle (`node -> ... -> node`).
+    pub fn reparent_node(
+        &mut self,
+        node_id: NodeId,
+        parent_id: Option<NodeId>,
+    ) -> Result<(), CoreError> {
+        if !self.nodes.contains_key(&node_id) {
+            return Err(CoreError::UnknownNode { node_id });
+        }
+        if let Some(target_parent) = parent_id {
+            if !self.nodes.contains_key(&target_parent) {
+                return Err(CoreError::UnknownNode {
+                    node_id: target_parent,
+                });
+            }
+            // Walk up from target_parent; if we encounter node_id, reparenting would create a cycle.
+            let mut cur = Some(target_parent);
+            let mut visited: HashSet<NodeId> = HashSet::new();
+            while let Some(id) = cur {
+                if id == node_id {
+                    return Err(CoreError::HierarchyCycle { node_id });
+                }
+                if !visited.insert(id) {
+                    return Err(CoreError::HierarchyCycle { node_id: id });
+                }
+                cur = self.nodes.get(&id).and_then(|n| n.parent_id);
+            }
+        }
+        let node = self
+            .nodes
+            .get_mut(&node_id)
+            .ok_or(CoreError::UnknownNode { node_id })?;
+        node.parent_id = parent_id;
+        Ok(())
+    }
+
+    /// Replaces the straight-alpha sRGB RGBA source pixels of an existing stable `TextureId`.
+    pub fn replace_texture(
+        &mut self,
+        texture_id: TextureId,
+        width: u32,
+        height: u32,
+        straight_srgb_rgba: Vec<u8>,
+    ) -> Result<(), CoreError> {
+        if !self.textures.contains_key(&texture_id) {
+            return Err(CoreError::UnknownTexture { texture_id });
+        }
+        let asset = TextureAsset::new(texture_id, width, height, straight_srgb_rgba)?;
+        self.textures.insert(texture_id, Arc::new(asset));
         Ok(())
     }
 
@@ -455,7 +589,7 @@ impl CoreDocument {
     }
 
     pub fn texture(&self, id: TextureId) -> Option<&TextureAsset> {
-        self.textures.get(&id)
+        self.textures.get(&id).map(|arc| arc.as_ref())
     }
 
     pub fn mesh(&self, id: MeshId) -> Option<&MeshRestData> {
@@ -495,8 +629,46 @@ impl CoreDocument {
         Ok(world)
     }
 
+    pub fn compute_effective_visibility(&self, node_id: NodeId) -> Result<bool, CoreError> {
+        let mut visited: HashSet<NodeId> = HashSet::new();
+        let mut current = Some(node_id);
+        while let Some(id) = current {
+            if !visited.insert(id) {
+                return Err(CoreError::HierarchyCycle { node_id: id });
+            }
+            let node = self
+                .nodes
+                .get(&id)
+                .ok_or(CoreError::UnknownNode { node_id: id })?;
+            if !node.visible {
+                return Ok(false);
+            }
+            current = node.parent_id;
+        }
+        Ok(true)
+    }
+
+    pub fn compute_effective_opacity(&self, node_id: NodeId) -> Result<f32, CoreError> {
+        let mut visited: HashSet<NodeId> = HashSet::new();
+        let mut current = Some(node_id);
+        let mut opacity = 1.0f32;
+        while let Some(id) = current {
+            if !visited.insert(id) {
+                return Err(CoreError::HierarchyCycle { node_id: id });
+            }
+            let node = self
+                .nodes
+                .get(&id)
+                .ok_or(CoreError::UnknownNode { node_id: id })?;
+            opacity *= node.opacity;
+            current = node.parent_id;
+        }
+        Ok(opacity.clamp(0.0, 1.0))
+    }
+
     /// Evaluates the document (including additive 1D parameter deformation in local rest space
-    /// followed by canonical `T × R × S` world transforms) into a deterministic back-to-front DrawList.
+    /// followed by canonical `T × R × S` world transforms and hierarchical visibility/opacity)
+    /// into a deterministic back-to-front DrawList.
     pub fn evaluate_draw_list(&self) -> Result<DrawList, CoreError> {
         let mut ordered_nodes: Vec<&SceneNode> = self.nodes.values().collect();
         ordered_nodes.sort_by_key(|n| (n.draw_order, n.id));
@@ -504,6 +676,11 @@ impl CoreDocument {
         let mut items = Vec::with_capacity(ordered_nodes.len());
 
         for node in ordered_nodes {
+            if !self.compute_effective_visibility(node.id)? {
+                continue;
+            }
+            let effective_opacity = self.compute_effective_opacity(node.id)?;
+
             let mesh = self
                 .meshes
                 .get(&node.mesh_id)
@@ -569,7 +746,7 @@ impl CoreDocument {
                 indices: mesh.indices.clone(),
                 world_matrix: world.to_cols_array(),
                 linear_tint: node.linear_tint,
-                opacity: node.opacity,
+                opacity: effective_opacity,
                 rest_signed_area: mesh.signed_rest_area(),
                 evaluated_signed_area,
             });
@@ -592,15 +769,32 @@ impl CoreDocument {
                     .get(&node.mesh_id)
                     .map(|m| (m.positions.len(), m.indices.len() / 3))
                     .unwrap_or((0, 0));
+                let (texture_width, texture_height) = self
+                    .textures
+                    .get(&node.texture_id)
+                    .map(|t| (t.width, t.height))
+                    .unwrap_or((0, 0));
+                let world_translation = self
+                    .compute_world_matrix(node.id)
+                    .map(|m| transform_point_2d(m, [0.0, 0.0]))
+                    .unwrap_or(node.transform.translation);
+                let effective_visible = self
+                    .compute_effective_visibility(node.id)
+                    .unwrap_or(node.visible);
                 SceneNodeSummary {
                     node_id: node.id.0,
                     name: node.name.clone(),
                     parent_id: node.parent_id.map(|id| id.0),
                     mesh_id: node.mesh_id.0,
                     texture_id: node.texture_id.0,
+                    texture_width,
+                    texture_height,
                     draw_order: node.draw_order,
                     transform: node.transform,
+                    world_translation,
                     opacity: node.opacity,
+                    visible: node.visible,
+                    effective_visible,
                     vertex_count,
                     triangle_count,
                 }
@@ -624,12 +818,14 @@ impl CoreDocument {
 
     fn persisted_snapshot(&self) -> PersistedSnapshot {
         PersistedSnapshot {
+            textures: self.textures.clone(),
             nodes: self.nodes.clone(),
             parameters: self.parameters.clone(),
         }
     }
 
     fn restore_persisted_snapshot(&mut self, snapshot: &PersistedSnapshot) {
+        self.textures = snapshot.textures.clone();
         self.nodes = snapshot.nodes.clone();
         self.parameters = snapshot.parameters.clone();
         self.preview_parameters.clear();
@@ -860,6 +1056,72 @@ impl CoreDocument {
                             format!("Set {name} opacity to {:.0}%", opacity * 100.0)
                         })
                     }
+                    CommandPayload::SetNodeVisibility { node_id, visible } => {
+                        let name = self
+                            .nodes
+                            .get(&node_id)
+                            .map(|n| n.name.clone())
+                            .unwrap_or_else(|| format!("Node#{}", node_id.0));
+                        self.set_node_visibility(node_id, visible).map(|_| {
+                            self.document_revision = self.document_revision.saturating_add(1);
+                            if visible {
+                                format!("Show {name}")
+                            } else {
+                                format!("Hide {name}")
+                            }
+                        })
+                    }
+                    CommandPayload::SetNodeDrawOrder {
+                        node_id,
+                        draw_order,
+                    } => {
+                        let name = self
+                            .nodes
+                            .get(&node_id)
+                            .map(|n| n.name.clone())
+                            .unwrap_or_else(|| format!("Node#{}", node_id.0));
+                        self.set_node_draw_order(node_id, draw_order).map(|_| {
+                            self.document_revision = self.document_revision.saturating_add(1);
+                            format!("Set {name} Z-order to {draw_order}")
+                        })
+                    }
+                    CommandPayload::ReparentNode { node_id, parent_id } => {
+                        let name = self
+                            .nodes
+                            .get(&node_id)
+                            .map(|n| n.name.clone())
+                            .unwrap_or_else(|| format!("Node#{}", node_id.0));
+                        let target_label = parent_id
+                            .and_then(|pid| self.nodes.get(&pid).map(|n| n.name.clone()))
+                            .unwrap_or_else(|| "Root".to_string());
+                        self.reparent_node(node_id, parent_id).map(|_| {
+                            self.document_revision = self.document_revision.saturating_add(1);
+                            format!("Reparent {name} -> {target_label}")
+                        })
+                    }
+                    CommandPayload::RenameNode { node_id, name } => {
+                        let prev_name = self
+                            .nodes
+                            .get(&node_id)
+                            .map(|n| n.name.clone())
+                            .unwrap_or_else(|| format!("Node#{}", node_id.0));
+                        let next_trimmed = name.trim().to_string();
+                        self.rename_node(node_id, name).map(|_| {
+                            self.document_revision = self.document_revision.saturating_add(1);
+                            format!("Rename {prev_name} -> {next_trimmed}")
+                        })
+                    }
+                    CommandPayload::ReplaceTexture {
+                        texture_id,
+                        width,
+                        height,
+                        straight_srgb_rgba,
+                    } => self
+                        .replace_texture(texture_id, width, height, straight_srgb_rgba)
+                        .map(|_| {
+                            self.document_revision = self.document_revision.saturating_add(1);
+                            format!("Replace texture #{} ({width}x{height})", texture_id.0)
+                        }),
                     CommandPayload::Undo | CommandPayload::Redo => unreachable!(),
                 };
 
@@ -867,6 +1129,7 @@ impl CoreDocument {
                     Ok(s) => s,
                     Err(core_err) => {
                         // Roll back completely on any error for strict atomicity.
+                        self.textures = before.textures;
                         self.nodes = before.nodes;
                         self.parameters = before.parameters;
                         self.preview_parameters = before_previews;

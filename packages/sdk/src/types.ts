@@ -1,13 +1,17 @@
 export const COMMAND_SCHEMA_VERSION = 1 as const;
+export const HAYAT_FORMAT_MAGIC = 'HAYAT2D_PROJECT' as const;
+export const HAYAT_FORMAT_VERSION = 1 as const;
 
 export type FixtureName =
+  | 'coral-puppet'
   | 'deformable-3x3-bend'
   | 'asymmetric-quad'
   | 'mirrored-quad'
   | 'alpha-red-over-blue'
   | 'linear-white-over-black'
   | 'half-alpha-red-transparent'
-  | 'transparent-edge';
+  | 'transparent-edge'
+  | 'loaded-project';
 
 export interface ParameterSnapshot {
   paramId: number;
@@ -38,6 +42,8 @@ export interface Transform2DInput {
   /** Positive counterclockwise rotation in radians. */
   rotation: number;
   scale: [number, number];
+  /** Optional local pivot point in project units (defaults to [0, 0]). */
+  pivot?: [number, number];
 }
 
 export interface SceneNodeSummary {
@@ -46,9 +52,14 @@ export interface SceneNodeSummary {
   parentId: number | null;
   meshId: number;
   textureId: number;
+  textureWidth: number;
+  textureHeight: number;
   drawOrder: number;
   transform: Transform2DInput;
+  worldTranslation: [number, number];
   opacity: number;
+  visible: boolean;
+  effectiveVisible: boolean;
   vertexCount: number;
   triangleCount: number;
 }
@@ -89,6 +100,33 @@ export type CommandPayload =
       type: 'set_node_opacity';
       node_id: number;
       opacity: number;
+    }
+  | {
+      type: 'set_node_visibility';
+      node_id: number;
+      visible: boolean;
+    }
+  | {
+      type: 'set_node_draw_order';
+      node_id: number;
+      draw_order: number;
+    }
+  | {
+      type: 'reparent_node';
+      node_id: number;
+      parent_id: number | null;
+    }
+  | {
+      type: 'rename_node';
+      node_id: number;
+      name: string;
+    }
+  | {
+      type: 'replace_texture';
+      texture_id: number;
+      width: number;
+      height: number;
+      straight_srgb_rgba: number[];
     }
   | {
       type: 'undo';

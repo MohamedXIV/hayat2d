@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Button, Chip, Separator, Tabs } from '@heroui/react';
 import {
   AlertTriangle,
@@ -9,6 +9,7 @@ import {
   Copy,
   Diamond,
   History,
+  ImageUp,
   Plug,
   PlugZap,
   PowerOff,
@@ -25,6 +26,7 @@ import type {
   HistoryStateSnapshot,
   ParameterSnapshot,
   SceneNodeSummary,
+  Transform2DInput,
 } from '@hayat2d/sdk';
 import type {
   McpSessionClientState,
@@ -35,10 +37,15 @@ import type {
 interface RightDockPanelProps {
   activeTab: RightDockTab;
   onTabChange: (tab: RightDockTab) => void;
+  nodes: SceneNodeSummary[];
   selectedNode: SceneNodeSummary | null;
   selectedDrawItem: DrawItemSnapshot | null;
   selectedParameter: ParameterSnapshot | null;
-  onApplyNodeTransform: (nodeId: number, tx: number, ty: number) => void;
+  onApplyNodeTransform: (nodeId: number, transform: Transform2DInput) => void;
+  onSetNodeOpacity: (nodeId: number, opacity: number) => void;
+  onSetNodeDrawOrder: (nodeId: number, drawOrder: number) => void;
+  onReparentNode: (nodeId: number, parentId: number | null) => void;
+  onReplaceNodeTexture: (textureId: number, file: File) => void;
   onSnapToKeyform: (paramId: number, keyValue: number) => void;
   history: HistoryStateSnapshot | null;
   onUndo: () => void;
@@ -49,6 +56,33 @@ interface RightDockPanelProps {
   onDisconnectMcpSession: () => void;
   rejectedNotice: RejectedCommandNotice | null;
   onDismissRejectedNotice: () => void;
+}
+
+const RAD_TO_DEG = 180 / Math.PI;
+const DEG_TO_RAD = Math.PI / 180;
+
+function collectDescendantIds(nodes: SceneNodeSummary[], rootId: number): Set<number> {
+  const childrenByParent = new Map<number, number[]>();
+  for (const n of nodes) {
+    if (n.parentId !== null) {
+      const list = childrenByParent.get(n.parentId);
+      if (list) list.push(n.nodeId);
+      else childrenByParent.set(n.parentId, [n.nodeId]);
+    }
+  }
+  const descendants = new Set<number>([rootId]);
+  const stack = [rootId];
+  while (stack.length > 0) {
+    const curr = stack.pop()!;
+    const kids = childrenByParent.get(curr) ?? [];
+    for (const kid of kids) {
+      if (!descendants.has(kid)) {
+        descendants.add(kid);
+        stack.push(kid);
+      }
+    }
+  }
+  return descendants;
 }
 
 function ActorBadge({ entry }: { entry: CommandHistoryEntry }) {
@@ -78,10 +112,15 @@ function ActorBadge({ entry }: { entry: CommandHistoryEntry }) {
 export function RightDockPanel({
   activeTab,
   onTabChange,
+  nodes,
   selectedNode,
   selectedDrawItem,
   selectedParameter,
   onApplyNodeTransform,
+  onSetNodeOpacity,
+  onSetNodeDrawOrder,
+  onReparentNode,
+  onReplaceNodeTexture,
   onSnapToKeyform,
   history,
   onUndo,
@@ -95,18 +134,40 @@ export function RightDockPanel({
 }: RightDockPanelProps) {
   const [txDraft, setTxDraft] = useState('0.00');
   const [tyDraft, setTyDraft] = useState('0.00');
+  const [rotDegDraft, setRotDegDraft] = useState('0.0');
+  const [sxDraft, setSxDraft] = useState('1.00');
+  const [syDraft, setSyDraft] = useState('1.00');
+  const [drawOrderDraft, setDrawOrderDraft] = useState('0');
+  const [opacityDraft, setOpacityDraft] = useState(100);
+  const opacityDraggingRef = useRef(false);
+  const textureInputRef = useRef<HTMLInputElement | null>(null);
   const [copiedField, setCopiedField] = useState<string | null>(null);
 
   useEffect(() => {
-    if (selectedNode) {
-      setTxDraft(selectedNode.transform.translation[0].toFixed(2));
-      setTyDraft(selectedNode.transform.translation[1].toFixed(2));
-    }
+    if (!selectedNode) return;
+    setTxDraft(selectedNode.transform.translation[0].toFixed(2));
+    setTyDraft(selectedNode.transform.translation[1].toFixed(2));
+    setRotDegDraft((selectedNode.transform.rotation * RAD_TO_DEG).toFixed(1));
+    setSxDraft(selectedNode.transform.scale[0].toFixed(2));
+    setSyDraft(selectedNode.transform.scale[1].toFixed(2));
+    setDrawOrderDraft(String(selectedNode.drawOrder));
+    setOpacityDraft(Math.round(selectedNode.opacity * 100));
   }, [
     selectedNode?.nodeId,
     selectedNode?.transform.translation[0],
     selectedNode?.transform.translation[1],
+    selectedNode?.transform.rotation,
+    selectedNode?.transform.scale[0],
+    selectedNode?.transform.scale[1],
+    selectedNode?.drawOrder,
+    selectedNode?.opacity,
   ]);
+
+  const validParentCandidates = useMemo(() => {
+    if (!selectedNode) return [];
+    const forbidden = collectDescendantIds(nodes, selectedNode.nodeId);
+    return nodes.filter((n) => !forbidden.has(n.nodeId));
+  }, [nodes, selectedNode]);
 
   const handleCopy = async (label: string, text: string) => {
     try {
@@ -122,18 +183,59 @@ export function RightDockPanel({
     if (!selectedNode) return;
     const tx = Number.parseFloat(txDraft);
     const ty = Number.parseFloat(tyDraft);
-    if (!Number.isFinite(tx) || !Number.isFinite(ty)) {
+    const rotDeg = Number.parseFloat(rotDegDraft);
+    const sx = Number.parseFloat(sxDraft);
+    const sy = Number.parseFloat(syDraft);
+
+    if (
+      !Number.isFinite(tx) ||
+      !Number.isFinite(ty) ||
+      !Number.isFinite(rotDeg) ||
+      !Number.isFinite(sx) ||
+      !Number.isFinite(sy)
+    ) {
       setTxDraft(selectedNode.transform.translation[0].toFixed(2));
       setTyDraft(selectedNode.transform.translation[1].toFixed(2));
+      setRotDegDraft((selectedNode.transform.rotation * RAD_TO_DEG).toFixed(1));
+      setSxDraft(selectedNode.transform.scale[0].toFixed(2));
+      setSyDraft(selectedNode.transform.scale[1].toFixed(2));
       return;
     }
+
+    const rotRad = rotDeg * DEG_TO_RAD;
     if (
       Math.abs(tx - selectedNode.transform.translation[0]) < 1e-5 &&
-      Math.abs(ty - selectedNode.transform.translation[1]) < 1e-5
+      Math.abs(ty - selectedNode.transform.translation[1]) < 1e-5 &&
+      Math.abs(rotRad - selectedNode.transform.rotation) < 1e-4 &&
+      Math.abs(sx - selectedNode.transform.scale[0]) < 1e-5 &&
+      Math.abs(sy - selectedNode.transform.scale[1]) < 1e-5
     ) {
       return;
     }
-    onApplyNodeTransform(selectedNode.nodeId, tx, ty);
+
+    onApplyNodeTransform(selectedNode.nodeId, {
+      translation: [tx, ty],
+      rotation: rotRad,
+      scale: [sx, sy],
+    });
+  };
+
+  const commitDrawOrder = () => {
+    if (!selectedNode) return;
+    const parsed = Number.parseInt(drawOrderDraft, 10);
+    if (!Number.isFinite(parsed) || !Number.isInteger(parsed)) {
+      setDrawOrderDraft(String(selectedNode.drawOrder));
+      return;
+    }
+    if (parsed === selectedNode.drawOrder) return;
+    onSetNodeDrawOrder(selectedNode.nodeId, parsed);
+  };
+
+  const commitOpacity = (percentValue: number) => {
+    if (!selectedNode) return;
+    const clamped = Math.max(0, Math.min(100, percentValue)) / 100;
+    if (Math.abs(clamped - selectedNode.opacity) < 0.005) return;
+    onSetNodeOpacity(selectedNode.nodeId, clamped);
   };
 
   const undoEntriesNewestFirst = history ? [...history.undoStack].reverse() : [];
@@ -192,16 +294,22 @@ export function RightDockPanel({
         <Tabs.Panel id="inspector" className="dcc-scroll min-h-0 flex-1 overflow-y-auto p-3">
           {selectedNode ? (
             <div className="space-y-3.5">
-              {/* Transform Section */}
+              {/* Transform Section (Local TRS + World Position Readout) */}
               <div>
                 <div className="mb-2 flex items-center justify-between">
                   <h2 className="font-display text-[11px] font-bold uppercase tracking-wider text-[var(--fg-secondary)]">
-                    Transform
+                    Transform · {selectedNode.name}
                   </h2>
                   <button
                     type="button"
-                    onClick={() => onApplyNodeTransform(selectedNode.nodeId, 0, 0)}
-                    aria-label="Reset part transform to origin"
+                    onClick={() =>
+                      onApplyNodeTransform(selectedNode.nodeId, {
+                        translation: [0, 0],
+                        rotation: 0,
+                        scale: [1, 1],
+                      })
+                    }
+                    aria-label="Reset part local transform"
                     className="inline-flex items-center gap-1 text-[11px] text-[var(--fg-muted)] transition-colors hover:text-[var(--fg-primary)]"
                   >
                     <RotateCcw className="h-3 w-3" aria-hidden="true" />
@@ -260,7 +368,252 @@ export function RightDockPanel({
                       }}
                     />
                   </div>
+                  <div>
+                    <label
+                      htmlFor="inspector-rot"
+                      className="mb-1 block text-[11px] font-medium text-[var(--fg-muted)]"
+                    >
+                      Rotation (°)
+                    </label>
+                    <input
+                      id="inspector-rot"
+                      data-testid="inspector-rot"
+                      type="text"
+                      inputMode="decimal"
+                      value={rotDegDraft}
+                      onChange={(e) => setRotDegDraft(e.target.value)}
+                      onBlur={commitTransform}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') e.currentTarget.blur();
+                      }}
+                      className="tabular-nums h-7 w-full rounded border px-2 font-mono text-xs text-[var(--fg-primary)]"
+                      style={{
+                        backgroundColor: 'var(--field-background)',
+                        borderColor: 'var(--field-border)',
+                      }}
+                    />
+                  </div>
+                  <div className="grid grid-cols-2 gap-1.5">
+                    <div>
+                      <label
+                        htmlFor="inspector-sx"
+                        className="mb-1 block text-[11px] font-medium text-[var(--fg-muted)]"
+                      >
+                        Scale X
+                      </label>
+                      <input
+                        id="inspector-sx"
+                        data-testid="inspector-sx"
+                        type="text"
+                        inputMode="decimal"
+                        value={sxDraft}
+                        onChange={(e) => setSxDraft(e.target.value)}
+                        onBlur={commitTransform}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') e.currentTarget.blur();
+                        }}
+                        className="tabular-nums h-7 w-full rounded border px-1.5 font-mono text-xs text-[var(--fg-primary)]"
+                        style={{
+                          backgroundColor: 'var(--field-background)',
+                          borderColor: 'var(--field-border)',
+                        }}
+                      />
+                    </div>
+                    <div>
+                      <label
+                        htmlFor="inspector-sy"
+                        className="mb-1 block text-[11px] font-medium text-[var(--fg-muted)]"
+                      >
+                        Scale Y
+                      </label>
+                      <input
+                        id="inspector-sy"
+                        data-testid="inspector-sy"
+                        type="text"
+                        inputMode="decimal"
+                        value={syDraft}
+                        onChange={(e) => setSyDraft(e.target.value)}
+                        onBlur={commitTransform}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') e.currentTarget.blur();
+                        }}
+                        className="tabular-nums h-7 w-full rounded border px-1.5 font-mono text-xs text-[var(--fg-primary)]"
+                        style={{
+                          backgroundColor: 'var(--field-background)',
+                          borderColor: 'var(--field-border)',
+                        }}
+                      />
+                    </div>
+                  </div>
                 </div>
+
+                <div
+                  data-testid="inspector-world-pos"
+                  className="tabular-nums mt-1.5 flex items-center justify-between font-mono text-[10px] text-[var(--fg-muted)]"
+                >
+                  <span>World Origin</span>
+                  <span>
+                    ({selectedNode.worldTranslation[0].toFixed(2)},{' '}
+                    {selectedNode.worldTranslation[1].toFixed(2)})
+                  </span>
+                </div>
+              </div>
+
+              <Separator />
+
+              {/* Hierarchy, Z-Order & Opacity */}
+              <div className="space-y-2.5">
+                <h2 className="font-display text-[11px] font-bold uppercase tracking-wider text-[var(--fg-secondary)]">
+                  Hierarchy & Layer
+                </h2>
+
+                <div className="grid grid-cols-[1fr_84px] gap-2">
+                  <div>
+                    <label
+                      htmlFor="inspector-parent"
+                      className="mb-1 block text-[11px] font-medium text-[var(--fg-muted)]"
+                    >
+                      Parent Part
+                    </label>
+                    <select
+                      id="inspector-parent"
+                      data-testid="inspector-parent"
+                      value={selectedNode.parentId === null ? '' : String(selectedNode.parentId)}
+                      onChange={(e) => {
+                        const raw = e.target.value;
+                        onReparentNode(selectedNode.nodeId, raw === '' ? null : Number(raw));
+                      }}
+                      className="h-7 w-full rounded border px-2 text-xs text-[var(--fg-primary)]"
+                      style={{
+                        backgroundColor: 'var(--field-background)',
+                        borderColor: 'var(--field-border)',
+                      }}
+                    >
+                      <option value="">None (Root)</option>
+                      {validParentCandidates.map((candidate) => (
+                        <option key={candidate.nodeId} value={String(candidate.nodeId)}>
+                          {candidate.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div>
+                    <label
+                      htmlFor="inspector-draw-order"
+                      className="mb-1 block text-[11px] font-medium text-[var(--fg-muted)]"
+                    >
+                      Z-Order
+                    </label>
+                    <input
+                      id="inspector-draw-order"
+                      data-testid="inspector-draw-order"
+                      type="number"
+                      step={1}
+                      value={drawOrderDraft}
+                      onChange={(e) => setDrawOrderDraft(e.target.value)}
+                      onBlur={commitDrawOrder}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') e.currentTarget.blur();
+                      }}
+                      className="tabular-nums h-7 w-full rounded border px-2 font-mono text-xs text-[var(--fg-primary)]"
+                      style={{
+                        backgroundColor: 'var(--field-background)',
+                        borderColor: 'var(--field-border)',
+                      }}
+                    />
+                  </div>
+                </div>
+
+                <div>
+                  <div className="mb-1 flex items-center justify-between text-[11px]">
+                    <label
+                      htmlFor="inspector-opacity"
+                      className="font-medium text-[var(--fg-muted)]"
+                    >
+                      Opacity
+                    </label>
+                    <span className="tabular-nums font-mono text-[var(--fg-primary)]">
+                      {opacityDraft}%
+                    </span>
+                  </div>
+                  <input
+                    id="inspector-opacity"
+                    data-testid="inspector-opacity"
+                    type="range"
+                    min={0}
+                    max={100}
+                    step={1}
+                    value={opacityDraft}
+                    onPointerDown={() => {
+                      opacityDraggingRef.current = true;
+                    }}
+                    onChange={(e) => {
+                      const next = Number(e.target.value);
+                      setOpacityDraft(next);
+                      if (!opacityDraggingRef.current) {
+                        commitOpacity(next);
+                      }
+                    }}
+                    onPointerUp={(e) => {
+                      opacityDraggingRef.current = false;
+                      commitOpacity(Number(e.currentTarget.value));
+                    }}
+                    onBlur={(e) => {
+                      if (opacityDraggingRef.current) {
+                        opacityDraggingRef.current = false;
+                        commitOpacity(Number(e.currentTarget.value));
+                      }
+                    }}
+                    className="h-1.5 w-full cursor-pointer accent-[var(--accent-primary)]"
+                  />
+                </div>
+              </div>
+
+              <Separator />
+
+              {/* Texture Asset & Replace PNG */}
+              <div>
+                <div className="mb-2 flex items-center justify-between">
+                  <h2 className="font-display text-[11px] font-bold uppercase tracking-wider text-[var(--fg-secondary)]">
+                    Texture Asset
+                  </h2>
+                  <span
+                    data-testid="inspector-texture-meta"
+                    className="tabular-nums font-mono text-[10px] text-[var(--fg-muted)]"
+                  >
+                    Tex #{selectedNode.textureId} · {selectedNode.textureWidth}×
+                    {selectedNode.textureHeight}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  data-testid="inspector-replace-png-btn"
+                  onClick={() => textureInputRef.current?.click()}
+                  className="flex h-7 w-full items-center justify-center gap-1.5 rounded border px-2 text-xs font-medium text-[var(--fg-primary)] transition-colors hover:bg-[var(--dcc-panel-hover)]"
+                  style={{
+                    backgroundColor: 'var(--dcc-bar)',
+                    borderColor: 'var(--dcc-border)',
+                  }}
+                >
+                  <ImageUp className="h-3.5 w-3.5 text-[var(--accent-lagoon)]" aria-hidden="true" />
+                  Replace Part Texture (PNG)
+                </button>
+                <input
+                  ref={textureInputRef}
+                  type="file"
+                  accept="image/png,image/webp,image/*"
+                  data-testid="inspector-replace-png-input"
+                  aria-label="Upload replacement PNG texture for selected part"
+                  className="hidden"
+                  onChange={(e) => {
+                    const file = e.target.files?.[0];
+                    if (file && selectedNode) {
+                      onReplaceNodeTexture(selectedNode.textureId, file);
+                    }
+                    e.target.value = '';
+                  }}
+                />
               </div>
 
               <Separator />
@@ -293,18 +646,6 @@ export function RightDockPanel({
                     <dt className="text-[var(--fg-muted)]">Eval Area</dt>
                     <dd className="font-mono font-medium text-[var(--fg-primary)]">
                       {selectedDrawItem ? selectedDrawItem.evaluatedSignedArea.toFixed(2) : '—'}
-                    </dd>
-                  </div>
-                  <div className="flex justify-between">
-                    <dt className="text-[var(--fg-muted)]">Draw Order</dt>
-                    <dd className="font-mono font-medium text-[var(--fg-primary)]">
-                      {selectedNode.drawOrder}
-                    </dd>
-                  </div>
-                  <div className="flex justify-between">
-                    <dt className="text-[var(--fg-muted)]">Opacity</dt>
-                    <dd className="font-mono font-medium text-[var(--fg-primary)]">
-                      {Math.round(selectedNode.opacity * 100)}%
                     </dd>
                   </div>
                 </dl>
@@ -357,7 +698,7 @@ export function RightDockPanel({
             </div>
           ) : (
             <p className="text-xs text-[var(--fg-muted)]">
-              Select a mesh part in the Parts panel to inspect its transform and geometry.
+              Select a mesh part in the Parts panel to inspect its transform, hierarchy, and texture.
             </p>
           )}
         </Tabs.Panel>
@@ -511,7 +852,8 @@ export function RightDockPanel({
                 data-testid="rejected-command-alert"
                 className="rounded border p-2 text-xs"
                 style={{
-                  backgroundColor: 'color-mix(in srgb, var(--semantic-destructive) 12%, var(--dcc-bar))',
+                  backgroundColor:
+                    'color-mix(in srgb, var(--semantic-destructive) 12%, var(--dcc-bar))',
                   borderColor: 'var(--semantic-destructive)',
                 }}
               >

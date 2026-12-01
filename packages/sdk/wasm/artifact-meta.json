@@ -5,6 +5,6 @@
   "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
   "wasmBindgen": "wasm-bindgen 0.2.100",
   "wasmFile": "hayat_wasm_bg.wasm",
-  "sizeBytes": 428332,
-  "sha256": "7ddfb3a0fc0c90eb9e9ed09bcab55e9b5759b204326b853ad7d937b5824d51ba"
+  "sizeBytes": 625678,
+  "sha256": "e5f825e80ff81446b33043898513e24502a273c0c3d728b4f6d70c0207c54fe8"
 }

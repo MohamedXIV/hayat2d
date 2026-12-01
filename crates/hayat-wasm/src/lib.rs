@@ -50,7 +50,7 @@ pub struct HayatWasmEngine {
 
 #[wasm_bindgen]
 impl HayatWasmEngine {
-    /// Constructs an engine handle preloaded with one of the canonical Slice 01/02/03 fixtures.
+    /// Constructs an engine handle preloaded with one of the canonical Slice 01–04 fixtures.
     #[wasm_bindgen(constructor)]
     pub fn new(fixture_name: &str) -> Result<HayatWasmEngine, JsValue> {
         let document = fixtures::build_named_fixture(fixture_name)
@@ -61,6 +61,25 @@ impl HayatWasmEngine {
         };
         engine.evaluate()?;
         Ok(engine)
+    }
+
+    /// Constructs a validated engine handle directly from a native `.hayat` JSON project file.
+    pub fn from_document_json(project_json: &str) -> Result<HayatWasmEngine, JsValue> {
+        let document = CoreDocument::from_hayat_json(project_json)
+            .map_err(|err| JsValue::from_str(&err.to_string()))?;
+        let mut engine = HayatWasmEngine {
+            document,
+            last_draw_list: None,
+        };
+        engine.evaluate()?;
+        Ok(engine)
+    }
+
+    /// Serializes the persisted document state into the canonical versioned native `.hayat` format.
+    pub fn serialize_document_json(&self) -> Result<String, JsValue> {
+        self.document
+            .to_hayat_json()
+            .map_err(|err| JsValue::from_str(&err.to_string()))
     }
 
     /// Returns the stable project identifier owned by this document.
@@ -106,6 +125,44 @@ impl HayatWasmEngine {
                 return serde_json::to_string(&response)
                     .map_err(|ser_err| JsValue::from_str(&ser_err.to_string()));
             }
+        };
+
+        let response = match self.document.apply_command(envelope) {
+            Ok(result) => {
+                self.evaluate()?;
+                WasmCommandResponse::Ok { result }
+            }
+            Err(rejection) => WasmCommandResponse::Rejected { rejection },
+        };
+
+        serde_json::to_string(&response).map_err(|err| JsValue::from_str(&err.to_string()))
+    }
+
+    /// Applies an atomic, undoable `ReplaceTexture` command passing RGBA pixels as a Uint8Array
+    /// rather than serializing large binary pixel arrays through JSON.
+    #[allow(clippy::too_many_arguments)]
+    pub fn replace_texture_command_json(
+        &mut self,
+        command_id: &str,
+        base_revision: u32,
+        actor_label: &str,
+        texture_id: u32,
+        width: u32,
+        height: u32,
+        straight_srgb_rgba: &[u8],
+    ) -> Result<String, JsValue> {
+        let envelope = CommandEnvelope {
+            version: hayat_core::COMMAND_SCHEMA_VERSION,
+            command_id: command_id.to_string(),
+            project_id: self.document.project_id().to_string(),
+            base_revision,
+            actor: hayat_core::CommandActor::human(actor_label),
+            payload: hayat_core::CommandPayload::ReplaceTexture {
+                texture_id: TextureId(texture_id as u64),
+                width,
+                height,
+                straight_srgb_rgba: straight_srgb_rgba.to_vec(),
+            },
         };
 
         let response = match self.document.apply_command(envelope) {

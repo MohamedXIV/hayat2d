@@ -127,6 +127,13 @@ function getArrayU32FromWasm0(ptr, len) {
     return getUint32ArrayMemory0().subarray(ptr / 4, ptr / 4 + len);
 }
 
+function passArray8ToWasm0(arg, malloc) {
+    const ptr = malloc(arg.length * 1, 1) >>> 0;
+    getUint8ArrayMemory0().set(arg, ptr / 1);
+    WASM_VECTOR_LEN = arg.length;
+    return ptr;
+}
+
 const HayatWasmEngineFinalization = (typeof FinalizationRegistry === 'undefined')
     ? { register: () => {}, unregister: () => {} }
     : new FinalizationRegistry(ptr => wasm.__wbg_hayatwasmengine_free(ptr >>> 0, 1));
@@ -140,6 +147,14 @@ const HayatWasmEngineFinalization = (typeof FinalizationRegistry === 'undefined'
  * - Callers must call `free()` (wrapped by SDK `dispose()`) when done.
  */
 export class HayatWasmEngine {
+
+    static __wrap(ptr) {
+        ptr = ptr >>> 0;
+        const obj = Object.create(HayatWasmEngine.prototype);
+        obj.__wbg_ptr = ptr;
+        HayatWasmEngineFinalization.register(obj, obj.__wbg_ptr, obj);
+        return obj;
+    }
 
     __destroy_into_raw() {
         const ptr = this.__wbg_ptr;
@@ -382,6 +397,20 @@ export class HayatWasmEngine {
         return v1;
     }
     /**
+     * Constructs a validated engine handle directly from a native `.hayat` JSON project file.
+     * @param {string} project_json
+     * @returns {HayatWasmEngine}
+     */
+    static from_document_json(project_json) {
+        const ptr0 = passStringToWasm0(project_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.hayatwasmengine_from_document_json(ptr0, len0);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return HayatWasmEngine.__wrap(ret[0]);
+    }
+    /**
      * Updates a node's canonical 2D transform (radians CCW, column-vector T*R*S).
      * @param {number} node_id
      * @param {number} tx
@@ -457,6 +486,28 @@ export class HayatWasmEngine {
         var v1 = getArrayU32FromWasm0(ret[0], ret[1]).slice();
         wasm.__wbindgen_free(ret[0], ret[1] * 4, 4);
         return v1;
+    }
+    /**
+     * Serializes the persisted document state into the canonical versioned native `.hayat` format.
+     * @returns {string}
+     */
+    serialize_document_json() {
+        let deferred2_0;
+        let deferred2_1;
+        try {
+            const ret = wasm.hayatwasmengine_serialize_document_json(this.__wbg_ptr);
+            var ptr1 = ret[0];
+            var len1 = ret[1];
+            if (ret[3]) {
+                ptr1 = 0; len1 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred2_0 = ptr1;
+            deferred2_1 = len1;
+            return getStringFromWasm0(ptr1, len1);
+        } finally {
+            wasm.__wbindgen_free(deferred2_0, deferred2_1, 1);
+        }
     }
     /**
      * Commits the current effective parameter value as the persisted default in the document.
@@ -556,7 +607,43 @@ export class HayatWasmEngine {
         return v1;
     }
     /**
-     * Constructs an engine handle preloaded with one of the canonical Slice 01/02/03 fixtures.
+     * Applies an atomic, undoable `ReplaceTexture` command passing RGBA pixels as a Uint8Array
+     * rather than serializing large binary pixel arrays through JSON.
+     * @param {string} command_id
+     * @param {number} base_revision
+     * @param {string} actor_label
+     * @param {number} texture_id
+     * @param {number} width
+     * @param {number} height
+     * @param {Uint8Array} straight_srgb_rgba
+     * @returns {string}
+     */
+    replace_texture_command_json(command_id, base_revision, actor_label, texture_id, width, height, straight_srgb_rgba) {
+        let deferred5_0;
+        let deferred5_1;
+        try {
+            const ptr0 = passStringToWasm0(command_id, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            const len0 = WASM_VECTOR_LEN;
+            const ptr1 = passStringToWasm0(actor_label, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            const len1 = WASM_VECTOR_LEN;
+            const ptr2 = passArray8ToWasm0(straight_srgb_rgba, wasm.__wbindgen_malloc);
+            const len2 = WASM_VECTOR_LEN;
+            const ret = wasm.hayatwasmengine_replace_texture_command_json(this.__wbg_ptr, ptr0, len0, base_revision, ptr1, len1, texture_id, width, height, ptr2, len2);
+            var ptr4 = ret[0];
+            var len4 = ret[1];
+            if (ret[3]) {
+                ptr4 = 0; len4 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred5_0 = ptr4;
+            deferred5_1 = len4;
+            return getStringFromWasm0(ptr4, len4);
+        } finally {
+            wasm.__wbindgen_free(deferred5_0, deferred5_1, 1);
+        }
+    }
+    /**
+     * Constructs an engine handle preloaded with one of the canonical Slice 01–04 fixtures.
      * @param {string} fixture_name
      */
     constructor(fixture_name) {
