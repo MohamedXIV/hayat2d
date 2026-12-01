@@ -892,6 +892,164 @@ pub fn coral_puppet_fixture() -> Result<CoreDocument, CoreError> {
         }],
     })?;
 
+    // Spring Physics Rig (Slice 07): Hair Inertia Spring driven by Head Angle X -> Hair Sway
+    doc.add_physics_rig(crate::physics::SpringPhysicsRig {
+        id: crate::ids::PhysicsRigId(1),
+        name: "Hair Inertia Spring".to_string(),
+        driver: crate::physics::PhysicsDriverSource::Param2DX {
+            param_id: Param2DId(1),
+        },
+        target_param_id: ParamId(1),
+        stiffness: 46.0,
+        damping: 5.8,
+        input_gain: 0.28,
+        velocity_gain: 0.36,
+        max_output: 1.0,
+        enabled: true,
+    })?;
+
+    // Animation Clip (Slice 07): Idle Look & Blink (4.0s @ 30fps, looping)
+    doc.add_animation_clip(crate::timeline::AnimationClip {
+        id: crate::ids::ClipId(1),
+        name: "Idle Look & Blink".to_string(),
+        duration: 4.0,
+        fps: 30.0,
+        looping: true,
+        tracks: vec![
+            crate::timeline::TimelineTrack {
+                id: "head_x".to_string(),
+                label: "Head Angle X".to_string(),
+                target: crate::timeline::TimelineTarget::Param2DX {
+                    param_id: Param2DId(1),
+                },
+                keyframes: vec![
+                    crate::timeline::TimelineKeyframe {
+                        time: 0.0,
+                        value: 0.0,
+                        easing: crate::timeline::TimelineEasing::EaseInOut,
+                    },
+                    crate::timeline::TimelineKeyframe {
+                        time: 1.0,
+                        value: 0.72,
+                        easing: crate::timeline::TimelineEasing::EaseInOut,
+                    },
+                    crate::timeline::TimelineKeyframe {
+                        time: 2.2,
+                        value: -0.68,
+                        easing: crate::timeline::TimelineEasing::EaseInOut,
+                    },
+                    crate::timeline::TimelineKeyframe {
+                        time: 3.3,
+                        value: 0.24,
+                        easing: crate::timeline::TimelineEasing::EaseInOut,
+                    },
+                    crate::timeline::TimelineKeyframe {
+                        time: 4.0,
+                        value: 0.0,
+                        easing: crate::timeline::TimelineEasing::Linear,
+                    },
+                ],
+            },
+            crate::timeline::TimelineTrack {
+                id: "head_y".to_string(),
+                label: "Head Angle Y".to_string(),
+                target: crate::timeline::TimelineTarget::Param2DY {
+                    param_id: Param2DId(1),
+                },
+                keyframes: vec![
+                    crate::timeline::TimelineKeyframe {
+                        time: 0.0,
+                        value: 0.0,
+                        easing: crate::timeline::TimelineEasing::EaseInOut,
+                    },
+                    crate::timeline::TimelineKeyframe {
+                        time: 1.2,
+                        value: 0.35,
+                        easing: crate::timeline::TimelineEasing::EaseInOut,
+                    },
+                    crate::timeline::TimelineKeyframe {
+                        time: 2.6,
+                        value: -0.28,
+                        easing: crate::timeline::TimelineEasing::EaseInOut,
+                    },
+                    crate::timeline::TimelineKeyframe {
+                        time: 4.0,
+                        value: 0.0,
+                        easing: crate::timeline::TimelineEasing::Linear,
+                    },
+                ],
+            },
+            crate::timeline::TimelineTrack {
+                id: "blink".to_string(),
+                label: "Blink".to_string(),
+                target: crate::timeline::TimelineTarget::Param1D {
+                    param_id: ParamId(2),
+                },
+                keyframes: vec![
+                    crate::timeline::TimelineKeyframe {
+                        time: 0.0,
+                        value: 0.0,
+                        easing: crate::timeline::TimelineEasing::Linear,
+                    },
+                    crate::timeline::TimelineKeyframe {
+                        time: 1.45,
+                        value: 0.0,
+                        easing: crate::timeline::TimelineEasing::EaseInOut,
+                    },
+                    crate::timeline::TimelineKeyframe {
+                        time: 1.60,
+                        value: 1.0,
+                        easing: crate::timeline::TimelineEasing::EaseInOut,
+                    },
+                    crate::timeline::TimelineKeyframe {
+                        time: 1.78,
+                        value: 0.0,
+                        easing: crate::timeline::TimelineEasing::Linear,
+                    },
+                    crate::timeline::TimelineKeyframe {
+                        time: 4.0,
+                        value: 0.0,
+                        easing: crate::timeline::TimelineEasing::Linear,
+                    },
+                ],
+            },
+            crate::timeline::TimelineTrack {
+                id: "breathing".to_string(),
+                label: "Breathing".to_string(),
+                target: crate::timeline::TimelineTarget::Param1D {
+                    param_id: ParamId(3),
+                },
+                keyframes: vec![
+                    crate::timeline::TimelineKeyframe {
+                        time: 0.0,
+                        value: 0.12,
+                        easing: crate::timeline::TimelineEasing::EaseInOut,
+                    },
+                    crate::timeline::TimelineKeyframe {
+                        time: 1.0,
+                        value: 0.86,
+                        easing: crate::timeline::TimelineEasing::EaseInOut,
+                    },
+                    crate::timeline::TimelineKeyframe {
+                        time: 2.0,
+                        value: 0.12,
+                        easing: crate::timeline::TimelineEasing::EaseInOut,
+                    },
+                    crate::timeline::TimelineKeyframe {
+                        time: 3.0,
+                        value: 0.86,
+                        easing: crate::timeline::TimelineEasing::EaseInOut,
+                    },
+                    crate::timeline::TimelineKeyframe {
+                        time: 4.0,
+                        value: 0.12,
+                        easing: crate::timeline::TimelineEasing::Linear,
+                    },
+                ],
+            },
+        ],
+    })?;
+
     Ok(doc)
 }
 

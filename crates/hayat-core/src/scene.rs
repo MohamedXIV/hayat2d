@@ -5,7 +5,7 @@ use crate::command::{
 };
 use crate::draw_list::{CoordinateConventions, DrawItem, DrawList};
 use crate::error::CoreError;
-use crate::ids::{MeshId, NodeId, Param2DId, ParamId, TextureId};
+use crate::ids::{ClipId, MeshId, NodeId, Param2DId, ParamId, PhysicsRigId, TextureId};
 use crate::math::{
     compose_world_matrix, signed_triangle_area_2d, transform_point_2d, Transform2D,
 };
@@ -13,6 +13,12 @@ use crate::mesh::MeshRestData;
 use crate::param::{Parameter1D, ParameterSnapshot};
 use crate::param2d::{
     remap_parameter2d_mesh_bindings, Parameter2D, Parameter2DSnapshot, TransformDelta2D,
+};
+use crate::physics::{
+    PhysicsDriverSource, PhysicsRigSnapshot, SpringPhysicsRig, SpringRuntimeState,
+};
+use crate::timeline::{
+    AnimationClip, TimelineEasing, TimelineSnapshot, TimelineTarget, TimelineTrackSnapshot,
 };
 use glam::Mat4;
 use serde::{Deserialize, Serialize};
@@ -145,6 +151,8 @@ struct PersistedSnapshot {
     nodes: BTreeMap<NodeId, SceneNode>,
     parameters: BTreeMap<ParamId, Parameter1D>,
     parameters_2d: BTreeMap<Param2DId, Parameter2D>,
+    physics_rigs: BTreeMap<PhysicsRigId, SpringPhysicsRig>,
+    animation_clips: BTreeMap<ClipId, AnimationClip>,
 }
 
 #[derive(Debug, Clone)]
@@ -155,8 +163,8 @@ struct UndoRecord {
 }
 
 /// Canonical Hayat2D document owning stable resources, scene nodes, persisted 1D & 2D
-/// parameters (`document_revision`), separated transient runtime parameter/sculpt previews,
-/// and canonical shared command/undo history.
+/// parameters, spring physics rigs, keyframe animation clips (`document_revision`), separated
+/// transient runtime simulation/preview state, and canonical shared command/undo history.
 #[derive(Debug, Clone)]
 pub struct CoreDocument {
     project_id: String,
@@ -165,6 +173,13 @@ pub struct CoreDocument {
     nodes: BTreeMap<NodeId, SceneNode>,
     parameters: BTreeMap<ParamId, Parameter1D>,
     parameters_2d: BTreeMap<Param2DId, Parameter2D>,
+    physics_rigs: BTreeMap<PhysicsRigId, SpringPhysicsRig>,
+    physics_states: BTreeMap<PhysicsRigId, SpringRuntimeState>,
+    physics_enabled: bool,
+    animation_clips: BTreeMap<ClipId, AnimationClip>,
+    active_clip_id: Option<ClipId>,
+    timeline_time: f32,
+    timeline_active: bool,
     preview_parameters: BTreeMap<ParamId, f32>,
     preview_parameters_2d: BTreeMap<Param2DId, [f32; 2]>,
     sculpt_preview: Option<(NodeId, usize, [f32; 2])>,
@@ -186,6 +201,13 @@ impl Default for CoreDocument {
             nodes: BTreeMap::new(),
             parameters: BTreeMap::new(),
             parameters_2d: BTreeMap::new(),
+            physics_rigs: BTreeMap::new(),
+            physics_states: BTreeMap::new(),
+            physics_enabled: true,
+            animation_clips: BTreeMap::new(),
+            active_clip_id: None,
+            timeline_time: 0.0,
+            timeline_active: false,
             preview_parameters: BTreeMap::new(),
             preview_parameters_2d: BTreeMap::new(),
             sculpt_preview: None,
@@ -413,6 +435,14 @@ impl CoreDocument {
         self.parameters_2d.values()
     }
 
+    pub fn physics_rigs_iter(&self) -> impl Iterator<Item = &SpringPhysicsRig> {
+        self.physics_rigs.values()
+    }
+
+    pub fn animation_clips_iter(&self) -> impl Iterator<Item = &AnimationClip> {
+        self.animation_clips.values()
+    }
+
     pub fn add_texture(&mut self, texture: TextureAsset) -> Result<(), CoreError> {
         if self.textures.contains_key(&texture.id) {
             return Err(CoreError::DuplicateId {
@@ -533,6 +563,496 @@ impl CoreDocument {
         }
         self.parameters_2d.insert(param.id, param);
         Ok(())
+    }
+
+    pub fn add_physics_rig(&mut self, rig: SpringPhysicsRig) -> Result<(), CoreError> {
+        rig.validate()?;
+        if self.physics_rigs.contains_key(&rig.id) {
+            return Err(CoreError::DuplicateId {
+                kind: "physics_rig",
+                id: rig.id.0,
+            });
+        }
+        if !self.parameters.contains_key(&rig.target_param_id) {
+            return Err(CoreError::UnknownParameter {
+                param_id: rig.target_param_id,
+            });
+        }
+        match rig.driver {
+            PhysicsDriverSource::Param2DX { param_id }
+            | PhysicsDriverSource::Param2DY { param_id } => {
+                if !self.parameters_2d.contains_key(&param_id) {
+                    return Err(CoreError::UnknownParameter2D { param_id });
+                }
+            }
+            PhysicsDriverSource::Param1D { param_id } => {
+                if !self.parameters.contains_key(&param_id) {
+                    return Err(CoreError::UnknownParameter { param_id });
+                }
+            }
+        }
+        let initial_driver = self.sample_driver_value(&rig.driver);
+        let state = SpringRuntimeState {
+            position: 0.0,
+            velocity: 0.0,
+            last_driver_value: initial_driver,
+        };
+        self.physics_states.insert(rig.id, state);
+        self.physics_rigs.insert(rig.id, rig);
+        Ok(())
+    }
+
+    pub fn add_animation_clip(&mut self, clip: AnimationClip) -> Result<(), CoreError> {
+        clip.validate()?;
+        if self.animation_clips.contains_key(&clip.id) {
+            return Err(CoreError::DuplicateId {
+                kind: "animation_clip",
+                id: clip.id.0,
+            });
+        }
+        for track in &clip.tracks {
+            let (min, max) = self.timeline_target_bounds(&track.target)?;
+            for kf in &track.keyframes {
+                if kf.value < min || kf.value > max {
+                    return Err(CoreError::InvalidClip {
+                        clip_id: clip.id,
+                        message: format!(
+                            "track '{}' keyframe value ({}) outside target range [{min}, {max}]",
+                            track.id, kf.value
+                        ),
+                    });
+                }
+            }
+        }
+        let clip_id = clip.id;
+        self.animation_clips.insert(clip_id, clip);
+        if self.active_clip_id.is_none() {
+            self.active_clip_id = Some(clip_id);
+        }
+        Ok(())
+    }
+
+    fn timeline_target_bounds(&self, target: &TimelineTarget) -> Result<(f32, f32), CoreError> {
+        match *target {
+            TimelineTarget::Param1D { param_id } => {
+                let p = self
+                    .parameters
+                    .get(&param_id)
+                    .ok_or(CoreError::UnknownParameter { param_id })?;
+                Ok((p.min, p.max))
+            }
+            TimelineTarget::Param2DX { param_id } => {
+                let p = self
+                    .parameters_2d
+                    .get(&param_id)
+                    .ok_or(CoreError::UnknownParameter2D { param_id })?;
+                Ok((p.min_x, p.max_x))
+            }
+            TimelineTarget::Param2DY { param_id } => {
+                let p = self
+                    .parameters_2d
+                    .get(&param_id)
+                    .ok_or(CoreError::UnknownParameter2D { param_id })?;
+                Ok((p.min_y, p.max_y))
+            }
+        }
+    }
+
+    fn evaluate_timeline_target(&self, target: &TimelineTarget) -> Option<f32> {
+        if !self.timeline_active {
+            return None;
+        }
+        let clip_id = self.active_clip_id?;
+        let clip = self.animation_clips.get(&clip_id)?;
+        for track in &clip.tracks {
+            if &track.target == target {
+                if let Some(val) = track.evaluate(self.timeline_time) {
+                    return Some(val);
+                }
+            }
+        }
+        None
+    }
+
+    fn base_parameter_1d_value(&self, param_id: ParamId) -> Result<f32, CoreError> {
+        let param = self
+            .parameters
+            .get(&param_id)
+            .ok_or(CoreError::UnknownParameter { param_id })?;
+        if let Some(preview) = self.preview_parameters.get(&param_id).copied() {
+            return Ok(preview.clamp(param.min, param.max));
+        }
+        if let Some(anim) = self.evaluate_timeline_target(&TimelineTarget::Param1D { param_id }) {
+            return Ok(anim.clamp(param.min, param.max));
+        }
+        Ok(param.default_value)
+    }
+
+    fn base_parameter_2d_value(&self, param_id: Param2DId) -> Result<[f32; 2], CoreError> {
+        let param = self
+            .parameters_2d
+            .get(&param_id)
+            .ok_or(CoreError::UnknownParameter2D { param_id })?;
+        if let Some(preview) = self.preview_parameters_2d.get(&param_id).copied() {
+            return Ok([
+                preview[0].clamp(param.min_x, param.max_x),
+                preview[1].clamp(param.min_y, param.max_y),
+            ]);
+        }
+        let x = self
+            .evaluate_timeline_target(&TimelineTarget::Param2DX { param_id })
+            .unwrap_or(param.default_x)
+            .clamp(param.min_x, param.max_x);
+        let y = self
+            .evaluate_timeline_target(&TimelineTarget::Param2DY { param_id })
+            .unwrap_or(param.default_y)
+            .clamp(param.min_y, param.max_y);
+        Ok([x, y])
+    }
+
+    fn sample_driver_value(&self, driver: &PhysicsDriverSource) -> f32 {
+        match *driver {
+            PhysicsDriverSource::Param2DX { param_id } => self
+                .base_parameter_2d_value(param_id)
+                .map(|xy| xy[0])
+                .unwrap_or(0.0),
+            PhysicsDriverSource::Param2DY { param_id } => self
+                .base_parameter_2d_value(param_id)
+                .map(|xy| xy[1])
+                .unwrap_or(0.0),
+            PhysicsDriverSource::Param1D { param_id } => {
+                self.base_parameter_1d_value(param_id).unwrap_or(0.0)
+            }
+        }
+    }
+
+    fn physics_offset_for_param(&self, param_id: ParamId) -> f32 {
+        if !self.physics_enabled {
+            return 0.0;
+        }
+        let mut offset = 0.0f32;
+        for (rig_id, rig) in &self.physics_rigs {
+            if rig.enabled && rig.target_param_id == param_id {
+                if let Some(state) = self.physics_states.get(rig_id) {
+                    offset += state.position;
+                }
+            }
+        }
+        offset
+    }
+
+    pub fn set_physics_enabled(&mut self, enabled: bool) {
+        self.physics_enabled = enabled;
+        if !enabled {
+            self.reset_physics();
+        }
+    }
+
+    pub fn reset_physics(&mut self) {
+        let rigs: Vec<(PhysicsRigId, SpringPhysicsRig)> = self
+            .physics_rigs
+            .iter()
+            .map(|(&id, rig)| (id, rig.clone()))
+            .collect();
+        for (id, rig) in rigs {
+            let driver_val = self.sample_driver_value(&rig.driver);
+            self.physics_states
+                .insert(id, SpringRuntimeState::settled_at(&rig, driver_val));
+        }
+    }
+
+    pub fn is_physics_settled(&self) -> bool {
+        if !self.physics_enabled {
+            return true;
+        }
+        for (rig_id, rig) in &self.physics_rigs {
+            if !rig.enabled {
+                continue;
+            }
+            let driver_val = self.sample_driver_value(&rig.driver);
+            let Some(state) = self.physics_states.get(rig_id) else {
+                return false;
+            };
+            if !state.is_settled(rig, driver_val) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Deterministically advances transient runtime timeline playback (optional) and
+    /// spring/pendulum physics integration by `dt_seconds`. Never bumps `document_revision`.
+    pub fn step_simulation(
+        &mut self,
+        dt_seconds: f32,
+        advance_timeline: bool,
+    ) -> Result<(), CoreError> {
+        if !dt_seconds.is_finite() || dt_seconds < 0.0 {
+            return Err(CoreError::NonFiniteValue {
+                field: "simulation.dt_seconds",
+            });
+        }
+        let clamped_dt = dt_seconds.min(crate::physics::PHYSICS_MAX_STEP_DT);
+        if advance_timeline {
+            if let Some(clip_id) = self.active_clip_id {
+                if let Some(clip) = self.animation_clips.get(&clip_id) {
+                    self.preview_parameters.clear();
+                    self.preview_parameters_2d.clear();
+                    self.timeline_active = true;
+                    self.timeline_time = clip.wrap_or_clamp_time(self.timeline_time + clamped_dt);
+                }
+            }
+        }
+        if !self.physics_enabled || clamped_dt <= 0.0 {
+            return Ok(());
+        }
+        let rig_ids: Vec<PhysicsRigId> = self.physics_rigs.keys().copied().collect();
+        for rig_id in rig_ids {
+            let rig = self.physics_rigs[&rig_id].clone();
+            let driver_val = self.sample_driver_value(&rig.driver);
+            let state = self
+                .physics_states
+                .entry(rig_id)
+                .or_insert_with(|| SpringRuntimeState::settled_at(&rig, driver_val));
+            state.step(&rig, driver_val, clamped_dt);
+        }
+        Ok(())
+    }
+
+    /// Scrubs the active animation clip to `time_seconds` transiently without mutating
+    /// persisted defaults or `document_revision`.
+    pub fn scrub_timeline(&mut self, time_seconds: f32) -> Result<TimelineSnapshot, CoreError> {
+        if !time_seconds.is_finite() {
+            return Err(CoreError::NonFiniteValue {
+                field: "timeline.time_seconds",
+            });
+        }
+        let clip_id = self.active_clip_id.ok_or(CoreError::UnknownClip {
+            clip_id: ClipId(1),
+        })?;
+        let duration = self
+            .animation_clips
+            .get(&clip_id)
+            .ok_or(CoreError::UnknownClip { clip_id })?
+            .duration;
+        self.preview_parameters.clear();
+        self.preview_parameters_2d.clear();
+        self.timeline_active = true;
+        self.timeline_time = time_seconds.clamp(0.0, duration);
+        self.timeline_snapshot()
+            .ok_or(CoreError::UnknownClip { clip_id })
+    }
+
+    /// Deactivates transient timeline override so evaluation returns to persisted defaults/previews.
+    pub fn clear_timeline_playback(&mut self) {
+        self.timeline_active = false;
+        self.timeline_time = 0.0;
+        self.reset_physics();
+    }
+
+    pub fn set_physics_rig_config(
+        &mut self,
+        rig_id: PhysicsRigId,
+        enabled: bool,
+        stiffness: f32,
+        damping: f32,
+        input_gain: f32,
+        velocity_gain: f32,
+    ) -> Result<PhysicsRigSnapshot, CoreError> {
+        let mut updated = self
+            .physics_rigs
+            .get(&rig_id)
+            .ok_or(CoreError::UnknownPhysicsRig { rig_id })?
+            .clone();
+        updated.enabled = enabled;
+        updated.stiffness = stiffness;
+        updated.damping = damping;
+        updated.input_gain = input_gain;
+        updated.velocity_gain = velocity_gain;
+        updated.validate()?;
+        self.physics_rigs.insert(rig_id, updated.clone());
+        if !enabled {
+            let driver_val = self.sample_driver_value(&updated.driver);
+            self.physics_states
+                .insert(rig_id, SpringRuntimeState::settled_at(&updated, driver_val));
+        }
+        self.physics_rig_snapshot(rig_id)
+    }
+
+    pub fn upsert_timeline_keyframe(
+        &mut self,
+        clip_id: ClipId,
+        track_id: &str,
+        time: f32,
+        value: f32,
+        easing: TimelineEasing,
+    ) -> Result<TimelineSnapshot, CoreError> {
+        let target = {
+            let clip = self
+                .animation_clips
+                .get(&clip_id)
+                .ok_or(CoreError::UnknownClip { clip_id })?;
+            let track = clip
+                .tracks
+                .iter()
+                .find(|t| t.id == track_id)
+                .ok_or_else(|| CoreError::InvalidClip {
+                    clip_id,
+                    message: format!("unknown timeline track '{track_id}'"),
+                })?;
+            track.target.clone()
+        };
+        let (min, max) = self.timeline_target_bounds(&target)?;
+        if !value.is_finite() {
+            return Err(CoreError::NonFiniteValue {
+                field: "timeline.keyframe.value",
+            });
+        }
+        if value < min || value > max {
+            return Err(CoreError::InvalidClip {
+                clip_id,
+                message: format!("keyframe value ({value}) outside track target range [{min}, {max}]"),
+            });
+        }
+        let clip = self
+            .animation_clips
+            .get_mut(&clip_id)
+            .ok_or(CoreError::UnknownClip { clip_id })?;
+        let duration = clip.duration;
+        let track = clip
+            .tracks
+            .iter_mut()
+            .find(|t| t.id == track_id)
+            .ok_or_else(|| CoreError::InvalidClip {
+                clip_id,
+                message: format!("unknown timeline track '{track_id}'"),
+            })?;
+        track.upsert_keyframe(clip_id, duration, time, value, easing)?;
+        self.active_clip_id = Some(clip_id);
+        self.timeline_snapshot()
+            .ok_or(CoreError::UnknownClip { clip_id })
+    }
+
+    pub fn delete_timeline_keyframe(
+        &mut self,
+        clip_id: ClipId,
+        track_id: &str,
+        time: f32,
+    ) -> Result<TimelineSnapshot, CoreError> {
+        let clip = self
+            .animation_clips
+            .get_mut(&clip_id)
+            .ok_or(CoreError::UnknownClip { clip_id })?;
+        let track = clip
+            .tracks
+            .iter_mut()
+            .find(|t| t.id == track_id)
+            .ok_or_else(|| CoreError::InvalidClip {
+                clip_id,
+                message: format!("unknown timeline track '{track_id}'"),
+            })?;
+        track.delete_keyframe(clip_id, time)?;
+        self.timeline_snapshot()
+            .ok_or(CoreError::UnknownClip { clip_id })
+    }
+
+    pub fn physics_rig_snapshot(&self, rig_id: PhysicsRigId) -> Result<PhysicsRigSnapshot, CoreError> {
+        let rig = self
+            .physics_rigs
+            .get(&rig_id)
+            .ok_or(CoreError::UnknownPhysicsRig { rig_id })?;
+        let target_param_name = self
+            .parameters
+            .get(&rig.target_param_id)
+            .map(|p| p.name.clone())
+            .unwrap_or_else(|| format!("Param#{}", rig.target_param_id.0));
+        let driver_value = self.sample_driver_value(&rig.driver);
+        let state = self
+            .physics_states
+            .get(&rig_id)
+            .copied()
+            .unwrap_or_else(|| SpringRuntimeState::settled_at(rig, driver_value));
+        let effective_output = if self.physics_enabled && rig.enabled {
+            state.position
+        } else {
+            0.0
+        };
+        Ok(PhysicsRigSnapshot {
+            rig_id: rig.id.0,
+            name: rig.name.clone(),
+            driver: rig.driver.clone(),
+            target_param_id: rig.target_param_id.0,
+            target_param_name,
+            stiffness: rig.stiffness,
+            damping: rig.damping,
+            input_gain: rig.input_gain,
+            velocity_gain: rig.velocity_gain,
+            max_output: rig.max_output,
+            enabled: rig.enabled,
+            current_output: effective_output,
+            current_velocity: if self.physics_enabled && rig.enabled {
+                state.velocity
+            } else {
+                0.0
+            },
+            driver_value,
+            is_settled: !self.physics_enabled || state.is_settled(rig, driver_value),
+        })
+    }
+
+    pub fn physics_rig_snapshots(&self) -> Vec<PhysicsRigSnapshot> {
+        self.physics_rigs
+            .keys()
+            .filter_map(|&id| self.physics_rig_snapshot(id).ok())
+            .collect()
+    }
+
+    pub fn timeline_snapshot(&self) -> Option<TimelineSnapshot> {
+        let clip_id = self.active_clip_id?;
+        let clip = self.animation_clips.get(&clip_id)?;
+        let tracks = clip
+            .tracks
+            .iter()
+            .map(|track| {
+                let (min, max) = self
+                    .timeline_target_bounds(&track.target)
+                    .unwrap_or((-1.0, 1.0));
+                let current_value = match track.target {
+                    TimelineTarget::Param1D { param_id } => {
+                        self.effective_parameter_value(param_id).unwrap_or(0.0)
+                    }
+                    TimelineTarget::Param2DX { param_id } => self
+                        .effective_parameter_2d_value(param_id)
+                        .map(|xy| xy[0])
+                        .unwrap_or(0.0),
+                    TimelineTarget::Param2DY { param_id } => self
+                        .effective_parameter_2d_value(param_id)
+                        .map(|xy| xy[1])
+                        .unwrap_or(0.0),
+                };
+                TimelineTrackSnapshot {
+                    id: track.id.clone(),
+                    label: track.label.clone(),
+                    target: track.target.clone(),
+                    min,
+                    max,
+                    current_value,
+                    keyframes: track.keyframes.clone(),
+                }
+            })
+            .collect();
+        Some(TimelineSnapshot {
+            clip_id: clip.id.0,
+            name: clip.name.clone(),
+            duration: clip.duration,
+            fps: clip.fps,
+            looping: clip.looping,
+            current_time: self.timeline_time,
+            timeline_active: self.timeline_active,
+            physics_enabled: self.physics_enabled,
+            is_physics_settled: self.is_physics_settled(),
+            tracks,
+        })
     }
 
     pub fn set_node_transform(
@@ -770,11 +1290,9 @@ impl CoreDocument {
             .parameters
             .get(&param_id)
             .ok_or(CoreError::UnknownParameter { param_id })?;
-        Ok(self
-            .preview_parameters
-            .get(&param_id)
-            .copied()
-            .unwrap_or(param.default_value))
+        let base = self.base_parameter_1d_value(param_id)?;
+        let physics = self.physics_offset_for_param(param_id);
+        Ok((base + physics).clamp(param.min, param.max))
     }
 
     pub fn parameter_snapshot(&self, param_id: ParamId) -> Result<ParameterSnapshot, CoreError> {
@@ -782,9 +1300,8 @@ impl CoreDocument {
             .parameters
             .get(&param_id)
             .ok_or(CoreError::UnknownParameter { param_id })?;
-        let preview = self.preview_parameters.get(&param_id).copied();
-        let effective = preview.unwrap_or(param.default_value);
-        let is_preview_active = preview.is_some();
+        let effective = self.effective_parameter_value(param_id)?;
+        let is_preview_active = self.preview_parameters.contains_key(&param_id);
         Ok(param.snapshot(effective, is_preview_active, self.document_revision))
     }
 
@@ -792,9 +1309,11 @@ impl CoreDocument {
         self.parameters
             .values()
             .map(|param| {
-                let preview = self.preview_parameters.get(&param.id).copied();
-                let effective = preview.unwrap_or(param.default_value);
-                param.snapshot(effective, preview.is_some(), self.document_revision)
+                let effective = self
+                    .effective_parameter_value(param.id)
+                    .unwrap_or(param.default_value);
+                let is_preview_active = self.preview_parameters.contains_key(&param.id);
+                param.snapshot(effective, is_preview_active, self.document_revision)
             })
             .collect()
     }
@@ -871,15 +1390,7 @@ impl CoreDocument {
     }
 
     pub fn effective_parameter_2d_value(&self, param_id: Param2DId) -> Result<[f32; 2], CoreError> {
-        let param = self
-            .parameters_2d
-            .get(&param_id)
-            .ok_or(CoreError::UnknownParameter2D { param_id })?;
-        Ok(self
-            .preview_parameters_2d
-            .get(&param_id)
-            .copied()
-            .unwrap_or([param.default_x, param.default_y]))
+        self.base_parameter_2d_value(param_id)
     }
 
     pub fn parameter_2d_snapshot(
@@ -890,18 +1401,20 @@ impl CoreDocument {
             .parameters_2d
             .get(&param_id)
             .ok_or(CoreError::UnknownParameter2D { param_id })?;
-        let preview = self.preview_parameters_2d.get(&param_id).copied();
-        let [ex, ey] = preview.unwrap_or([param.default_x, param.default_y]);
-        Ok(param.snapshot(ex, ey, preview.is_some(), self.document_revision))
+        let [ex, ey] = self.effective_parameter_2d_value(param_id)?;
+        let is_preview_active = self.preview_parameters_2d.contains_key(&param_id);
+        Ok(param.snapshot(ex, ey, is_preview_active, self.document_revision))
     }
 
     pub fn parameter_2d_snapshots(&self) -> Vec<Parameter2DSnapshot> {
         self.parameters_2d
             .values()
             .map(|param| {
-                let preview = self.preview_parameters_2d.get(&param.id).copied();
-                let [ex, ey] = preview.unwrap_or([param.default_x, param.default_y]);
-                param.snapshot(ex, ey, preview.is_some(), self.document_revision)
+                let [ex, ey] = self
+                    .effective_parameter_2d_value(param.id)
+                    .unwrap_or([param.default_x, param.default_y]);
+                let is_preview_active = self.preview_parameters_2d.contains_key(&param.id);
+                param.snapshot(ex, ey, is_preview_active, self.document_revision)
             })
             .collect()
     }
@@ -1028,11 +1541,7 @@ impl CoreDocument {
         // Accumulate 2D mesh-binding deltas (shared baseline for both keyform and rest sculpting)
         let mut deltas_2d = vec![[0.0f32, 0.0f32]; vert_count];
         for param2d in self.parameters_2d.values() {
-            let [ex, ey] = self
-                .preview_parameters_2d
-                .get(&param2d.id)
-                .copied()
-                .unwrap_or([param2d.default_x, param2d.default_y]);
+            let [ex, ey] = self.effective_parameter_2d_value(param2d.id)?;
             param2d.accumulate_mesh_deltas_for_node(node_id, ex, ey, &mut deltas_2d)?;
         }
 
@@ -1061,11 +1570,7 @@ impl CoreDocument {
                 .values()
                 .filter(|p| p.node_id == node_id && p.id != target_pid)
             {
-                let eff = self
-                    .preview_parameters
-                    .get(&param.id)
-                    .copied()
-                    .unwrap_or(param.default_value);
+                let eff = self.effective_parameter_value(param.id)?;
                 let (_, d) = param.evaluate_deltas(eff)?;
                 for (acc, dv) in other_deltas.iter_mut().zip(d.iter()) {
                     acc[0] += dv[0];
@@ -1094,11 +1599,7 @@ impl CoreDocument {
             // Sculpt rest mesh positions directly while respecting all active 1D + 2D deltas
             let mut total_deltas = deltas_2d;
             for param in self.parameters.values().filter(|p| p.node_id == node_id) {
-                let eff = self
-                    .preview_parameters
-                    .get(&param.id)
-                    .copied()
-                    .unwrap_or(param.default_value);
+                let eff = self.effective_parameter_value(param.id)?;
                 let (_, d) = param.evaluate_deltas(eff)?;
                 for (acc, dv) in total_deltas.iter_mut().zip(d.iter()) {
                     acc[0] += dv[0];
@@ -1154,11 +1655,7 @@ impl CoreDocument {
             .ok_or(CoreError::UnknownNode { node_id })?;
         let mut total_delta = TransformDelta2D::ZERO;
         for param2d in self.parameters_2d.values() {
-            let [ex, ey] = self
-                .preview_parameters_2d
-                .get(&param2d.id)
-                .copied()
-                .unwrap_or([param2d.default_x, param2d.default_y]);
+            let [ex, ey] = self.effective_parameter_2d_value(param2d.id)?;
             let d = param2d.evaluate_transform_delta_for_node(node_id, ex, ey)?;
             total_delta = total_delta.add(d);
         }
@@ -1265,14 +1762,10 @@ impl CoreDocument {
                 });
             }
 
-            // Compose additive local-space vertex deltas from all bound 1D and 2D parameters.
+            // Compose additive local-space vertex deltas from all bound 1D (incl. physics) and 2D parameters.
             let mut local_positions = mesh.positions.clone();
             for param in self.parameters.values().filter(|p| p.node_id == node.id) {
-                let effective = self
-                    .preview_parameters
-                    .get(&param.id)
-                    .copied()
-                    .unwrap_or(param.default_value);
+                let effective = self.effective_parameter_value(param.id)?;
                 let (_, deltas) = param.evaluate_deltas(effective)?;
                 for (pos, delta) in local_positions.iter_mut().zip(deltas.iter()) {
                     pos[0] += delta[0];
@@ -1282,11 +1775,7 @@ impl CoreDocument {
             if !self.parameters_2d.is_empty() {
                 let mut deltas_2d = vec![[0.0f32, 0.0f32]; local_positions.len()];
                 for param2d in self.parameters_2d.values() {
-                    let [ex, ey] = self
-                        .preview_parameters_2d
-                        .get(&param2d.id)
-                        .copied()
-                        .unwrap_or([param2d.default_x, param2d.default_y]);
+                    let [ex, ey] = self.effective_parameter_2d_value(param2d.id)?;
                     param2d.accumulate_mesh_deltas_for_node(node.id, ex, ey, &mut deltas_2d)?;
                 }
                 for (pos, delta) in local_positions.iter_mut().zip(deltas_2d.iter()) {
@@ -1417,6 +1906,8 @@ impl CoreDocument {
             nodes: self.nodes.clone(),
             parameters: self.parameters.clone(),
             parameters_2d: self.parameters_2d.clone(),
+            physics_rigs: self.physics_rigs.clone(),
+            animation_clips: self.animation_clips.clone(),
         }
     }
 
@@ -1426,9 +1917,19 @@ impl CoreDocument {
         self.nodes = snapshot.nodes.clone();
         self.parameters = snapshot.parameters.clone();
         self.parameters_2d = snapshot.parameters_2d.clone();
+        self.physics_rigs = snapshot.physics_rigs.clone();
+        self.animation_clips = snapshot.animation_clips.clone();
+        if let Some(cid) = self.active_clip_id {
+            if !self.animation_clips.contains_key(&cid) {
+                self.active_clip_id = self.animation_clips.keys().next().copied();
+            }
+        } else {
+            self.active_clip_id = self.animation_clips.keys().next().copied();
+        }
         self.preview_parameters.clear();
         self.preview_parameters_2d.clear();
         self.sculpt_preview = None;
+        self.reset_physics();
     }
 
     fn record_idempotency(&mut self, command_id: String, result: CommandApplyResult) {
@@ -1449,7 +1950,9 @@ impl CoreDocument {
             | CoreError::UnknownMesh { .. }
             | CoreError::UnknownTexture { .. }
             | CoreError::UnknownParameter { .. }
-            | CoreError::UnknownParameter2D { .. } => CommandErrorCode::UnknownTarget,
+            | CoreError::UnknownParameter2D { .. }
+            | CoreError::UnknownPhysicsRig { .. }
+            | CoreError::UnknownClip { .. } => CommandErrorCode::UnknownTarget,
             _ => CommandErrorCode::ValidationError,
         };
         CommandRejection::new(code, err.to_string())
@@ -1838,6 +2341,59 @@ impl CoreDocument {
                                 format!("Sculpt {count}v on {node_name} {target_desc}")
                             })
                     }
+                    CommandPayload::SetPhysicsRigConfig {
+                        rig_id,
+                        enabled,
+                        stiffness,
+                        damping,
+                        input_gain,
+                        velocity_gain,
+                    } => {
+                        let rig_name = self
+                            .physics_rigs
+                            .get(&rig_id)
+                            .map(|r| r.name.clone())
+                            .unwrap_or_else(|| format!("Physics#{}", rig_id.0));
+                        self.set_physics_rig_config(
+                            rig_id,
+                            enabled,
+                            stiffness,
+                            damping,
+                            input_gain,
+                            velocity_gain,
+                        )
+                        .map(|snap| {
+                            self.document_revision = self.document_revision.saturating_add(1);
+                            format!(
+                                "Tune {rig_name} (k={:.0}, d={:.1}, {})",
+                                snap.stiffness,
+                                snap.damping,
+                                if snap.enabled { "on" } else { "off" }
+                            )
+                        })
+                    }
+                    CommandPayload::UpsertTimelineKeyframe {
+                        clip_id,
+                        track_id,
+                        time,
+                        value,
+                        easing,
+                    } => self
+                        .upsert_timeline_keyframe(clip_id, &track_id, time, value, easing)
+                        .map(|_| {
+                            self.document_revision = self.document_revision.saturating_add(1);
+                            format!("Keyframe {track_id} @ {time:.2}s = {value:.2}")
+                        }),
+                    CommandPayload::DeleteTimelineKeyframe {
+                        clip_id,
+                        track_id,
+                        time,
+                    } => self
+                        .delete_timeline_keyframe(clip_id, &track_id, time)
+                        .map(|_| {
+                            self.document_revision = self.document_revision.saturating_add(1);
+                            format!("Delete keyframe {track_id} @ {time:.2}s")
+                        }),
                     CommandPayload::Undo | CommandPayload::Redo => unreachable!(),
                 };
 
@@ -1850,6 +2406,8 @@ impl CoreDocument {
                         self.nodes = before.nodes;
                         self.parameters = before.parameters;
                         self.parameters_2d = before.parameters_2d;
+                        self.physics_rigs = before.physics_rigs;
+                        self.animation_clips = before.animation_clips;
                         self.preview_parameters = before_previews;
                         self.preview_parameters_2d = before_previews_2d;
                         self.sculpt_preview = before_sculpt;

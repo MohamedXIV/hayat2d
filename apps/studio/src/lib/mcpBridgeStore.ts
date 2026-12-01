@@ -91,6 +91,29 @@ export const BridgeCommandPayloadSchema = z.discriminatedUnion('type', [
       .min(1),
   }),
   z.object({
+    type: z.literal('set_physics_rig_config'),
+    rig_id: z.number().int().positive(),
+    enabled: z.boolean(),
+    stiffness: FiniteNumber,
+    damping: FiniteNumber,
+    input_gain: FiniteNumber,
+    velocity_gain: FiniteNumber,
+  }),
+  z.object({
+    type: z.literal('upsert_timeline_keyframe'),
+    clip_id: z.number().int().positive(),
+    track_id: z.string().trim().min(1).max(64),
+    time: FiniteNumber,
+    value: FiniteNumber,
+    easing: z.enum(['linear', 'ease_in_out']),
+  }),
+  z.object({
+    type: z.literal('delete_timeline_keyframe'),
+    clip_id: z.number().int().positive(),
+    track_id: z.string().trim().min(1).max(64),
+    time: FiniteNumber,
+  }),
+  z.object({
     type: z.literal('undo'),
   }),
   z.object({

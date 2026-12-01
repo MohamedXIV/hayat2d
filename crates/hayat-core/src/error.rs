@@ -1,4 +1,4 @@
-use crate::ids::{MeshId, NodeId, Param2DId, ParamId, TextureId};
+use crate::ids::{ClipId, MeshId, NodeId, Param2DId, ParamId, PhysicsRigId, TextureId};
 use std::fmt;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -35,6 +35,10 @@ pub enum CoreError {
     UnknownParameter2D { param_id: Param2DId },
     InvalidParameter2D { param_id: Param2DId, message: String },
     VertexIndexOutOfBounds { node_id: NodeId, vertex_index: usize, vertex_count: usize },
+    UnknownPhysicsRig { rig_id: PhysicsRigId },
+    InvalidPhysicsRig { rig_id: PhysicsRigId, message: String },
+    UnknownClip { clip_id: ClipId },
+    InvalidClip { clip_id: ClipId, message: String },
 }
 
 impl fmt::Display for CoreError {
@@ -141,6 +145,18 @@ impl fmt::Display for CoreError {
                     f,
                     "{node_id} vertex index {vertex_index} is out of bounds for {vertex_count} vertices"
                 )
+            }
+            Self::UnknownPhysicsRig { rig_id } => {
+                write!(f, "referenced {rig_id} does not exist")
+            }
+            Self::InvalidPhysicsRig { rig_id, message } => {
+                write!(f, "{rig_id} is invalid: {message}")
+            }
+            Self::UnknownClip { clip_id } => {
+                write!(f, "referenced {clip_id} does not exist")
+            }
+            Self::InvalidClip { clip_id, message } => {
+                write!(f, "{clip_id} is invalid: {message}")
             }
         }
     }

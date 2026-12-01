@@ -52,6 +52,65 @@ export interface VertexSculptEdit {
   world_position: [number, number];
 }
 
+export type PhysicsDriverSource =
+  | { kind: 'param_2d_x'; param_id: number }
+  | { kind: 'param_2d_y'; param_id: number }
+  | { kind: 'param_1d'; param_id: number };
+
+export interface PhysicsRigSnapshot {
+  rigId: number;
+  name: string;
+  driver: PhysicsDriverSource;
+  targetParamId: number;
+  targetParamName: string;
+  stiffness: number;
+  damping: number;
+  inputGain: number;
+  velocityGain: number;
+  maxOutput: number;
+  enabled: boolean;
+  currentOutput: number;
+  currentVelocity: number;
+  driverValue: number;
+  isSettled: boolean;
+}
+
+export type TimelineEasing = 'linear' | 'ease_in_out';
+
+export type TimelineTarget =
+  | { kind: 'param_1d'; param_id: number }
+  | { kind: 'param_2d_x'; param_id: number }
+  | { kind: 'param_2d_y'; param_id: number };
+
+export interface TimelineKeyframe {
+  time: number;
+  value: number;
+  easing: TimelineEasing;
+}
+
+export interface TimelineTrackSnapshot {
+  id: string;
+  label: string;
+  target: TimelineTarget;
+  min: number;
+  max: number;
+  currentValue: number;
+  keyframes: TimelineKeyframe[];
+}
+
+export interface TimelineSnapshot {
+  clipId: number;
+  name: string;
+  duration: number;
+  fps: number;
+  looping: boolean;
+  currentTime: number;
+  timelineActive: boolean;
+  physicsEnabled: boolean;
+  isPhysicsSettled: boolean;
+  tracks: TimelineTrackSnapshot[];
+}
+
 export interface CoordinateConventions {
   version: string;
   coordinate_space: string;
@@ -177,6 +236,29 @@ export type CommandPayload =
       edits: VertexSculptEdit[];
     }
   | {
+      type: 'set_physics_rig_config';
+      rig_id: number;
+      enabled: boolean;
+      stiffness: number;
+      damping: number;
+      input_gain: number;
+      velocity_gain: number;
+    }
+  | {
+      type: 'upsert_timeline_keyframe';
+      clip_id: number;
+      track_id: string;
+      time: number;
+      value: number;
+      easing: TimelineEasing;
+    }
+  | {
+      type: 'delete_timeline_keyframe';
+      clip_id: number;
+      track_id: string;
+      time: number;
+    }
+  | {
       type: 'undo';
     }
   | {
@@ -267,6 +349,8 @@ export interface SceneInspectionSnapshot {
   nodes: SceneNodeSummary[];
   parameters: ParameterSnapshot[];
   parameters2D: Parameter2DSnapshot[];
+  physicsRigs: PhysicsRigSnapshot[];
+  timeline: TimelineSnapshot | null;
   history: HistoryStateSnapshot;
 }
 

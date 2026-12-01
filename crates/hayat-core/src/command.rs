@@ -1,6 +1,7 @@
-use crate::ids::{NodeId, Param2DId, ParamId, TextureId};
+use crate::ids::{ClipId, NodeId, Param2DId, ParamId, PhysicsRigId, TextureId};
 use crate::math::Transform2D;
 use crate::param::ParameterSnapshot;
+use crate::timeline::TimelineEasing;
 use serde::{Deserialize, Serialize};
 
 pub const COMMAND_SCHEMA_VERSION: u32 = 1;
@@ -133,6 +134,26 @@ pub enum CommandPayload {
         param_id: Option<ParamId>,
         edits: Vec<VertexSculptEdit>,
     },
+    SetPhysicsRigConfig {
+        rig_id: PhysicsRigId,
+        enabled: bool,
+        stiffness: f32,
+        damping: f32,
+        input_gain: f32,
+        velocity_gain: f32,
+    },
+    UpsertTimelineKeyframe {
+        clip_id: ClipId,
+        track_id: String,
+        time: f32,
+        value: f32,
+        easing: TimelineEasing,
+    },
+    DeleteTimelineKeyframe {
+        clip_id: ClipId,
+        track_id: String,
+        time: f32,
+    },
     Undo,
     Redo,
 }
@@ -164,6 +185,9 @@ impl CommandPayload {
             Self::SetParameter2DDefault { .. } => "set_parameter_2d_default",
             Self::CommitParameter2DDefault { .. } => "commit_parameter_2d_default",
             Self::SculptMeshVertices { .. } => "sculpt_mesh_vertices",
+            Self::SetPhysicsRigConfig { .. } => "set_physics_rig_config",
+            Self::UpsertTimelineKeyframe { .. } => "upsert_timeline_keyframe",
+            Self::DeleteTimelineKeyframe { .. } => "delete_timeline_keyframe",
             Self::Undo => "undo",
             Self::Redo => "redo",
         }

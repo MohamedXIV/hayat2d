@@ -23,8 +23,10 @@ import {
   type HistoryStateSnapshot,
   type Parameter2DSnapshot,
   type ParameterSnapshot,
+  type PhysicsRigSnapshot,
   type PsdImportReport,
   type SceneNodeSummary,
+  type TimelineSnapshot,
   type Transform2DInput,
 } from '@hayat2d/sdk';
 import {
@@ -47,6 +49,7 @@ import { ToolRail } from './ToolRail';
 import { PartsHierarchyPanel } from './PartsHierarchyPanel';
 import { ParametersDockPanel } from './ParametersDockPanel';
 import { RightDockPanel } from './RightDockPanel';
+import { TimelineDockPanel } from './TimelineDockPanel';
 import { StatusBar } from './StatusBar';
 import {
   STUDIO_FIXTURES,
@@ -64,11 +67,16 @@ declare global {
       getSceneNodes: () => SceneNodeSummary[];
       getParameters: () => ParameterSnapshot[];
       getParameters2D: () => Parameter2DSnapshot[];
+      getPhysicsRigs: () => PhysicsRigSnapshot[];
+      getTimeline: () => TimelineSnapshot | null;
       getHistory: () => HistoryStateSnapshot | null;
       getDocumentRevision: () => number;
       getWasmMeta: () => typeof WASM_ARTIFACT_META;
       getMcpSession: () => { sessionId: string; token: string; bridgeUrl: string } | null;
       setParameter2DPreview: (paramId: number, x: number, y: number) => Parameter2DSnapshot | null;
+      stepSimulation: (dtSeconds: number, advanceTimeline?: boolean) => void;
+      scrubTimeline: (timeSeconds: number) => TimelineSnapshot | null;
+      setPlaying: (playing: boolean) => void;
       sculptVertex: (
         nodeId: number,
         vertexIndex: number,
@@ -140,6 +148,10 @@ export function StudioWorkspace() {
     lastWorld: null,
   });
   const spacePressedRef = useRef(false);
+  const isPlayingRef = useRef(false);
+  const simRafRef = useRef<number | null>(null);
+  const simLastTimeRef = useRef<number | null>(null);
+  const simLastUiSyncRef = useRef(0);
 
   const [theme, setTheme] = useState<'dark' | 'light'>('dark');
   const [fixture, setFixture] = useState<FixtureName>(DEFAULT_FIXTURE);
@@ -152,6 +164,12 @@ export function StudioWorkspace() {
   const [selectedNodeId, setSelectedNodeId] = useState<number | null>(1);
   const [parameters, setParameters] = useState<ParameterSnapshot[]>([]);
   const [parameters2D, setParameters2D] = useState<Parameter2DSnapshot[]>([]);
+  const [physicsRigs, setPhysicsRigs] = useState<PhysicsRigSnapshot[]>([]);
+  const [timeline, setTimeline] = useState<TimelineSnapshot | null>(null);
+  const [isPlaying, setIsPlaying] = useState(false);
+  const [physicsEnabled, setPhysicsEnabled] = useState(true);
+  const [timelineOpen, setTimelineOpen] = useState(true);
+  const [selectedTrackId, setSelectedTrackId] = useState<string>('head_x');
   const [selectedParamId, setSelectedParamId] = useState<number | null>(1);
   const [hoveredVertexIndex, setHoveredVertexIndex] = useState<number | null>(null);
   const [history, setHistory] = useState<HistoryStateSnapshot | null>(null);
@@ -322,6 +340,60 @@ export function StudioWorkspace() {
     []
   );
 
+  const stopSimulationLoop = useCallback(() => {
+    if (simRafRef.current !== null) {
+      cancelAnimationFrame(simRafRef.current);
+      simRafRef.current = null;
+    }
+    simLastTimeRef.current = null;
+  }, []);
+
+  // Auto-sleeping rAF loop: runs ONLY while timeline is playing or spring physics is unsettled
+  const wakeSimulationLoop = useCallback(() => {
+    if (simRafRef.current !== null) return;
+    const engine = engineRef.current;
+    if (!engine || engine.isDisposed()) return;
+    if (!isPlayingRef.current && engine.isPhysicsSettled()) return;
+
+    const tick = (now: number) => {
+      simRafRef.current = null;
+      const eng = engineRef.current;
+      const renderer = rendererRef.current;
+      if (!eng || !renderer || eng.isDisposed()) {
+        simLastTimeRef.current = null;
+        return;
+      }
+
+      const dt =
+        simLastTimeRef.current === null
+          ? 1 / 60
+          : Math.min(0.05, Math.max(0.001, (now - simLastTimeRef.current) / 1000));
+      simLastTimeRef.current = now;
+
+      const playing = isPlayingRef.current;
+      eng.stepSimulation(dt, playing);
+      renderer.applyDrawList(eng.getDrawList());
+
+      const keepRunning = playing || !eng.isPhysicsSettled();
+      if (!keepRunning || now - simLastUiSyncRef.current >= 55) {
+        simLastUiSyncRef.current = now;
+        setTimeline(eng.getTimeline());
+        setPhysicsRigs(eng.getPhysicsRigs());
+        setParameters(eng.getParameters());
+        setParameters2D(eng.getParameters2D());
+      }
+
+      if (keepRunning) {
+        simRafRef.current = requestAnimationFrame(tick);
+      } else {
+        simLastTimeRef.current = null;
+      }
+    };
+
+    simLastTimeRef.current = null;
+    simRafRef.current = requestAnimationFrame(tick);
+  }, []);
+
   const syncFromEngine = useCallback((forceTextureUpload = false) => {
     const engine = engineRef.current;
     const renderer = rendererRef.current;
@@ -344,6 +416,8 @@ export function StudioWorkspace() {
     const nextNodes = engine.getSceneNodes();
     const nextParams = engine.getParameters();
     const nextParams2D = engine.getParameters2D();
+    const nextPhysics = engine.getPhysicsRigs();
+    const nextTimeline = engine.getTimeline();
     const nextHistory = engine.getHistory();
 
     setProjectId(engine.getProjectId());
@@ -351,6 +425,8 @@ export function StudioWorkspace() {
     setNodes(nextNodes);
     setParameters(nextParams);
     setParameters2D(nextParams2D);
+    setPhysicsRigs(nextPhysics);
+    setTimeline(nextTimeline);
     setHistory(nextHistory);
     setDrawList(dl);
 
@@ -360,6 +436,11 @@ export function StudioWorkspace() {
     setSelectedParamId((prev) =>
       nextParams.some((p) => p.paramId === prev) ? prev : (nextParams[0]?.paramId ?? null)
     );
+    if (nextTimeline && nextTimeline.tracks.length > 0) {
+      setSelectedTrackId((prev) =>
+        nextTimeline.tracks.some((t) => t.id === prev) ? prev : nextTimeline.tracks[0].id
+      );
+    }
   }, []);
 
   const mountNewEngine = useCallback(
@@ -368,10 +449,15 @@ export function StudioWorkspace() {
       nextFixture: FixtureName,
       options?: { persistAutosave?: boolean }
     ) => {
+      isPlayingRef.current = false;
+      setIsPlaying(false);
+      stopSimulationLoop();
+
       const prevEngine = engineRef.current;
       engineRef.current = nextEngine;
       if (prevEngine) prevEngine.dispose();
 
+      setPhysicsEnabled(true);
       setFixture(nextFixture);
       setRejectedNotice(null);
       setInitError(null);
@@ -388,7 +474,7 @@ export function StudioWorkspace() {
         scheduleAutosave();
       }
     },
-    [syncFromEngine, syncBridgeSnapshot, scheduleAutosave]
+    [stopSimulationLoop, syncFromEngine, syncBridgeSnapshot, scheduleAutosave]
   );
 
   const loadFixture = useCallback(
@@ -633,6 +719,8 @@ export function StudioWorkspace() {
 
     return () => {
       cancelled = true;
+      isPlayingRef.current = false;
+      stopSimulationLoop();
       resizeObserver.disconnect();
       if (autosaveTimerRef.current) {
         clearTimeout(autosaveTimerRef.current);
@@ -661,6 +749,8 @@ export function StudioWorkspace() {
       getSceneNodes: () => engineRef.current?.getSceneNodes() ?? [],
       getParameters: () => engineRef.current?.getParameters() ?? [],
       getParameters2D: () => engineRef.current?.getParameters2D() ?? [],
+      getPhysicsRigs: () => engineRef.current?.getPhysicsRigs() ?? [],
+      getTimeline: () => engineRef.current?.getTimeline() ?? null,
       getHistory: () => engineRef.current?.getHistory() ?? null,
       getDocumentRevision: () => engineRef.current?.getDocumentRevision() ?? 0,
       getWasmMeta: () => WASM_ARTIFACT_META,
@@ -677,7 +767,33 @@ export function StudioWorkspace() {
         if (!engine || engine.isDisposed()) return null;
         const snap = engine.setParameter2DPreview(paramId, x, y);
         syncFromEngine(false);
+        wakeSimulationLoop();
         return snap;
+      },
+      stepSimulation: (dtSeconds: number, advanceTimeline = true) => {
+        const engine = engineRef.current;
+        if (!engine || engine.isDisposed()) return;
+        engine.stepSimulation(dtSeconds, advanceTimeline);
+        syncFromEngine(false);
+      },
+      scrubTimeline: (timeSeconds: number) => {
+        const engine = engineRef.current;
+        if (!engine || engine.isDisposed()) return null;
+        isPlayingRef.current = false;
+        setIsPlaying(false);
+        const snap = engine.scrubTimeline(timeSeconds);
+        syncFromEngine(false);
+        return snap;
+      },
+      setPlaying: (playing: boolean) => {
+        isPlayingRef.current = playing;
+        setIsPlaying(playing);
+        if (playing) {
+          wakeSimulationLoop();
+        } else {
+          syncFromEngine(false);
+          wakeSimulationLoop();
+        }
       },
       sculptVertex: (
         nodeId: number,
@@ -725,6 +841,7 @@ export function StudioWorkspace() {
     executeHumanCommand,
     flushAutosaveNow,
     syncFromEngine,
+    wakeSimulationLoop,
   ]);
 
   // Global DCC keyboard shortcuts (Undo, Redo, Tools, Fit, Space-Pan)
@@ -791,8 +908,9 @@ export function StudioWorkspace() {
       if (!engine || engine.isDisposed()) return;
       engine.setParameterPreview(paramId, value);
       syncFromEngine(false);
+      wakeSimulationLoop();
     },
-    [syncFromEngine]
+    [syncFromEngine, wakeSimulationLoop]
   );
 
   const handleDiscardPreview = useCallback(
@@ -801,8 +919,9 @@ export function StudioWorkspace() {
       if (!engine || engine.isDisposed()) return;
       engine.discardParameterPreview(paramId);
       syncFromEngine(false);
+      wakeSimulationLoop();
     },
-    [syncFromEngine]
+    [syncFromEngine, wakeSimulationLoop]
   );
 
   // Canonical persisted edits via Rust shared command engine
@@ -827,8 +946,9 @@ export function StudioWorkspace() {
       if (!engine || engine.isDisposed()) return;
       engine.setParameter2DPreview(paramId, x, y);
       syncFromEngine(false);
+      wakeSimulationLoop();
     },
-    [syncFromEngine]
+    [syncFromEngine, wakeSimulationLoop]
   );
 
   const handleDiscard2DPreview = useCallback(
@@ -837,8 +957,9 @@ export function StudioWorkspace() {
       if (!engine || engine.isDisposed()) return;
       engine.discardParameter2DPreview(paramId);
       syncFromEngine(false);
+      wakeSimulationLoop();
     },
-    [syncFromEngine]
+    [syncFromEngine, wakeSimulationLoop]
   );
 
   const handleCommit2DDefault = useCallback(
@@ -846,6 +967,126 @@ export function StudioWorkspace() {
       executeHumanCommand({ type: 'commit_parameter_2d_default', param_id: paramId });
     },
     [executeHumanCommand]
+  );
+
+  // Animation Timeline & Spring Physics handlers
+  const handleTogglePlay = useCallback(() => {
+    const engine = engineRef.current;
+    if (!engine || engine.isDisposed()) return;
+    const nextPlaying = !isPlayingRef.current;
+    isPlayingRef.current = nextPlaying;
+    setIsPlaying(nextPlaying);
+    if (nextPlaying) {
+      wakeSimulationLoop();
+    } else {
+      syncFromEngine(false);
+      wakeSimulationLoop();
+    }
+  }, [syncFromEngine, wakeSimulationLoop]);
+
+  const handleStopTimeline = useCallback(() => {
+    const engine = engineRef.current;
+    if (!engine || engine.isDisposed()) return;
+    isPlayingRef.current = false;
+    setIsPlaying(false);
+    stopSimulationLoop();
+    engine.clearTimelinePlayback();
+    engine.resetPhysics();
+    syncFromEngine(false);
+  }, [stopSimulationLoop, syncFromEngine]);
+
+  const handleScrubTimeline = useCallback(
+    (timeSeconds: number) => {
+      const engine = engineRef.current;
+      if (!engine || engine.isDisposed()) return;
+      isPlayingRef.current = false;
+      setIsPlaying(false);
+      engine.scrubTimeline(timeSeconds);
+      syncFromEngine(false);
+      wakeSimulationLoop();
+    },
+    [syncFromEngine, wakeSimulationLoop]
+  );
+
+  const handleAddTimelineKeyframe = useCallback(
+    (trackId: string) => {
+      const engine = engineRef.current;
+      if (!engine || engine.isDisposed()) return;
+      const tl = engine.getTimeline();
+      if (!tl) return;
+      const track = tl.tracks.find((t) => t.id === trackId);
+      if (!track) return;
+      const roundedTime = Math.round(tl.currentTime * 1000) / 1000;
+      executeHumanCommand({
+        type: 'upsert_timeline_keyframe',
+        clip_id: tl.clipId,
+        track_id: track.id,
+        time: roundedTime,
+        value: track.currentValue,
+        easing: 'ease_in_out',
+      });
+    },
+    [executeHumanCommand]
+  );
+
+  const handleDeleteTimelineKeyframe = useCallback(
+    (trackId: string, timeSeconds: number) => {
+      const engine = engineRef.current;
+      if (!engine || engine.isDisposed()) return;
+      const tl = engine.getTimeline();
+      if (!tl) return;
+      executeHumanCommand({
+        type: 'delete_timeline_keyframe',
+        clip_id: tl.clipId,
+        track_id: trackId,
+        time: timeSeconds,
+      });
+    },
+    [executeHumanCommand]
+  );
+
+  const handleTogglePhysicsEnabled = useCallback(
+    (enabled: boolean) => {
+      const engine = engineRef.current;
+      if (!engine || engine.isDisposed()) return;
+      setPhysicsEnabled(enabled);
+      engine.setPhysicsEnabled(enabled);
+      syncFromEngine(false);
+      if (enabled) {
+        wakeSimulationLoop();
+      }
+    },
+    [syncFromEngine, wakeSimulationLoop]
+  );
+
+  const handleResetPhysics = useCallback(() => {
+    const engine = engineRef.current;
+    if (!engine || engine.isDisposed()) return;
+    engine.resetPhysics();
+    syncFromEngine(false);
+  }, [syncFromEngine]);
+
+  const handleUpdatePhysicsRig = useCallback(
+    (config: {
+      rigId: number;
+      enabled: boolean;
+      stiffness: number;
+      damping: number;
+      inputGain: number;
+      velocityGain: number;
+    }) => {
+      executeHumanCommand({
+        type: 'set_physics_rig_config',
+        rig_id: config.rigId,
+        enabled: config.enabled,
+        stiffness: config.stiffness,
+        damping: config.damping,
+        input_gain: config.inputGain,
+        velocity_gain: config.velocityGain,
+      });
+      wakeSimulationLoop();
+    },
+    [executeHumanCommand, wakeSimulationLoop]
   );
 
   const handleApplyNodeTransform = useCallback(
@@ -1352,12 +1593,13 @@ export function StudioWorkspace() {
           />
         </aside>
 
-        {/* Center Expansive WebGL2 Canvas Viewport */}
-        <main
-          aria-label="Rigging viewport"
-          className="relative flex min-w-0 flex-1 items-center justify-center overflow-hidden"
-          style={{ backgroundColor: 'var(--dcc-canvas-frame)' }}
-        >
+        {/* Center Column: WebGL2 Viewport + Collapsible Animation Timeline Dock */}
+        <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+          <main
+            aria-label="Rigging viewport"
+            className="relative flex min-h-0 min-w-0 flex-1 items-center justify-center overflow-hidden"
+            style={{ backgroundColor: 'var(--dcc-canvas-frame)' }}
+          >
           <canvas
             ref={canvasRef}
             data-testid="hayat-viewport-canvas"
@@ -1594,7 +1836,25 @@ export function StudioWorkspace() {
               <span>Fit</span>
             </button>
           </div>
-        </main>
+          </main>
+
+          <TimelineDockPanel
+            timeline={timeline}
+            physicsRigs={physicsRigs}
+            isPlaying={isPlaying}
+            isOpen={timelineOpen}
+            selectedTrackId={selectedTrackId}
+            physicsEnabled={physicsEnabled}
+            onToggleOpen={() => setTimelineOpen((open) => !open)}
+            onSelectTrack={setSelectedTrackId}
+            onTogglePlay={handleTogglePlay}
+            onStop={handleStopTimeline}
+            onScrub={handleScrubTimeline}
+            onAddKeyframe={handleAddTimelineKeyframe}
+            onDeleteKeyframe={handleDeleteTimelineKeyframe}
+            onTogglePhysicsEnabled={handleTogglePhysicsEnabled}
+          />
+        </div>
 
         {/* Right 312px Dock: Inspector + Activity/Undo & Local MCP Bridge */}
         <RightDockPanel
@@ -1620,6 +1880,11 @@ export function StudioWorkspace() {
           onDisconnectMcpSession={() => void handleDisconnectMcpSession()}
           rejectedNotice={rejectedNotice}
           onDismissRejectedNotice={() => setRejectedNotice(null)}
+          physicsRigs={physicsRigs}
+          physicsEnabled={physicsEnabled}
+          onTogglePhysicsEnabled={handleTogglePhysicsEnabled}
+          onResetPhysics={handleResetPhysics}
+          onUpdatePhysicsRig={handleUpdatePhysicsRig}
         />
       </div>
 

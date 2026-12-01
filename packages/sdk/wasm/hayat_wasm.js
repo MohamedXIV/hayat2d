@@ -218,6 +218,31 @@ export class HayatWasmEngine {
         }
     }
     /**
+     * Resets transient spring physics state to equilibrium and re-evaluates the DrawList.
+     */
+    reset_physics() {
+        const ret = wasm.hayatwasmengine_reset_physics(this.__wbg_ptr);
+        if (ret[1]) {
+            throw takeFromExternrefTable0(ret[0]);
+        }
+    }
+    /**
+     * Returns JSON TimelineSnapshot for the active animation clip, or null if none exists.
+     * @returns {string | undefined}
+     */
+    timeline_json() {
+        const ret = wasm.hayatwasmengine_timeline_json(this.__wbg_ptr);
+        if (ret[3]) {
+            throw takeFromExternrefTable0(ret[2]);
+        }
+        let v1;
+        if (ret[0] !== 0) {
+            v1 = getStringFromWasm0(ret[0], ret[1]).slice();
+            wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
+        }
+        return v1;
+    }
+    /**
      * Validates a candidate custom mesh through hayat-core without JS math duplication.
      * @param {number} mesh_id
      * @param {Float32Array} positions
@@ -258,6 +283,29 @@ export class HayatWasmEngine {
         return HayatWasmEngine.__wrap(ret[0]);
     }
     /**
+     * Scrubs the active animation clip transiently to `time_seconds` and re-evaluates the DrawList.
+     * @param {number} time_seconds
+     * @returns {string}
+     */
+    scrub_timeline(time_seconds) {
+        let deferred2_0;
+        let deferred2_1;
+        try {
+            const ret = wasm.hayatwasmengine_scrub_timeline(this.__wbg_ptr, time_seconds);
+            var ptr1 = ret[0];
+            var len1 = ret[1];
+            if (ret[3]) {
+                ptr1 = 0; len1 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred2_0 = ptr1;
+            deferred2_1 = len1;
+            return getStringFromWasm0(ptr1, len1);
+        } finally {
+            wasm.__wbindgen_free(deferred2_0, deferred2_1, 1);
+        }
+    }
+    /**
      * Number of draw items in the evaluated DrawList.
      * @returns {number}
      */
@@ -285,6 +333,18 @@ export class HayatWasmEngine {
             return getStringFromWasm0(ptr1, len1);
         } finally {
             wasm.__wbindgen_free(deferred2_0, deferred2_1, 1);
+        }
+    }
+    /**
+     * Deterministically steps transient timeline playback (optional) and spring physics integration,
+     * then re-evaluates the canonical DrawList. Never bumps document_revision.
+     * @param {number} dt_seconds
+     * @param {boolean} advance_timeline
+     */
+    step_simulation(dt_seconds, advance_timeline) {
+        const ret = wasm.hayatwasmengine_step_simulation(this.__wbg_ptr, dt_seconds, advance_timeline);
+        if (ret[1]) {
+            throw takeFromExternrefTable0(ret[0]);
         }
     }
     /**
@@ -365,6 +425,28 @@ export class HayatWasmEngine {
         return ret >>> 0;
     }
     /**
+     * Returns JSON array of PhysicsRigSnapshot entries for all spring physics rigs in the document.
+     * @returns {string}
+     */
+    physics_rigs_json() {
+        let deferred2_0;
+        let deferred2_1;
+        try {
+            const ret = wasm.hayatwasmengine_physics_rigs_json(this.__wbg_ptr);
+            var ptr1 = ret[0];
+            var len1 = ret[1];
+            if (ret[3]) {
+                ptr1 = 0; len1 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred2_0 = ptr1;
+            deferred2_1 = len1;
+            return getStringFromWasm0(ptr1, len1);
+        } finally {
+            wasm.__wbindgen_free(deferred2_0, deferred2_1, 1);
+        }
+    }
+    /**
      * Returns JSON texture dimensions and byte length for a TextureId.
      * @param {number} texture_id
      * @returns {string}
@@ -442,6 +524,14 @@ export class HayatWasmEngine {
         return HayatWasmEngine.__wrap(ret[0]);
     }
     /**
+     * Returns true when all enabled spring physics rigs are settled at equilibrium so callers can auto-sleep.
+     * @returns {boolean}
+     */
+    is_physics_settled() {
+        const ret = wasm.hayatwasmengine_is_physics_settled(this.__wbg_ptr);
+        return ret !== 0;
+    }
+    /**
      * Returns JSON array of Parameter2DSnapshot entries for all 2D parameters in the document.
      * @returns {string}
      */
@@ -499,6 +589,16 @@ export class HayatWasmEngine {
             return getStringFromWasm0(ptr1, len1);
         } finally {
             wasm.__wbindgen_free(deferred2_0, deferred2_1, 1);
+        }
+    }
+    /**
+     * Toggles runtime spring physics evaluation globally without mutating persisted document_revision.
+     * @param {boolean} enabled
+     */
+    set_physics_enabled(enabled) {
+        const ret = wasm.hayatwasmengine_set_physics_enabled(this.__wbg_ptr, enabled);
+        if (ret[1]) {
+            throw takeFromExternrefTable0(ret[0]);
         }
     }
     /**
@@ -563,6 +663,15 @@ export class HayatWasmEngine {
         var v1 = getArrayU32FromWasm0(ret[0], ret[1]).slice();
         wasm.__wbindgen_free(ret[0], ret[1] * 4, 4);
         return v1;
+    }
+    /**
+     * Stops transient timeline override, resets spring states, and re-evaluates the DrawList.
+     */
+    clear_timeline_playback() {
+        const ret = wasm.hayatwasmengine_clear_timeline_playback(this.__wbg_ptr);
+        if (ret[1]) {
+            throw takeFromExternrefTable0(ret[0]);
+        }
     }
     /**
      * Returns JSON PsdImportReport if this engine was imported from a PSD file, else null.

@@ -16,6 +16,7 @@
 | **Slice 04 — First Puppet** | Epic `#3`, `#4`, `#6`, `#7`, `#8` (S04) | Verified Locally | Pending GitHub issue creation / PR merge | `cargo test` 14/14, `@hayat2d/sdk` 8/8, `@hayat2d/renderer-babylon` 4/4, `@hayat2d/mcp` 4/4, `localAutosave` 3/3, 6-part Living Coral Puppet hierarchy + `.hayat` v1 save/load + IndexedDB autosave recovery verified in Playwright (`docs/HANDOFF_S04.md`) |
 | **Slice 05 — Art Import & Auto-Meshing** | Epic `#9`, `#3`, `#5`, `#7`, `#8` (S05) | Verified Locally | Pending GitHub issue creation / PR merge | `cargo test` 16/16, `@hayat2d/sdk` 9/9, `@hayat2d/renderer-babylon` 4/4, `@hayat2d/mcp` 5/5, `localAutosave` 3/3, binary PackBits RLE `8BPS` PSD import + explicit compatibility loss report + PNG layer import + Rust alpha-contour auto-mesher + undo verified in Playwright Dark & Light themes (`docs/HANDOFF_S05.md`) |
 | **Slice 06 — 2D Parameters, Deformers & Vertex Sculpting** | Epic `#10`, `#3`, `#4`, `#5`, `#6`, `#7`, `#8` (S06) | Verified Locally | Pending GitHub issue creation / PR merge | `cargo test` 18/18, `@hayat2d/sdk` 10/10, `@hayat2d/renderer-babylon` 4/4, `@hayat2d/mcp` 6/6, `localAutosave` 3/3, bilinear 2D `Head Angle XY` pad (2.5D head/eyes parallax + hair warp), direct canvas vertex sculpting (keyform + CCW-validated rest mesh) & undo verified in Playwright Dark & Light themes (`docs/HANDOFF_S06.md`) |
+| **Slice 07 — Deterministic Spring Physics & Keyframe Timeline** | Epic `#10`, `#12`, `#3`, `#4`, `#5`, `#7`, `#8` (S07) | Verified Locally | Pending GitHub issue creation / PR merge | `cargo test` 20/20, `@hayat2d/sdk` 11/11, `@hayat2d/renderer-babylon` 4/4, `@hayat2d/mcp` 7/7, `localAutosave` 3/3, pure-Rust semi-implicit Euler spring physics (`Hair Inertia Spring`), multi-track `Idle Look & Blink` timeline playback/scrubbing/keyframe authoring + undo, auto-sleeping rAF loop & Light/Dark Playwright verification (`docs/HANDOFF_S07.md`) |
 
 ---
 
@@ -24,22 +25,22 @@
 | Issue | Title | Local Status | GitHub Status | Notes |
 | :--- | :--- | :--- | :--- | :--- |
 | `#2` | Master Implementation Plan | Active | Open | Top-level vertical-slice handoff tracker |
-| `#3` | [Epic] Canonical Core Engine & Math Foundation | In Progress | Open | S01–S06 core math, multi-part scene graph, cycle rejection, 1D & 2D bilinear parameters, transform/rotation deformers, alpha-contour auto-mesher, inverse-matrix vertex sculpting & canonical commands verified |
-| `#4` | [Epic] Native Document Model & Persistence | In Progress | Open | S04–S06 native `.hayat` v1 format (`HAYAT2D_PROJECT`) with backward-compatible `parameters_2d`, stable IDs, mesh/layer undo snapshots, corrupt-file recovery, and IndexedDB autosave verified |
-| `#5` | [Epic] AI-Native Agent Surface & Local MCP | In Progress | Open | S03–S06 local `@hayat2d/mcp` preserves exact 4-tool surface while adding `set_parameter_2d_default`, `sculpt_mesh_vertices`, `auto_mesh_node`, parameters & multi-part hierarchy commands over authorized Studio bridge |
-| `#6` | [Epic] WebGL2 / WebGPU Renderer & Viewport | In Progress | Open | Orthographic WebGL2 Babylon.js renderer with `canvasPixelToWorld`/`canvasOffsetToWorld` unprojection, highlighted active sculpt vertex handle, index-topology & UV refresh on auto-mesh, selected-part overlays & pan/zoom |
-| `#7` | [Epic] Studio Workspace & Living Coral UI | In Progress | Open | Docked DCC workspace with interactive 2D Bilinear Rigging Pad (`Head Angle XY`), Sculpt Vertices (`S`) canvas tool, `.psd`/`.png` Import, Inspector Auto-Mesh controls, and Light/Dark themes |
-| `#8` | [Epic] Undo/Redo & Collaborative Semantics | In Progress | Open | Bounded undo/redo (including 2D parameter defaults, sculpted keyforms/rest meshes, regenerated meshes, imported layers & `Arc<TextureAsset>` replacements), idempotency cache & `RevisionConflict` verified in Rust |
+| `#3` | [Epic] Canonical Core Engine & Math Foundation | In Progress | Open | S01–S07 core math, multi-part scene graph, cycle rejection, 1D & 2D bilinear parameters, transform/rotation deformers, alpha-contour auto-mesher, inverse-matrix vertex sculpting, deterministic spring physics ODE substepping & keyframe timeline evaluation verified |
+| `#4` | [Epic] Native Document Model & Persistence | In Progress | Open | S04–S07 native `.hayat` v1 format (`HAYAT2D_PROJECT`) with backward-compatible `parameters_2d`, `physics_rigs` & `animation_clips`, stable IDs, atomic undo snapshots, corrupt-file recovery, and IndexedDB autosave verified |
+| `#5` | [Epic] AI-Native Agent Surface & Local MCP | In Progress | Open | S03–S07 local `@hayat2d/mcp` preserves exact 4-tool surface while adding `set_physics_rig_config`, `upsert_timeline_keyframe`, `delete_timeline_keyframe`, 2D params, sculpting, auto-mesh & hierarchy commands over authorized Studio bridge |
+| `#6` | [Epic] WebGL2 / WebGPU Renderer & Viewport | In Progress | Open | Orthographic WebGL2 Babylon.js renderer with `canvasPixelToWorld`/`canvasOffsetToWorld` unprojection, highlighted active sculpt vertex handle, index-topology & UV refresh on auto-mesh, selected-part overlays, pan/zoom & auto-sleeping simulation loop |
+| `#7` | [Epic] Studio Workspace & Living Coral UI | In Progress | Open | Docked DCC workspace with collapsible Animation Timeline Dock (playback, scrubbing, keyframe diamonds, live physics meter), Inspector Spring Physics tuning card, 2D Bilinear Rigging Pad, Sculpt Vertices (`S`), `.psd`/`.png` Import & Light/Dark themes |
+| `#8` | [Epic] Undo/Redo & Collaborative Semantics | In Progress | Open | Bounded undo/redo (including physics rig tuning, timeline keyframe upsert/delete, 2D parameter defaults, sculpted keyforms/rest meshes, regenerated meshes & `Arc<TextureAsset>` replacements), idempotency cache & `RevisionConflict` verified in Rust |
 | `#9` | [Epic] PSD / Art Import & Auto-Meshing | In Progress | Open | S05–S06 pure-Rust binary `8BPS` PSD v1 parser (Raw + PackBits RLE, explicit loss reports), PNG part import & alpha-contour auto-mesher with 1D + 2D mesh-binding UV remapping verified locally |
-| `#10` | [Epic] Deformers, Physics & Rigging Graph | In Progress | Open | S06 2D bilinear parameters, simultaneous transform/rotation + mesh deformers, and direct canvas vertex sculpting verified locally; physics/spring dynamics & full deformer graph planned next |
-| `#11` | [Epic] Testing, Conformance & Reliability | In Progress | Open | Automated Rust (18), SDK (10), Renderer (4), MCP (6), Studio Autosave (3), and Playwright WebGL2 E2E suites passing |
-| `#12` | [Epic] Export, Runtime & Compatibility Adapters | Planned | Open | Future slice |
+| `#10` | [Epic] Deformers, Physics & Rigging Graph | In Progress | Open | S06–S07 2D bilinear parameters, simultaneous transform/rotation + mesh deformers, direct canvas vertex sculpting, and deterministic Rust spring/pendulum physics (`Hair Inertia Spring`) verified locally |
+| `#11` | [Epic] Testing, Conformance & Reliability | In Progress | Open | Automated Rust (20), SDK (11), Renderer (4), MCP (7), Studio Autosave (3), and Playwright WebGL2 E2E suites passing |
+| `#12` | [Epic] Export, Runtime & Compatibility Adapters | In Progress | Open | S07 keyframe animation timeline (`Idle Look & Blink` clip, Linear & EaseInOut interpolation) verified locally; runtime export (GIF/MP4/WebM/PNG sequence & embeddable web player) planned next |
 | `#13` | [Epic] Security, Local-First & Access Boundaries | In Progress | Open | Local-first IndexedDB persistence, bounded PSD/PNG decoding, ephemeral Bearer MCP tokens, zero shell/fs MCP tools |
-| `#14` | [Epic] Documentation, Community & Release | In Progress | Open | Handoffs S01–S06 and Progress Tracker updated |
+| `#14` | [Epic] Documentation, Community & Release | In Progress | Open | Handoffs S01–S07 and Progress Tracker updated |
 
 ---
 
-## Vertical Slice Task Ledger (`#15` – S06)
+## Vertical Slice Task Ledger (`#15` – S07)
 
 | Issue | Slice | Title | Depends On | Local Status | GitHub Status | Ready to Close After Merge? |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -62,6 +63,9 @@
 | `S06-A` | S06 | Pure-Rust 2D bilinear parameter engine (`Parameter2D`), multi-part transform/rotation + mesh deformers, UV auto-mesh remapping & backward-compatible `.hayat` v1 persistence (`hayat-core`) | `S05-A` | Verified | Local (pending issue) | Yes (once opened & merged) |
 | `S06-B` | S06 | Pure-Rust direct canvas vertex picking, transient sculpt preview & canonical inverse-matrix `SculptMeshVertices` (keyform + CCW-validated rest mesh) across WASM, SDK, Renderer & 4-tool MCP | `S06-A` | Verified | Local (pending issue) | Yes (once opened & merged) |
 | `S06-C` | S06 | Studio interactive 2D Bilinear Rigging Pad (`Head Angle XY`), Sculpt Vertices (`S`) direct canvas drag tool with active vertex highlight & Light/Dark Playwright verification | `S06-B` | Verified | Local (pending issue) | Yes (once opened & merged) |
+| `S07-A` | S07 | Pure-Rust deterministic spring/pendulum physics (`SpringPhysicsRig`, semi-implicit Euler substepping) & multi-track keyframe animation timeline (`AnimationClip`, Linear/EaseInOut) with backward-compatible `.hayat` v1 persistence (`hayat-core`) | `S06-A` | Verified | Local (pending issue) | Yes (once opened & merged) |
+| `S07-B` | S07 | WASM bindings, typed SDK methods, Studio MCP bridge schema & exact 4-tool MCP support for `set_physics_rig_config`, `upsert_timeline_keyframe` & `delete_timeline_keyframe` | `S07-A` | Verified | Local (pending issue) | Yes (once opened & merged) |
+| `S07-C` | S07 | Studio collapsible Animation Timeline Dock (Play/Pause/Stop, scrubbable ruler, keyframe authoring, live physics meter), Inspector Spring Physics card, auto-sleeping rAF loop & Light/Dark Playwright verification | `S07-B` | Verified | Local (pending issue) | Yes (once opened & merged) |
 
 ---
 
@@ -71,5 +75,5 @@ After pushing the verified branch and merging its PR into `main`:
 1. Close `#15`, `#16`, `#17`, `#18` (Slice 01).
 2. Close `#19`, `#20`, `#21` (Slice 02).
 3. Close `#22`, `#23`, `#24` (Slice 03).
-4. Record or close Slice 04, Slice 05 & Slice 06 tracking issues if created on GitHub.
+4. Record or close Slice 04, Slice 05, Slice 06 & Slice 07 tracking issues if created on GitHub.
 5. Keep `#2` and Epics `#3`–`#14` open until all remaining slices are completed.

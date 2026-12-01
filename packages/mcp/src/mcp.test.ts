@@ -358,5 +358,83 @@ test('Slice 06: MCP agent drives 2D Head Angle XY and direct vertex sculpting vi
   }
 });
 
+test('Slice 07: MCP agent tunes spring physics and authors/deletes timeline keyframes via exact 4-tool surface + undo', async () => {
+  const engine = await HayatEngine.createFixture('coral-puppet');
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  const target = new DirectWasmTarget(engine, {
+    expectedToken: 's07-token',
+    providedToken: 's07-token',
+  });
+  const server = createHayatMcpServer(target, { agentLabel: 'Physics Timeline Agent' });
+  const client = new Client({ name: 's07-mcp-client', version: '0.1.0' });
+
+  try {
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+
+    const listed = await client.listTools();
+    assert.equal(listed.tools.length, 4);
+
+    const inspected = parseToolJson(
+      await client.callTool({ name: 'inspect_scene', arguments: {} })
+    );
+    assert.equal(inspected.snapshot.physicsRigs.length, 1);
+    assert.equal(inspected.snapshot.timeline.name, 'Idle Look & Blink');
+
+    // Tune physics rig via apply_parameter_command
+    const tuneRes = await client.callTool({
+      name: 'apply_parameter_command',
+      arguments: {
+        action: 'set_physics_rig_config',
+        command_id: 'mcp-s07-phys',
+        base_revision: 1,
+        rig_id: 1,
+        enabled: true,
+        stiffness: 68,
+        damping: 7.5,
+        input_gain: 0.3,
+        velocity_gain: 0.42,
+      },
+    });
+    assert.notEqual(tuneRes.isError, true);
+    assert.ok(Math.abs(engine.getPhysicsRigs()[0].stiffness - 68) < 1e-4);
+
+    // Upsert timeline keyframe via apply_parameter_command
+    const beforeKf = engine.getTimeline()!.tracks.find((t) => t.id === 'head_x')!.keyframes.length;
+    const kfRes = await client.callTool({
+      name: 'apply_parameter_command',
+      arguments: {
+        action: 'upsert_timeline_keyframe',
+        command_id: 'mcp-s07-kf',
+        base_revision: 2,
+        clip_id: 1,
+        track_id: 'head_x',
+        time: 2.5,
+        value: 0.9,
+        easing: 'ease_in_out',
+      },
+    });
+    assert.notEqual(kfRes.isError, true);
+    assert.equal(
+      engine.getTimeline()!.tracks.find((t) => t.id === 'head_x')!.keyframes.length,
+      beforeKf + 1
+    );
+
+    // Undo removes keyframe cleanly
+    const undoRes = await client.callTool({
+      name: 'undo_command',
+      arguments: { command_id: 'mcp-s07-undo', base_revision: 3 },
+    });
+    assert.notEqual(undoRes.isError, true);
+    assert.equal(
+      engine.getTimeline()!.tracks.find((t) => t.id === 'head_x')!.keyframes.length,
+      beforeKf
+    );
+  } finally {
+    await client.close();
+    await server.close();
+    engine.dispose();
+  }
+});
+
 
 

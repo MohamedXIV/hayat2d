@@ -21,6 +21,14 @@ export class HayatWasmEngine {
    */
   history_json(): string;
   /**
+   * Resets transient spring physics state to equilibrium and re-evaluates the DrawList.
+   */
+  reset_physics(): void;
+  /**
+   * Returns JSON TimelineSnapshot for the active animation clip, or null if none exists.
+   */
+  timeline_json(): string | undefined;
+  /**
    * Validates a candidate custom mesh through hayat-core without JS math duplication.
    */
   validate_mesh(mesh_id: number, positions: Float32Array, uvs: Float32Array, indices: Uint32Array): number;
@@ -30,6 +38,10 @@ export class HayatWasmEngine {
    */
   static from_psd_bytes(psd_bytes: Uint8Array, project_name: string, auto_mesh_density: number): HayatWasmEngine;
   /**
+   * Scrubs the active animation clip transiently to `time_seconds` and re-evaluates the DrawList.
+   */
+  scrub_timeline(time_seconds: number): string;
+  /**
    * Number of draw items in the evaluated DrawList.
    */
   draw_item_count(): number;
@@ -37,6 +49,11 @@ export class HayatWasmEngine {
    * Returns JSON array of ParameterSnapshot entries for all 1D parameters in the document.
    */
   parameters_json(): string;
+  /**
+   * Deterministically steps transient timeline playback (optional) and spring physics integration,
+   * then re-evaluates the canonical DrawList. Never bumps document_revision.
+   */
+  step_simulation(dt_seconds: number, advance_timeline: boolean): void;
   /**
    * Returns JSON metadata for the canonical CoordinateConventions of the evaluated DrawList.
    */
@@ -58,6 +75,10 @@ export class HayatWasmEngine {
    */
   document_revision(): number;
   /**
+   * Returns JSON array of PhysicsRigSnapshot entries for all spring physics rigs in the document.
+   */
+  physics_rigs_json(): string;
+  /**
    * Returns JSON texture dimensions and byte length for a TextureId.
    */
   texture_meta_json(texture_id: number): string;
@@ -75,6 +96,10 @@ export class HayatWasmEngine {
    */
   static from_document_json(project_json: string): HayatWasmEngine;
   /**
+   * Returns true when all enabled spring physics rigs are settled at equilibrium so callers can auto-sleep.
+   */
+  is_physics_settled(): boolean;
+  /**
    * Returns JSON array of Parameter2DSnapshot entries for all 2D parameters in the document.
    */
   parameters_2d_json(): string;
@@ -86,6 +111,10 @@ export class HayatWasmEngine {
    * JSON metadata for draw item at `index`. Geometry buffers are retrieved via typed-array copies.
    */
   draw_item_meta_json(index: number): string;
+  /**
+   * Toggles runtime spring physics evaluation globally without mutating persisted document_revision.
+   */
+  set_physics_enabled(enabled: boolean): void;
   /**
    * Clears any active transient vertex drag preview and re-evaluates the DrawList.
    */
@@ -103,6 +132,10 @@ export class HayatWasmEngine {
    * Copied Uint32Array of authored triangle indices.
    */
   copy_draw_item_indices(index: number): Uint32Array;
+  /**
+   * Stops transient timeline override, resets spring states, and re-evaluates the DrawList.
+   */
+  clear_timeline_playback(): void;
   /**
    * Returns JSON PsdImportReport if this engine was imported from a PSD file, else null.
    */
@@ -170,6 +203,7 @@ export interface InitOutput {
   readonly __wbg_hayatwasmengine_free: (a: number, b: number) => void;
   readonly hayatwasmengine_apply_command_json: (a: number, b: number, c: number) => [number, number, number, number];
   readonly hayatwasmengine_clear_sculpt_preview: (a: number) => [number, number];
+  readonly hayatwasmengine_clear_timeline_playback: (a: number) => [number, number];
   readonly hayatwasmengine_commit_parameter_default: (a: number, b: number) => [number, number, number, number];
   readonly hayatwasmengine_commit_parameter_keyform: (a: number, b: number) => [number, number, number, number];
   readonly hayatwasmengine_conventions_json: (a: number) => [number, number, number, number];
@@ -188,21 +222,28 @@ export interface InitOutput {
   readonly hayatwasmengine_from_psd_bytes: (a: number, b: number, c: number, d: number, e: number) => [number, number, number];
   readonly hayatwasmengine_history_json: (a: number) => [number, number, number, number];
   readonly hayatwasmengine_import_part_layer_command_json: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number, m: number, n: number, o: number, p: number, q: number, r: number, s: number, t: number) => [number, number, number, number];
+  readonly hayatwasmengine_is_physics_settled: (a: number) => number;
   readonly hayatwasmengine_last_import_report_json: (a: number) => [number, number, number, number];
   readonly hayatwasmengine_new: (a: number, b: number) => [number, number, number];
   readonly hayatwasmengine_parameters_2d_json: (a: number) => [number, number, number, number];
   readonly hayatwasmengine_parameters_json: (a: number) => [number, number, number, number];
+  readonly hayatwasmengine_physics_rigs_json: (a: number) => [number, number, number, number];
   readonly hayatwasmengine_pick_vertex_at_world: (a: number, b: number, c: number, d: number, e: number) => [number, number, number];
   readonly hayatwasmengine_project_id: (a: number) => [number, number];
   readonly hayatwasmengine_replace_texture_command_json: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number) => [number, number, number, number];
+  readonly hayatwasmengine_reset_physics: (a: number) => [number, number];
   readonly hayatwasmengine_scene_nodes_json: (a: number) => [number, number, number, number];
+  readonly hayatwasmengine_scrub_timeline: (a: number, b: number) => [number, number, number, number];
   readonly hayatwasmengine_serialize_document_json: (a: number) => [number, number, number, number];
   readonly hayatwasmengine_set_node_opacity: (a: number, b: number, c: number) => [number, number];
   readonly hayatwasmengine_set_node_transform: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number];
   readonly hayatwasmengine_set_parameter_2d_preview: (a: number, b: number, c: number, d: number) => [number, number, number, number];
   readonly hayatwasmengine_set_parameter_preview: (a: number, b: number, c: number) => [number, number, number, number];
+  readonly hayatwasmengine_set_physics_enabled: (a: number, b: number) => [number, number];
   readonly hayatwasmengine_set_sculpt_preview_vertex: (a: number, b: number, c: number, d: number, e: number) => [number, number];
+  readonly hayatwasmengine_step_simulation: (a: number, b: number, c: number) => [number, number];
   readonly hayatwasmengine_texture_meta_json: (a: number, b: number) => [number, number, number, number];
+  readonly hayatwasmengine_timeline_json: (a: number) => [number, number, number, number];
   readonly hayatwasmengine_validate_mesh: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => [number, number, number];
   readonly sample_psd_bytes: () => [number, number];
   readonly __wbindgen_export_0: WebAssembly.Table;

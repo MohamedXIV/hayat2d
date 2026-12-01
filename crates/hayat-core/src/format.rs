@@ -3,7 +3,9 @@ use crate::ids::{MeshId, NodeId, ParamId, TextureId};
 use crate::mesh::MeshRestData;
 use crate::param::Parameter1D;
 use crate::param2d::Parameter2D;
+use crate::physics::SpringPhysicsRig;
 use crate::scene::{CoreDocument, SceneNode, TextureAsset, MAX_TEXTURE_DIMENSION};
+use crate::timeline::AnimationClip;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 
@@ -32,6 +34,10 @@ pub struct HayatProjectFileV1 {
     pub parameters: Vec<Parameter1D>,
     #[serde(default)]
     pub parameters_2d: Vec<Parameter2D>,
+    #[serde(default)]
+    pub physics_rigs: Vec<SpringPhysicsRig>,
+    #[serde(default)]
+    pub animation_clips: Vec<AnimationClip>,
 }
 
 const B64_TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -150,6 +156,8 @@ impl CoreDocument {
         let nodes = self.nodes_iter().cloned().collect();
         let parameters = self.parameters_iter().cloned().collect();
         let parameters_2d = self.parameters_2d_iter().cloned().collect();
+        let physics_rigs = self.physics_rigs_iter().cloned().collect();
+        let animation_clips = self.animation_clips_iter().cloned().collect();
 
         HayatProjectFileV1 {
             magic: HAYAT_FORMAT_MAGIC.to_string(),
@@ -161,6 +169,8 @@ impl CoreDocument {
             nodes,
             parameters,
             parameters_2d,
+            physics_rigs,
+            animation_clips,
         }
     }
 
@@ -299,6 +309,16 @@ impl CoreDocument {
         // 5. 2D Parameters & transform/mesh deformer bindings (backward-compatible default empty)
         for param2d in file.parameters_2d {
             doc.add_parameter_2d(param2d)?;
+        }
+
+        // 6. Spring physics rigs (backward-compatible default empty)
+        for rig in file.physics_rigs {
+            doc.add_physics_rig(rig)?;
+        }
+
+        // 7. Keyframe animation clips (backward-compatible default empty)
+        for clip in file.animation_clips {
+            doc.add_animation_clip(clip)?;
         }
 
         // Final evaluation sanity check

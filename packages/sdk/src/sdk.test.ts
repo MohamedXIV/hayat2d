@@ -669,5 +669,132 @@ test('Slice 06 WASM/SDK parity: 2D bilinear pad, transform/mesh deformers, .haya
   }
 });
 
+test('Slice 07 WASM/SDK parity: deterministic spring physics, timeline playback/scrubbing, keyframe authoring, and .hayat round-trip', async () => {
+  const { COMMAND_SCHEMA_VERSION, HayatCommandError } = await import('./index');
+  const engine = await HayatEngine.createFixture('coral-puppet');
+  try {
+    const rev0 = engine.getDocumentRevision();
+    assert.equal(engine.isPhysicsSettled(), true);
+
+    const rigs0 = engine.getPhysicsRigs();
+    assert.equal(rigs0.length, 1);
+    assert.equal(rigs0[0].name, 'Hair Inertia Spring');
+
+    const tl0 = engine.getTimeline();
+    assert.ok(tl0, 'coral-puppet should include default Idle Look & Blink clip');
+    assert.equal(tl0.name, 'Idle Look & Blink');
+    assert.equal(tl0.tracks.length, 4);
+    assert.equal(engine.inspectScene().physicsRigs.length, 1);
+    assert.equal(engine.inspectScene().timeline?.clipId, 1);
+
+    // 1. Step playback 0.6s -> revision unchanged, Head Angle X animated, Hair Inertia Spring active
+    for (let i = 0; i < 36; i++) {
+      engine.stepSimulation(1 / 60, true);
+    }
+    assert.equal(engine.getDocumentRevision(), rev0);
+    const tlMid = engine.getTimeline()!;
+    assert.ok(Math.abs(tlMid.currentTime - 0.6) < 0.02);
+    assert.ok(engine.getParameters2D()[0].effectiveX > 0.3);
+    assert.ok(Math.abs(engine.getPhysicsRigs()[0].currentOutput) > 0.01);
+
+    // 2. Tune spring physics via canonical command + .hayat round-trip
+    engine.applyCommand({
+      version: COMMAND_SCHEMA_VERSION,
+      command_id: 's07-sdk-tune',
+      project_id: engine.getProjectId(),
+      base_revision: engine.getDocumentRevision(),
+      actor: { kind: 'human', label: 'Human' },
+      payload: {
+        type: 'set_physics_rig_config',
+        rig_id: 1,
+        enabled: true,
+        stiffness: 72,
+        damping: 8.5,
+        input_gain: 0.32,
+        velocity_gain: 0.4,
+      },
+    });
+    assertClose(engine.getPhysicsRigs()[0].stiffness, 72, 'tuned stiffness');
+
+    // 3. Upsert timeline keyframe via canonical command, scrub to it, round-trip .hayat, delete + undo
+    const beforeCount = engine.getTimeline()!.tracks.find((t) => t.id === 'head_x')!.keyframes.length;
+    engine.applyCommand({
+      version: COMMAND_SCHEMA_VERSION,
+      command_id: 's07-sdk-kf',
+      project_id: engine.getProjectId(),
+      base_revision: engine.getDocumentRevision(),
+      actor: { kind: 'human', label: 'Human' },
+      payload: {
+        type: 'upsert_timeline_keyframe',
+        clip_id: 1,
+        track_id: 'head_x',
+        time: 2.5,
+        value: 0.88,
+        easing: 'ease_in_out',
+      },
+    });
+    assert.equal(
+      engine.getTimeline()!.tracks.find((t) => t.id === 'head_x')!.keyframes.length,
+      beforeCount + 1
+    );
+    engine.scrubTimeline(2.5);
+    assertClose(engine.getParameters2D()[0].effectiveX, 0.88, 'scrubbed authored keyframe');
+
+    const saved = engine.serializeDocumentJson();
+    const reloaded = await HayatEngine.fromDocumentJson(saved);
+    try {
+      assertClose(reloaded.getPhysicsRigs()[0].stiffness, 72, 'reloaded stiffness');
+      reloaded.scrubTimeline(2.5);
+      assertClose(reloaded.getParameters2D()[0].effectiveX, 0.88, 'reloaded authored keyframe');
+    } finally {
+      reloaded.dispose();
+    }
+
+    // Invalid physics stiffness rejected atomically
+    assert.throws(
+      () =>
+        engine.applyCommand({
+          version: COMMAND_SCHEMA_VERSION,
+          command_id: 's07-sdk-bad-phys',
+          project_id: engine.getProjectId(),
+          base_revision: engine.getDocumentRevision(),
+          actor: { kind: 'mcp_agent', label: 'MCP Agent' },
+          payload: {
+            type: 'set_physics_rig_config',
+            rig_id: 1,
+            enabled: true,
+            stiffness: 999,
+            damping: 5,
+            input_gain: 0.2,
+            velocity_gain: 0.2,
+          },
+        }),
+      (err: unknown) =>
+        err instanceof HayatCommandError && err.rejection.code === 'validation_error'
+    );
+
+    // Delete authored keyframe
+    engine.applyCommand({
+      version: COMMAND_SCHEMA_VERSION,
+      command_id: 's07-sdk-del-kf',
+      project_id: engine.getProjectId(),
+      base_revision: engine.getDocumentRevision(),
+      actor: { kind: 'human', label: 'Human' },
+      payload: {
+        type: 'delete_timeline_keyframe',
+        clip_id: 1,
+        track_id: 'head_x',
+        time: 2.5,
+      },
+    });
+    assert.equal(
+      engine.getTimeline()!.tracks.find((t) => t.id === 'head_x')!.keyframes.length,
+      beforeCount
+    );
+  } finally {
+    engine.dispose();
+  }
+});
+
 
 

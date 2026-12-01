@@ -19,6 +19,7 @@ import {
   SlidersHorizontal,
   Undo2,
   User,
+  Wind,
   X,
 } from 'lucide-react';
 import type {
@@ -26,6 +27,7 @@ import type {
   DrawItemSnapshot,
   HistoryStateSnapshot,
   ParameterSnapshot,
+  PhysicsRigSnapshot,
   SceneNodeSummary,
   Transform2DInput,
 } from '@hayat2d/sdk';
@@ -58,6 +60,18 @@ interface RightDockPanelProps {
   onDisconnectMcpSession: () => void;
   rejectedNotice: RejectedCommandNotice | null;
   onDismissRejectedNotice: () => void;
+  physicsRigs: PhysicsRigSnapshot[];
+  physicsEnabled: boolean;
+  onTogglePhysicsEnabled: (enabled: boolean) => void;
+  onResetPhysics: () => void;
+  onUpdatePhysicsRig: (config: {
+    rigId: number;
+    enabled: boolean;
+    stiffness: number;
+    damping: number;
+    inputGain: number;
+    velocityGain: number;
+  }) => void;
 }
 
 const RAD_TO_DEG = 180 / Math.PI;
@@ -111,6 +125,291 @@ function ActorBadge({ entry }: { entry: CommandHistoryEntry }) {
   );
 }
 
+function SpringPhysicsRigCard({
+  rig,
+  onUpdate,
+}: {
+  rig: PhysicsRigSnapshot;
+  onUpdate: (config: {
+    rigId: number;
+    enabled: boolean;
+    stiffness: number;
+    damping: number;
+    inputGain: number;
+    velocityGain: number;
+  }) => void;
+}) {
+  const [stiffness, setStiffness] = useState(rig.stiffness);
+  const [damping, setDamping] = useState(rig.damping);
+  const [inputGain, setInputGain] = useState(rig.inputGain);
+  const [velocityGain, setVelocityGain] = useState(rig.velocityGain);
+  const draggingRef = useRef(false);
+
+  useEffect(() => {
+    setStiffness(rig.stiffness);
+    setDamping(rig.damping);
+    setInputGain(rig.inputGain);
+    setVelocityGain(rig.velocityGain);
+  }, [rig.rigId, rig.stiffness, rig.damping, rig.inputGain, rig.velocityGain]);
+
+  const commit = (overrides?: {
+    enabled?: boolean;
+    stiffness?: number;
+    damping?: number;
+    inputGain?: number;
+    velocityGain?: number;
+  }) => {
+    const next = {
+      rigId: rig.rigId,
+      enabled: overrides?.enabled ?? rig.enabled,
+      stiffness: overrides?.stiffness ?? stiffness,
+      damping: overrides?.damping ?? damping,
+      inputGain: overrides?.inputGain ?? inputGain,
+      velocityGain: overrides?.velocityGain ?? velocityGain,
+    };
+    if (
+      next.enabled === rig.enabled &&
+      Math.abs(next.stiffness - rig.stiffness) < 1e-4 &&
+      Math.abs(next.damping - rig.damping) < 1e-4 &&
+      Math.abs(next.inputGain - rig.inputGain) < 1e-4 &&
+      Math.abs(next.velocityGain - rig.velocityGain) < 1e-4
+    ) {
+      return;
+    }
+    onUpdate(next);
+  };
+
+  const outPct = Math.min(50, Math.abs(rig.currentOutput) * 50);
+
+  return (
+    <div
+      data-testid={`physics-rig-card-${rig.rigId}`}
+      className="space-y-2 rounded border p-2.5"
+      style={{
+        backgroundColor: 'var(--dcc-bar)',
+        borderColor: 'var(--dcc-border)',
+      }}
+    >
+      <div className="flex items-center justify-between gap-2">
+        <div className="min-w-0">
+          <div className="truncate text-xs font-semibold text-[var(--fg-primary)]">
+            {rig.name}
+          </div>
+          <div className="truncate font-mono text-[10px] text-[var(--fg-muted)]">
+            Target: {rig.targetParamName}
+          </div>
+        </div>
+        <label className="inline-flex cursor-pointer items-center gap-1 text-[10px] font-medium text-[var(--fg-secondary)]">
+          <input
+            type="checkbox"
+            data-testid={`physics-enabled-${rig.rigId}`}
+            checked={rig.enabled}
+            onChange={(e) => commit({ enabled: e.target.checked })}
+            className="h-3.5 w-3.5 cursor-pointer accent-[var(--accent-lagoon)]"
+          />
+          Active
+        </label>
+      </div>
+
+      {/* Live Output Bar */}
+      <div className="flex items-center gap-2">
+        <div
+          className="relative h-2 flex-1 overflow-hidden rounded-sm"
+          style={{ backgroundColor: 'var(--dcc-panel-hover)' }}
+        >
+          <div
+            className="absolute inset-y-0 left-1/2 w-px"
+            style={{ backgroundColor: 'var(--dcc-border)' }}
+          />
+          <div
+            className="absolute inset-y-0"
+            style={{
+              left: rig.currentOutput >= 0 ? '50%' : `${50 - outPct}%`,
+              width: `${outPct}%`,
+              backgroundColor: rig.enabled ? 'var(--accent-lagoon)' : 'var(--fg-muted)',
+            }}
+          />
+        </div>
+        <span
+          data-testid={`physics-output-${rig.rigId}`}
+          className="tabular-nums w-12 text-right font-mono text-[10px] font-medium text-[var(--fg-primary)]"
+        >
+          {rig.currentOutput >= 0 ? '+' : ''}
+          {rig.currentOutput.toFixed(3)}
+        </span>
+      </div>
+
+      {/* Physics Tuning Sliders */}
+      <div className="space-y-1.5 pt-0.5">
+        <div>
+          <div className="mb-0.5 flex items-center justify-between text-[10px]">
+            <label
+              htmlFor={`physics-stiffness-${rig.rigId}`}
+              className="text-[var(--fg-muted)]"
+            >
+              Stiffness
+            </label>
+            <span className="tabular-nums font-mono text-[var(--fg-primary)]">
+              {stiffness.toFixed(0)}
+            </span>
+          </div>
+          <input
+            id={`physics-stiffness-${rig.rigId}`}
+            data-testid={`physics-stiffness-${rig.rigId}`}
+            type="range"
+            min={5}
+            max={150}
+            step={1}
+            value={stiffness}
+            onPointerDown={() => {
+              draggingRef.current = true;
+            }}
+            onChange={(e) => {
+              const v = Number(e.target.value);
+              setStiffness(v);
+              if (!draggingRef.current) commit({ stiffness: v });
+            }}
+            onPointerUp={(e) => {
+              draggingRef.current = false;
+              commit({ stiffness: Number(e.currentTarget.value) });
+            }}
+            onBlur={(e) => {
+              if (draggingRef.current) {
+                draggingRef.current = false;
+                commit({ stiffness: Number(e.currentTarget.value) });
+              }
+            }}
+            className="h-1.5 w-full cursor-pointer accent-[var(--accent-lagoon)]"
+          />
+        </div>
+
+        <div>
+          <div className="mb-0.5 flex items-center justify-between text-[10px]">
+            <label htmlFor={`physics-damping-${rig.rigId}`} className="text-[var(--fg-muted)]">
+              Damping
+            </label>
+            <span className="tabular-nums font-mono text-[var(--fg-primary)]">
+              {damping.toFixed(1)}
+            </span>
+          </div>
+          <input
+            id={`physics-damping-${rig.rigId}`}
+            data-testid={`physics-damping-${rig.rigId}`}
+            type="range"
+            min={1}
+            max={25}
+            step={0.2}
+            value={damping}
+            onPointerDown={() => {
+              draggingRef.current = true;
+            }}
+            onChange={(e) => {
+              const v = Number(e.target.value);
+              setDamping(v);
+              if (!draggingRef.current) commit({ damping: v });
+            }}
+            onPointerUp={(e) => {
+              draggingRef.current = false;
+              commit({ damping: Number(e.currentTarget.value) });
+            }}
+            onBlur={(e) => {
+              if (draggingRef.current) {
+                draggingRef.current = false;
+                commit({ damping: Number(e.currentTarget.value) });
+              }
+            }}
+            className="h-1.5 w-full cursor-pointer accent-[var(--accent-lagoon)]"
+          />
+        </div>
+
+        <div>
+          <div className="mb-0.5 flex items-center justify-between text-[10px]">
+            <label
+              htmlFor={`physics-input-gain-${rig.rigId}`}
+              className="text-[var(--fg-muted)]"
+            >
+              Sway Gain
+            </label>
+            <span className="tabular-nums font-mono text-[var(--fg-primary)]">
+              {inputGain.toFixed(2)}
+            </span>
+          </div>
+          <input
+            id={`physics-input-gain-${rig.rigId}`}
+            data-testid={`physics-input-gain-${rig.rigId}`}
+            type="range"
+            min={-1}
+            max={1}
+            step={0.02}
+            value={inputGain}
+            onPointerDown={() => {
+              draggingRef.current = true;
+            }}
+            onChange={(e) => {
+              const v = Number(e.target.value);
+              setInputGain(v);
+              if (!draggingRef.current) commit({ inputGain: v });
+            }}
+            onPointerUp={(e) => {
+              draggingRef.current = false;
+              commit({ inputGain: Number(e.currentTarget.value) });
+            }}
+            onBlur={(e) => {
+              if (draggingRef.current) {
+                draggingRef.current = false;
+                commit({ inputGain: Number(e.currentTarget.value) });
+              }
+            }}
+            className="h-1.5 w-full cursor-pointer accent-[var(--accent-lagoon)]"
+          />
+        </div>
+
+        <div>
+          <div className="mb-0.5 flex items-center justify-between text-[10px]">
+            <label
+              htmlFor={`physics-velocity-gain-${rig.rigId}`}
+              className="text-[var(--fg-muted)]"
+            >
+              Velocity Inertia
+            </label>
+            <span className="tabular-nums font-mono text-[var(--fg-primary)]">
+              {velocityGain.toFixed(2)}
+            </span>
+          </div>
+          <input
+            id={`physics-velocity-gain-${rig.rigId}`}
+            data-testid={`physics-velocity-gain-${rig.rigId}`}
+            type="range"
+            min={0}
+            max={1.5}
+            step={0.02}
+            value={velocityGain}
+            onPointerDown={() => {
+              draggingRef.current = true;
+            }}
+            onChange={(e) => {
+              const v = Number(e.target.value);
+              setVelocityGain(v);
+              if (!draggingRef.current) commit({ velocityGain: v });
+            }}
+            onPointerUp={(e) => {
+              draggingRef.current = false;
+              commit({ velocityGain: Number(e.currentTarget.value) });
+            }}
+            onBlur={(e) => {
+              if (draggingRef.current) {
+                draggingRef.current = false;
+                commit({ velocityGain: Number(e.currentTarget.value) });
+              }
+            }}
+            className="h-1.5 w-full cursor-pointer accent-[var(--accent-lagoon)]"
+          />
+        </div>
+      </div>
+    </div>
+  );
+}
+
 export function RightDockPanel({
   activeTab,
   onTabChange,
@@ -134,6 +433,11 @@ export function RightDockPanel({
   onDisconnectMcpSession,
   rejectedNotice,
   onDismissRejectedNotice,
+  physicsRigs,
+  physicsEnabled,
+  onTogglePhysicsEnabled,
+  onResetPhysics,
+  onUpdatePhysicsRig,
 }: RightDockPanelProps) {
   const [txDraft, setTxDraft] = useState('0.00');
   const [tyDraft, setTyDraft] = useState('0.00');
@@ -755,6 +1059,57 @@ export function RightDockPanel({
             <p className="text-xs text-[var(--fg-muted)]">
               Select a mesh part in the Parts panel to inspect its transform, hierarchy, and texture.
             </p>
+          )}
+
+          {/* Spring Physics Secondary Motion Section */}
+          {physicsRigs.length > 0 && (
+            <div className="mt-3.5 space-y-2.5" data-testid="inspector-physics-section">
+              <Separator />
+              <div className="flex items-center justify-between gap-2">
+                <h2 className="inline-flex items-center gap-1.5 font-display text-[11px] font-bold uppercase tracking-wider text-[var(--fg-secondary)]">
+                  <Wind className="h-3.5 w-3.5 text-[var(--accent-lagoon)]" aria-hidden="true" />
+                  Spring Physics
+                </h2>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    data-testid="inspector-physics-live-btn"
+                    aria-pressed={physicsEnabled}
+                    onClick={() => onTogglePhysicsEnabled(!physicsEnabled)}
+                    className="rounded border px-1.5 py-0.5 text-[10px] font-semibold transition-colors"
+                    style={{
+                      backgroundColor: physicsEnabled
+                        ? 'color-mix(in srgb, var(--accent-lagoon) 16%, transparent)'
+                        : 'var(--dcc-bar)',
+                      borderColor: physicsEnabled ? 'var(--accent-lagoon)' : 'var(--dcc-border)',
+                      color: physicsEnabled ? 'var(--accent-lagoon)' : 'var(--fg-muted)',
+                    }}
+                  >
+                    {physicsEnabled ? 'Live' : 'Muted'}
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="physics-reset-btn"
+                    onClick={onResetPhysics}
+                    aria-label="Reset spring physics simulation"
+                    className="inline-flex items-center gap-1 text-[11px] text-[var(--fg-muted)] transition-colors hover:text-[var(--fg-primary)]"
+                  >
+                    <RotateCcw className="h-3 w-3" aria-hidden="true" />
+                    Reset
+                  </button>
+                </div>
+              </div>
+
+              <div className="space-y-2">
+                {physicsRigs.map((rig) => (
+                  <SpringPhysicsRigCard
+                    key={rig.rigId}
+                    rig={rig}
+                    onUpdate={onUpdatePhysicsRig}
+                  />
+                ))}
+              </div>
+            </div>
           )}
         </Tabs.Panel>
 

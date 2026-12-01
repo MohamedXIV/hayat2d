@@ -142,6 +142,68 @@ impl HayatWasmEngine {
         serde_json::to_string(&snapshots).map_err(|err| JsValue::from_str(&err.to_string()))
     }
 
+    /// Returns JSON array of PhysicsRigSnapshot entries for all spring physics rigs in the document.
+    pub fn physics_rigs_json(&self) -> Result<String, JsValue> {
+        let snapshots = self.document.physics_rig_snapshots();
+        serde_json::to_string(&snapshots).map_err(|err| JsValue::from_str(&err.to_string()))
+    }
+
+    /// Returns JSON TimelineSnapshot for the active animation clip, or null if none exists.
+    pub fn timeline_json(&self) -> Result<Option<String>, JsValue> {
+        match self.document.timeline_snapshot() {
+            Some(snap) => serde_json::to_string(&snap)
+                .map(Some)
+                .map_err(|err| JsValue::from_str(&err.to_string())),
+            None => Ok(None),
+        }
+    }
+
+    /// Returns true when all enabled spring physics rigs are settled at equilibrium so callers can auto-sleep.
+    pub fn is_physics_settled(&self) -> bool {
+        self.document.is_physics_settled()
+    }
+
+    /// Toggles runtime spring physics evaluation globally without mutating persisted document_revision.
+    pub fn set_physics_enabled(&mut self, enabled: bool) -> Result<(), JsValue> {
+        self.document.set_physics_enabled(enabled);
+        self.evaluate()
+    }
+
+    /// Deterministically steps transient timeline playback (optional) and spring physics integration,
+    /// then re-evaluates the canonical DrawList. Never bumps document_revision.
+    pub fn step_simulation(
+        &mut self,
+        dt_seconds: f32,
+        advance_timeline: bool,
+    ) -> Result<(), JsValue> {
+        self.document
+            .step_simulation(dt_seconds, advance_timeline)
+            .map_err(|err| JsValue::from_str(&err.to_string()))?;
+        self.evaluate()
+    }
+
+    /// Scrubs the active animation clip transiently to `time_seconds` and re-evaluates the DrawList.
+    pub fn scrub_timeline(&mut self, time_seconds: f32) -> Result<String, JsValue> {
+        let snap = self
+            .document
+            .scrub_timeline(time_seconds)
+            .map_err(|err| JsValue::from_str(&err.to_string()))?;
+        self.evaluate()?;
+        serde_json::to_string(&snap).map_err(|err| JsValue::from_str(&err.to_string()))
+    }
+
+    /// Stops transient timeline override, resets spring states, and re-evaluates the DrawList.
+    pub fn clear_timeline_playback(&mut self) -> Result<(), JsValue> {
+        self.document.clear_timeline_playback();
+        self.evaluate()
+    }
+
+    /// Resets transient spring physics state to equilibrium and re-evaluates the DrawList.
+    pub fn reset_physics(&mut self) -> Result<(), JsValue> {
+        self.document.reset_physics();
+        self.evaluate()
+    }
+
     /// Returns JSON array of SceneNodeSummary entries for Parts Hierarchy and MCP inspection.
     pub fn scene_nodes_json(&self) -> Result<String, JsValue> {
         let summaries = self.document.scene_nodes_summary();

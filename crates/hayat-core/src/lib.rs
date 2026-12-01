@@ -9,8 +9,10 @@ pub mod math;
 pub mod mesh;
 pub mod param;
 pub mod param2d;
+pub mod physics;
 pub mod psd;
 pub mod scene;
+pub mod timeline;
 
 pub use command::{
     CommandActor, CommandActorKind, CommandApplyResult, CommandEnvelope, CommandErrorCode,
@@ -23,7 +25,7 @@ pub use format::{
     base64_decode, base64_encode, HayatProjectFileV1, SerializedTexture, HAYAT_FORMAT_MAGIC,
     HAYAT_FORMAT_VERSION,
 };
-pub use ids::{MeshId, NodeId, Param2DId, ParamId, TextureId};
+pub use ids::{ClipId, MeshId, NodeId, Param2DId, ParamId, PhysicsRigId, TextureId};
 pub use math::{
     compose_world_matrix, linear_channel_to_srgb, linear_to_srgb_u8, premultiply_linear_rgba,
     signed_triangle_area_2d, source_over_premul, srgb_channel_to_linear, srgb_u8_to_linear,
@@ -36,6 +38,10 @@ pub use param2d::{
     remap_parameter2d_mesh_bindings, MeshDeformBinding2D, NodeTransformBinding2D, Parameter2D,
     Parameter2DSnapshot, TransformDelta2D,
 };
+pub use physics::{
+    PhysicsDriverSource, PhysicsRigSnapshot, SpringPhysicsRig, SpringRuntimeState,
+    MAX_SPRING_DAMPING, MAX_SPRING_STIFFNESS, MIN_SPRING_DAMPING, MIN_SPRING_STIFFNESS,
+};
 pub use automesher::{
     generate_alpha_mesh, remap_parameter_to_new_mesh, AutoMeshOptions, AutoMeshOutput,
     AutoMeshStats, MeshWorldRect, MAX_AUTO_MESH_DENSITY, MIN_AUTO_MESH_DENSITY,
@@ -44,6 +50,10 @@ pub use psd::{build_sample_psd_bytes, import_psd_document, PsdImportLoss, PsdImp
 pub use scene::{
     CoreDocument, SceneNode, SceneNodeSummary, TextureAsset, DEFAULT_PROJECT_ID,
     MAX_TEXTURE_DIMENSION,
+};
+pub use timeline::{
+    AnimationClip, TimelineEasing, TimelineKeyframe, TimelineSnapshot, TimelineTarget,
+    TimelineTrack, TimelineTrackSnapshot,
 };
 
 #[cfg(test)]
@@ -1212,5 +1222,237 @@ mod tests {
             .unwrap_err();
         assert_eq!(bad_fold.code, CommandErrorCode::ValidationError);
         assert_eq!(doc.document_revision(), rev_before_bad);
+    }
+
+    #[test]
+    fn slice07_spring_physics_secondary_motion_settles_clamps_and_roundtrips_hayat() {
+        let mut doc = fixtures::coral_puppet_fixture().expect("coral-puppet valid");
+        let project_id = doc.project_id().to_string();
+
+        // Initially settled at rest with zero hair sway offset
+        assert!(doc.is_physics_settled());
+        let initial_rigs = doc.physics_rig_snapshots();
+        assert_eq!(initial_rigs.len(), 1);
+        assert_eq!(initial_rigs[0].name, "Hair Inertia Spring");
+        assert!(initial_rigs[0].current_output.abs() <= GEOMETRY_TOLERANCE);
+
+        // Rapidly turn Head Angle X to +0.9 -> physics wakes up and produces inertia lag followed by damped settle
+        let rev_before = doc.document_revision();
+        doc.set_parameter_2d_preview(Param2DId(1), 0.9, 0.0).unwrap();
+        assert!(!doc.is_physics_settled());
+
+        // Step once (16ms): velocity impulse pulls hair negatively (inertia lag!) without bumping revision
+        doc.step_simulation(1.0 / 60.0, false).unwrap();
+        assert_eq!(doc.document_revision(), rev_before);
+        let after_impulse = doc.physics_rig_snapshot(PhysicsRigId(1)).unwrap();
+        assert!(
+            after_impulse.current_output < -0.005,
+            "Expected negative inertia lag on rapid positive head turn, got {}",
+            after_impulse.current_output
+        );
+        // Effective Hair Sway parameter reflects the additive physics output directly
+        let hair_sway = doc.parameter_snapshot(ParamId(1)).unwrap();
+        assert!((hair_sway.effective_value - after_impulse.current_output).abs() <= 1e-4);
+
+        // Step 240 frames (4 seconds) -> spring must settle smoothly to exact steady target (0.9 * 0.28 = 0.252)
+        for _ in 0..240 {
+            doc.step_simulation(1.0 / 60.0, false).unwrap();
+        }
+        assert!(doc.is_physics_settled());
+        let settled = doc.physics_rig_snapshot(PhysicsRigId(1)).unwrap();
+        assert!(
+            (settled.current_output - 0.9 * 0.28).abs() <= 1e-3,
+            "Expected settled output ~0.252, got {}",
+            settled.current_output
+        );
+
+        // Canonical command tunes physics stiffness/damping, round-trips in .hayat JSON, and undoes cleanly
+        let tune_res = doc
+            .apply_command(CommandEnvelope {
+                version: COMMAND_SCHEMA_VERSION,
+                command_id: "s07-tune-physics".to_string(),
+                project_id: project_id.clone(),
+                base_revision: doc.document_revision(),
+                actor: CommandActor::human("Human"),
+                payload: CommandPayload::SetPhysicsRigConfig {
+                    rig_id: PhysicsRigId(1),
+                    enabled: true,
+                    stiffness: 80.0,
+                    damping: 9.5,
+                    input_gain: 0.35,
+                    velocity_gain: 0.45,
+                },
+            })
+            .unwrap();
+        assert_eq!(tune_res.revision_after, rev_before + 1);
+
+        let saved_json = doc.to_hayat_json().unwrap();
+        let loaded = CoreDocument::from_hayat_json(&saved_json).unwrap();
+        let loaded_rig = loaded.physics_rig_snapshot(PhysicsRigId(1)).unwrap();
+        assert!((loaded_rig.stiffness - 80.0).abs() <= GEOMETRY_TOLERANCE);
+        assert!((loaded_rig.damping - 9.5).abs() <= GEOMETRY_TOLERANCE);
+
+        // Invalid out-of-range stiffness is rejected atomically
+        let bad = doc
+            .apply_command(CommandEnvelope {
+                version: COMMAND_SCHEMA_VERSION,
+                command_id: "s07-bad-stiffness".to_string(),
+                project_id: project_id.clone(),
+                base_revision: doc.document_revision(),
+                actor: CommandActor::mcp_agent("MCP Agent"),
+                payload: CommandPayload::SetPhysicsRigConfig {
+                    rig_id: PhysicsRigId(1),
+                    enabled: true,
+                    stiffness: 9999.0,
+                    damping: 8.0,
+                    input_gain: 0.3,
+                    velocity_gain: 0.3,
+                },
+            })
+            .unwrap_err();
+        assert_eq!(bad.code, CommandErrorCode::ValidationError);
+
+        // Undo restores original stiffness (46.0)
+        doc.apply_command(CommandEnvelope {
+            version: COMMAND_SCHEMA_VERSION,
+            command_id: "s07-undo-tune".to_string(),
+            project_id,
+            base_revision: doc.document_revision(),
+            actor: CommandActor::human("Human"),
+            payload: CommandPayload::Undo,
+        })
+        .unwrap();
+        assert!((doc.physics_rig_snapshot(PhysicsRigId(1)).unwrap().stiffness - 46.0).abs() <= GEOMETRY_TOLERANCE);
+    }
+
+    #[test]
+    fn slice07_timeline_playback_keyframe_authoring_undo_and_physics_coupling() {
+        let mut doc = fixtures::coral_puppet_fixture().expect("coral-puppet valid");
+        let project_id = doc.project_id().to_string();
+        let rev0 = doc.document_revision();
+
+        let tl0 = doc.timeline_snapshot().expect("fixture has default animation clip");
+        assert_eq!(tl0.name, "Idle Look & Blink");
+        assert_eq!(tl0.tracks.len(), 4);
+        assert!(!tl0.timeline_active);
+
+        // Scrub to t=1.60s (peak of Blink track) without bumping document_revision
+        let tl_blink = doc.scrub_timeline(1.60).unwrap();
+        assert!(tl_blink.timeline_active);
+        assert_eq!(doc.document_revision(), rev0);
+        let blink_snap = doc.parameter_snapshot(ParamId(2)).unwrap();
+        assert!((blink_snap.effective_value - 1.0).abs() <= 1e-3);
+
+        // Step playback from t=0.0s for 0.6s -> Head Angle X moves AND Hair Inertia Spring responds!
+        doc.scrub_timeline(0.0).unwrap();
+        doc.reset_physics();
+        for _ in 0..36 {
+            doc.step_simulation(1.0 / 60.0, true).unwrap();
+        }
+        assert_eq!(doc.document_revision(), rev0);
+        let tl_mid = doc.timeline_snapshot().unwrap();
+        assert!((tl_mid.current_time - 0.6).abs() <= 0.02);
+        let head_xy = doc.effective_parameter_2d_value(Param2DId(1)).unwrap();
+        assert!(head_xy[0] > 0.3, "Expected animated Head Angle X > 0.3 at 0.6s, got {}", head_xy[0]);
+        let hair_phys = doc.physics_rig_snapshot(PhysicsRigId(1)).unwrap();
+        assert!(
+            hair_phys.current_output.abs() > 0.01,
+            "Expected timeline Head Angle X to drive Hair Inertia Spring, got {}",
+            hair_phys.current_output
+        );
+
+        // Author a new keyframe via canonical command, verify evaluation, .hayat round-trip, delete & undo
+        let before_kf_count = doc
+            .timeline_snapshot()
+            .unwrap()
+            .tracks
+            .iter()
+            .find(|t| t.id == "head_x")
+            .unwrap()
+            .keyframes
+            .len();
+
+        doc.apply_command(CommandEnvelope {
+            version: COMMAND_SCHEMA_VERSION,
+            command_id: "s07-add-kf".to_string(),
+            project_id: project_id.clone(),
+            base_revision: doc.document_revision(),
+            actor: CommandActor::mcp_agent("MCP Agent"),
+            payload: CommandPayload::UpsertTimelineKeyframe {
+                clip_id: ClipId(1),
+                track_id: "head_x".to_string(),
+                time: 2.5,
+                value: 0.95,
+                easing: TimelineEasing::EaseInOut,
+            },
+        })
+        .unwrap();
+
+        let after_kf_count = doc
+            .timeline_snapshot()
+            .unwrap()
+            .tracks
+            .iter()
+            .find(|t| t.id == "head_x")
+            .unwrap()
+            .keyframes
+            .len();
+        assert_eq!(after_kf_count, before_kf_count + 1);
+        doc.scrub_timeline(2.5).unwrap();
+        assert!((doc.effective_parameter_2d_value(Param2DId(1)).unwrap()[0] - 0.95).abs() <= 1e-3);
+
+        // .hayat JSON round-trip preserves the authored keyframe
+        let json = doc.to_hayat_json().unwrap();
+        let mut loaded = CoreDocument::from_hayat_json(&json).unwrap();
+        loaded.scrub_timeline(2.5).unwrap();
+        assert!((loaded.effective_parameter_2d_value(Param2DId(1)).unwrap()[0] - 0.95).abs() <= 1e-3);
+
+        // Delete the keyframe via canonical command
+        doc.apply_command(CommandEnvelope {
+            version: COMMAND_SCHEMA_VERSION,
+            command_id: "s07-del-kf".to_string(),
+            project_id: project_id.clone(),
+            base_revision: doc.document_revision(),
+            actor: CommandActor::human("Human"),
+            payload: CommandPayload::DeleteTimelineKeyframe {
+                clip_id: ClipId(1),
+                track_id: "head_x".to_string(),
+                time: 2.5,
+            },
+        })
+        .unwrap();
+        assert_eq!(
+            doc.timeline_snapshot()
+                .unwrap()
+                .tracks
+                .iter()
+                .find(|t| t.id == "head_x")
+                .unwrap()
+                .keyframes
+                .len(),
+            before_kf_count
+        );
+
+        // Undo restores the deleted keyframe cleanly
+        doc.apply_command(CommandEnvelope {
+            version: COMMAND_SCHEMA_VERSION,
+            command_id: "s07-undo-del-kf".to_string(),
+            project_id,
+            base_revision: doc.document_revision(),
+            actor: CommandActor::human("Human"),
+            payload: CommandPayload::Undo,
+        })
+        .unwrap();
+        assert_eq!(
+            doc.timeline_snapshot()
+                .unwrap()
+                .tracks
+                .iter()
+                .find(|t| t.id == "head_x")
+                .unwrap()
+                .keyframes
+                .len(),
+            before_kf_count + 1
+        );
     }
 }

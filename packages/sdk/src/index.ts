@@ -17,10 +17,16 @@ import {
   type HistoryStateSnapshot,
   type Parameter2DSnapshot,
   type ParameterSnapshot,
+  type PhysicsDriverSource,
+  type PhysicsRigSnapshot,
   type PsdImportReport,
   type SceneInspectionSnapshot,
   type SceneNodeSummary,
   type TextureSnapshot,
+  type TimelineKeyframe,
+  type TimelineSnapshot,
+  type TimelineTarget,
+  type TimelineTrackSnapshot,
   type Transform2DInput,
   type WasmArtifactMeta,
 } from './types';
@@ -84,6 +90,47 @@ interface RawParameter2DSnapshot {
   x_knots: number[];
   y_knots: number[];
   bound_node_ids: number[];
+}
+
+interface RawPhysicsRigSnapshot {
+  rig_id: number;
+  name: string;
+  driver: PhysicsDriverSource;
+  target_param_id: number;
+  target_param_name: string;
+  stiffness: number;
+  damping: number;
+  input_gain: number;
+  velocity_gain: number;
+  max_output: number;
+  enabled: boolean;
+  current_output: number;
+  current_velocity: number;
+  driver_value: number;
+  is_settled: boolean;
+}
+
+interface RawTimelineTrackSnapshot {
+  id: string;
+  label: string;
+  target: TimelineTarget;
+  min: number;
+  max: number;
+  current_value: number;
+  keyframes: TimelineKeyframe[];
+}
+
+interface RawTimelineSnapshot {
+  clip_id: number;
+  name: string;
+  duration: number;
+  fps: number;
+  looping: boolean;
+  current_time: number;
+  timeline_active: boolean;
+  physics_enabled: boolean;
+  is_physics_settled: boolean;
+  tracks: RawTimelineTrackSnapshot[];
 }
 
 interface RawSceneNodeSummary {
@@ -185,6 +232,53 @@ function mapParameter2DSnapshot(raw: RawParameter2DSnapshot): Parameter2DSnapsho
     xKnots: raw.x_knots,
     yKnots: raw.y_knots,
     boundNodeIds: raw.bound_node_ids,
+  };
+}
+
+function mapPhysicsRigSnapshot(raw: RawPhysicsRigSnapshot): PhysicsRigSnapshot {
+  return {
+    rigId: raw.rig_id,
+    name: raw.name,
+    driver: raw.driver,
+    targetParamId: raw.target_param_id,
+    targetParamName: raw.target_param_name,
+    stiffness: raw.stiffness,
+    damping: raw.damping,
+    inputGain: raw.input_gain,
+    velocityGain: raw.velocity_gain,
+    maxOutput: raw.max_output,
+    enabled: raw.enabled,
+    currentOutput: raw.current_output,
+    currentVelocity: raw.current_velocity,
+    driverValue: raw.driver_value,
+    isSettled: raw.is_settled,
+  };
+}
+
+function mapTimelineTrackSnapshot(raw: RawTimelineTrackSnapshot): TimelineTrackSnapshot {
+  return {
+    id: raw.id,
+    label: raw.label,
+    target: raw.target,
+    min: raw.min,
+    max: raw.max,
+    currentValue: raw.current_value,
+    keyframes: raw.keyframes,
+  };
+}
+
+function mapTimelineSnapshot(raw: RawTimelineSnapshot): TimelineSnapshot {
+  return {
+    clipId: raw.clip_id,
+    name: raw.name,
+    duration: raw.duration,
+    fps: raw.fps,
+    looping: raw.looping,
+    currentTime: raw.current_time,
+    timelineActive: raw.timeline_active,
+    physicsEnabled: raw.physics_enabled,
+    isPhysicsSettled: raw.is_physics_settled,
+    tracks: raw.tracks.map(mapTimelineTrackSnapshot),
   };
 }
 
@@ -496,6 +590,85 @@ export class HayatEngine {
     }
   }
 
+  /** Returns immutable snapshots of all deterministic spring physics rigs in Rust core. */
+  getPhysicsRigs(): PhysicsRigSnapshot[] {
+    const handle = this.requireHandle();
+    try {
+      const raw = JSON.parse(handle.physics_rigs_json()) as RawPhysicsRigSnapshot[];
+      return raw.map(mapPhysicsRigSnapshot);
+    } catch (err) {
+      throw normalizeCoreError(err);
+    }
+  }
+
+  /** Returns the active keyframe animation timeline snapshot, or null if none exists. */
+  getTimeline(): TimelineSnapshot | null {
+    const handle = this.requireHandle();
+    try {
+      const rawJson = handle.timeline_json();
+      if (!rawJson) return null;
+      return mapTimelineSnapshot(JSON.parse(rawJson) as RawTimelineSnapshot);
+    } catch (err) {
+      throw normalizeCoreError(err);
+    }
+  }
+
+  /** True when all enabled spring physics rigs are settled at equilibrium (safe to auto-sleep rAF). */
+  isPhysicsSettled(): boolean {
+    return this.requireHandle().is_physics_settled();
+  }
+
+  /** Enables or disables transient spring physics evaluation globally without bumping document_revision. */
+  setPhysicsEnabled(enabled: boolean): void {
+    const handle = this.requireHandle();
+    try {
+      handle.set_physics_enabled(enabled);
+    } catch (err) {
+      throw normalizeCoreError(err);
+    }
+  }
+
+  /** Advances transient timeline playback (optional) and spring physics deterministically in Rust/WASM. */
+  stepSimulation(dtSeconds: number, advanceTimeline = false): void {
+    const handle = this.requireHandle();
+    try {
+      handle.step_simulation(dtSeconds, advanceTimeline);
+    } catch (err) {
+      throw normalizeCoreError(err);
+    }
+  }
+
+  /** Scrubs the active animation clip transiently to `timeSeconds` without bumping document_revision. */
+  scrubTimeline(timeSeconds: number): TimelineSnapshot {
+    const handle = this.requireHandle();
+    try {
+      const raw = JSON.parse(handle.scrub_timeline(timeSeconds)) as RawTimelineSnapshot;
+      return mapTimelineSnapshot(raw);
+    } catch (err) {
+      throw normalizeCoreError(err);
+    }
+  }
+
+  /** Stops transient timeline override, resets spring states, and re-evaluates the DrawList. */
+  clearTimelinePlayback(): void {
+    const handle = this.requireHandle();
+    try {
+      handle.clear_timeline_playback();
+    } catch (err) {
+      throw normalizeCoreError(err);
+    }
+  }
+
+  /** Resets transient spring physics state to equilibrium without mutating persisted defaults. */
+  resetPhysics(): void {
+    const handle = this.requireHandle();
+    try {
+      handle.reset_physics();
+    } catch (err) {
+      throw normalizeCoreError(err);
+    }
+  }
+
   /** Returns read-only scene node metadata for Parts Hierarchy and MCP inspection. */
   getSceneNodes(): SceneNodeSummary[] {
     const handle = this.requireHandle();
@@ -527,6 +700,8 @@ export class HayatEngine {
       nodes: this.getSceneNodes(),
       parameters: this.getParameters(),
       parameters2D: this.getParameters2D(),
+      physicsRigs: this.getPhysicsRigs(),
+      timeline: this.getTimeline(),
       history: this.getHistory(),
     };
   }

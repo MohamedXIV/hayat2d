@@ -284,13 +284,16 @@ export function createHayatMcpServer(
   // 2. Canonical shared parameter & scene-graph command tool
   server.tool(
     'apply_parameter_command',
-    'Apply a validated canonical command to the active Hayat2D document (1D/2D parameters, keyforms, vertex sculpting, auto-meshing, or part transform, opacity, visibility, draw order, reparenting, rename) with optimistic base_revision and idempotent command_id.',
+    'Apply a validated canonical command to the active Hayat2D document (1D/2D parameters, keyforms, spring physics tuning, timeline keyframes, vertex sculpting, auto-meshing, or part transform, opacity, visibility, draw order, reparenting, rename) with optimistic base_revision and idempotent command_id.',
     {
       action: z.enum([
         'set_parameter_default',
         'commit_parameter_keyform',
         'set_parameter_2d_default',
         'sculpt_mesh_vertices',
+        'set_physics_rig_config',
+        'upsert_timeline_keyframe',
+        'delete_timeline_keyframe',
         'set_node_transform',
         'set_node_opacity',
         'set_node_visibility',
@@ -305,6 +308,17 @@ export function createHayatMcpServer(
       default_value: FiniteNumberSchema.optional(),
       default_x: FiniteNumberSchema.optional(),
       default_y: FiniteNumberSchema.optional(),
+      rig_id: z.number().int().positive().optional(),
+      enabled: z.boolean().optional(),
+      stiffness: FiniteNumberSchema.optional(),
+      damping: FiniteNumberSchema.optional(),
+      input_gain: FiniteNumberSchema.optional(),
+      velocity_gain: FiniteNumberSchema.optional(),
+      clip_id: z.number().int().positive().optional(),
+      track_id: z.string().min(1).max(64).optional(),
+      time: FiniteNumberSchema.optional(),
+      value: FiniteNumberSchema.optional(),
+      easing: z.enum(['linear', 'ease_in_out']).optional(),
       edits: z
         .array(
           z.object({
@@ -390,6 +404,69 @@ export function createHayatMcpServer(
             node_id: args.node_id,
             param_id: args.param_id ?? null,
             edits: args.edits,
+          };
+        } else if (args.action === 'set_physics_rig_config') {
+          if (
+            args.rig_id === undefined ||
+            args.enabled === undefined ||
+            args.stiffness === undefined ||
+            args.damping === undefined ||
+            args.input_gain === undefined ||
+            args.velocity_gain === undefined
+          ) {
+            throw new McpTargetError(
+              'validation_error',
+              'set_physics_rig_config requires rig_id, enabled, stiffness, damping, input_gain, and velocity_gain',
+              400
+            );
+          }
+          payload = {
+            type: 'set_physics_rig_config',
+            rig_id: args.rig_id,
+            enabled: args.enabled,
+            stiffness: args.stiffness,
+            damping: args.damping,
+            input_gain: args.input_gain,
+            velocity_gain: args.velocity_gain,
+          };
+        } else if (args.action === 'upsert_timeline_keyframe') {
+          if (
+            args.clip_id === undefined ||
+            args.track_id === undefined ||
+            args.time === undefined ||
+            args.value === undefined
+          ) {
+            throw new McpTargetError(
+              'validation_error',
+              'upsert_timeline_keyframe requires clip_id, track_id, time, and value',
+              400
+            );
+          }
+          payload = {
+            type: 'upsert_timeline_keyframe',
+            clip_id: args.clip_id,
+            track_id: args.track_id,
+            time: args.time,
+            value: args.value,
+            easing: args.easing ?? 'ease_in_out',
+          };
+        } else if (args.action === 'delete_timeline_keyframe') {
+          if (
+            args.clip_id === undefined ||
+            args.track_id === undefined ||
+            args.time === undefined
+          ) {
+            throw new McpTargetError(
+              'validation_error',
+              'delete_timeline_keyframe requires clip_id, track_id, and time',
+              400
+            );
+          }
+          payload = {
+            type: 'delete_timeline_keyframe',
+            clip_id: args.clip_id,
+            track_id: args.track_id,
+            time: args.time,
           };
         } else if (args.action === 'set_node_opacity') {
           if (args.node_id === undefined || args.opacity === undefined) {
