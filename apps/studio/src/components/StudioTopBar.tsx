@@ -1,0 +1,217 @@
+'use client';
+
+import React from 'react';
+import {
+  Maximize2,
+  Moon,
+  Plug,
+  PlugZap,
+  Redo2,
+  Sun,
+  Undo2,
+} from 'lucide-react';
+import type { FixtureName, HistoryStateSnapshot } from '@hayat2d/sdk';
+import { STUDIO_FIXTURES, type McpSessionClientState } from './dccTypes';
+
+interface StudioTopBarProps {
+  fixture: FixtureName;
+  onSelectFixture: (fixture: FixtureName) => void;
+  documentRevision: number;
+  history: HistoryStateSnapshot | null;
+  onUndo: () => void;
+  onRedo: () => void;
+  zoomPercent: number;
+  onResetView: () => void;
+  mcpSession: McpSessionClientState | null;
+  onOpenMcpPanel: () => void;
+  theme: 'dark' | 'light';
+  onToggleTheme: () => void;
+}
+
+export function StudioTopBar({
+  fixture,
+  onSelectFixture,
+  documentRevision,
+  history,
+  onUndo,
+  onRedo,
+  zoomPercent,
+  onResetView,
+  mcpSession,
+  onOpenMcpPanel,
+  theme,
+  onToggleTheme,
+}: StudioTopBarProps) {
+  const canUndo = history?.canUndo ?? false;
+  const canRedo = history?.canRedo ?? false;
+  const mcpConnected = mcpSession !== null && mcpSession.streamStatus !== 'disconnected';
+
+  return (
+    <header
+      className="flex h-10 shrink-0 items-center justify-between border-b px-2.5 select-none"
+      style={{
+        backgroundColor: 'var(--dcc-bar)',
+        borderColor: 'var(--dcc-border)',
+      }}
+    >
+      {/* Left: Brand emblem + Scene selector + Document Revision */}
+      <div className="flex min-w-0 items-center gap-2">
+        <div className="flex items-center gap-1.5 pr-1">
+          <svg
+            width="18"
+            height="18"
+            viewBox="0 0 24 24"
+            fill="none"
+            aria-hidden="true"
+            className="shrink-0"
+          >
+            <path
+              d="M12 2.5C14.8 6.1 19.5 7.4 19.5 12.6C19.5 16.9 16.2 20.5 12 20.5C7.8 20.5 4.5 16.9 4.5 12.6C4.5 7.4 9.2 6.1 12 2.5Z"
+              fill="var(--accent-primary)"
+              fillOpacity="0.92"
+            />
+            <path
+              d="M12 7.2L15.4 13.5L12 17.5L8.6 13.5L12 7.2Z"
+              stroke="var(--accent-lagoon)"
+              strokeWidth="1.5"
+              strokeLinejoin="round"
+            />
+          </svg>
+          <span className="font-display text-xs font-bold tracking-tight text-[var(--fg-primary)]">
+            Hayat2D
+          </span>
+        </div>
+
+        <span className="text-[var(--dcc-border-strong)]" aria-hidden="true">
+          /
+        </span>
+
+        <label className="sr-only" htmlFor="studio-scene-select">
+          Active scene fixture
+        </label>
+        <select
+          id="studio-scene-select"
+          aria-label="Active scene fixture"
+          value={fixture}
+          onChange={(e) => onSelectFixture(e.target.value as FixtureName)}
+          className="h-7 max-w-[220px] truncate rounded border px-2 text-xs font-medium text-[var(--fg-primary)] transition-colors hover:border-[var(--dcc-border-strong)]"
+          style={{
+            backgroundColor: 'var(--dcc-panel)',
+            borderColor: 'var(--dcc-border)',
+          }}
+        >
+          {STUDIO_FIXTURES.map((item) => (
+            <option key={item.id} value={item.id}>
+              {item.label}
+            </option>
+          ))}
+        </select>
+
+        <span
+          data-testid="topbar-revision"
+          className="tabular-nums rounded border px-1.5 py-0.5 font-mono text-[11px] font-medium text-[var(--fg-secondary)]"
+          style={{
+            backgroundColor: 'var(--dcc-panel)',
+            borderColor: 'var(--dcc-border)',
+          }}
+          title="Persisted document revision"
+        >
+          Rev {documentRevision}
+        </span>
+      </div>
+
+      {/* Center: Quick Undo / Redo + Camera Zoom Fit */}
+      <div className="flex items-center gap-1">
+        <div
+          className="flex items-center overflow-hidden rounded border"
+          style={{
+            backgroundColor: 'var(--dcc-panel)',
+            borderColor: 'var(--dcc-border)',
+          }}
+        >
+          <button
+            type="button"
+            onClick={onUndo}
+            disabled={!canUndo}
+            aria-label="Undo last command"
+            title="Undo (Ctrl/Cmd+Z)"
+            className="flex h-7 items-center gap-1 px-2 text-xs font-medium text-[var(--fg-primary)] transition-colors hover:bg-[var(--dcc-panel-hover)] disabled:cursor-not-allowed disabled:opacity-40"
+          >
+            <Undo2 className="h-3.5 w-3.5" aria-hidden="true" />
+            <span className="hidden sm:inline">Undo</span>
+          </button>
+          <div className="h-4 w-px bg-[var(--dcc-border)]" aria-hidden="true" />
+          <button
+            type="button"
+            onClick={onRedo}
+            disabled={!canRedo}
+            aria-label="Redo last undone command"
+            title="Redo (Ctrl/Cmd+Shift+Z)"
+            className="flex h-7 items-center gap-1 px-2 text-xs font-medium text-[var(--fg-primary)] transition-colors hover:bg-[var(--dcc-panel-hover)] disabled:cursor-not-allowed disabled:opacity-40"
+          >
+            <Redo2 className="h-3.5 w-3.5" aria-hidden="true" />
+            <span className="hidden sm:inline">Redo</span>
+          </button>
+        </div>
+
+        <button
+          type="button"
+          onClick={onResetView}
+          aria-label="Fit canvas to viewport"
+          title="Fit View (F)"
+          className="tabular-nums flex h-7 items-center gap-1 rounded border px-2 font-mono text-[11px] text-[var(--fg-secondary)] transition-colors hover:bg-[var(--dcc-panel-hover)] hover:text-[var(--fg-primary)]"
+          style={{
+            backgroundColor: 'var(--dcc-panel)',
+            borderColor: 'var(--dcc-border)',
+          }}
+        >
+          <Maximize2 className="h-3 w-3" aria-hidden="true" />
+          <span>{zoomPercent}%</span>
+        </button>
+      </div>
+
+      {/* Right: MCP Bridge status button + Theme switch */}
+      <div className="flex items-center gap-1.5">
+        <button
+          type="button"
+          onClick={onOpenMcpPanel}
+          aria-label={mcpConnected ? 'MCP Bridge Connected — manage session' : 'MCP Bridge Disconnected — start session'}
+          data-testid="topbar-mcp-button"
+          className="flex h-7 items-center gap-1.5 rounded border px-2 text-xs font-medium whitespace-nowrap shrink-0 transition-colors"
+          style={{
+            backgroundColor: mcpConnected
+              ? 'color-mix(in srgb, var(--semantic-success) 16%, var(--dcc-panel))'
+              : 'var(--dcc-panel)',
+            borderColor: mcpConnected ? 'var(--semantic-success)' : 'var(--dcc-border)',
+            color: mcpConnected ? 'var(--semantic-success)' : 'var(--fg-secondary)',
+          }}
+        >
+          {mcpConnected ? (
+            <PlugZap className="h-3.5 w-3.5" aria-hidden="true" />
+          ) : (
+            <Plug className="h-3.5 w-3.5" aria-hidden="true" />
+          )}
+          <span>{mcpConnected ? 'MCP: Connected' : 'MCP: Off'}</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={onToggleTheme}
+          aria-label={theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'}
+          title={theme === 'dark' ? 'Light theme' : 'Dark theme'}
+          className="flex h-7 w-7 items-center justify-center rounded border text-[var(--fg-secondary)] transition-colors hover:bg-[var(--dcc-panel-hover)] hover:text-[var(--fg-primary)]"
+          style={{
+            backgroundColor: 'var(--dcc-panel)',
+            borderColor: 'var(--dcc-border)',
+          }}
+        >
+          {theme === 'dark' ? (
+            <Sun className="h-3.5 w-3.5" aria-hidden="true" />
+          ) : (
+            <Moon className="h-3.5 w-3.5" aria-hidden="true" />
+          )}
+        </button>
+      </div>
+    </header>
+  );
+}

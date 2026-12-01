@@ -1,4 +1,4 @@
-use crate::ids::{MeshId, NodeId, TextureId};
+use crate::ids::{MeshId, NodeId, ParamId, TextureId};
 use std::fmt;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -20,6 +20,13 @@ pub enum CoreError {
     UnknownNode { node_id: NodeId },
     HierarchyCycle { node_id: NodeId },
     UnknownFixture { name: String },
+    InvalidParameterRange { param_id: ParamId, min: f32, max: f32 },
+    DefaultOutOfRange { param_id: ParamId, default_value: f32, min: f32, max: f32 },
+    EmptyKeyforms { param_id: ParamId },
+    KeyformOutOfRange { param_id: ParamId, key_value: f32, min: f32, max: f32 },
+    UnsortedOrDuplicateKeyform { param_id: ParamId, key_value: f32 },
+    MismatchedKeyformVertexCount { param_id: ParamId, expected: usize, actual: usize },
+    UnknownParameter { param_id: ParamId },
 }
 
 impl fmt::Display for CoreError {
@@ -69,6 +76,27 @@ impl fmt::Display for CoreError {
                 write!(f, "hierarchy cycle detected involving {node_id}")
             }
             Self::UnknownFixture { name } => write!(f, "unknown conformance fixture '{name}'"),
+            Self::InvalidParameterRange { param_id, min, max } => {
+                write!(f, "{param_id} requires finite range with min < max (got [{min}, {max}])")
+            }
+            Self::DefaultOutOfRange { param_id, default_value, min, max } => {
+                write!(f, "{param_id} default ({default_value}) must be within [{min}, {max}]")
+            }
+            Self::EmptyKeyforms { param_id } => {
+                write!(f, "{param_id} must contain at least one authored keyform")
+            }
+            Self::KeyformOutOfRange { param_id, key_value, min, max } => {
+                write!(f, "{param_id} keyform value ({key_value}) must be within [{min}, {max}]")
+            }
+            Self::UnsortedOrDuplicateKeyform { param_id, key_value } => {
+                write!(f, "{param_id} keyform at {key_value} must be strictly increasing and unique")
+            }
+            Self::MismatchedKeyformVertexCount { param_id, expected, actual } => {
+                write!(f, "{param_id} keyform vertex delta count mismatch: expected {expected}, got {actual}")
+            }
+            Self::UnknownParameter { param_id } => {
+                write!(f, "referenced {param_id} does not exist")
+            }
         }
     }
 }

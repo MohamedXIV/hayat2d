@@ -7,7 +7,6 @@ import {
   Engine,
   FreeCamera,
   Mesh,
-  MeshBuilder,
   RawTexture,
   RenderTargetTexture,
   Scene,
@@ -15,6 +14,7 @@ import {
   Texture,
   Vector2,
   Vector3,
+  VertexBuffer,
   VertexData,
 } from '@babylonjs/core';
 import type {
@@ -230,10 +230,17 @@ export class BabylonDrawListRenderer {
   private readonly presentMaterial: ShaderMaterial;
 
   private readonly textures = new Map<number, RawTexture>();
-  private readonly artworkMeshes: Mesh[] = [];
-  private readonly artworkMaterials: ShaderMaterial[] = [];
+  private readonly artworkEntries: {
+    nodeId: number;
+    vertexCount: number;
+    indexCount: number;
+    mesh: Mesh;
+    material: ShaderMaterial;
+    positions3d: Float32Array;
+  }[] = [];
   private overlayMeshes: Mesh[] = [];
-  private overlayMaterials: ShaderMaterial[] = [];
+  private readonly wireframeOverlayMat: ShaderMaterial;
+  private readonly vertexOverlayMat: ShaderMaterial;
 
   private readonly useFloat32Texture: boolean;
   private readonly fboTextureType: number;
@@ -248,8 +255,12 @@ export class BabylonDrawListRenderer {
     vertexColorHex: '#FFD166',
   };
   private viewHalfHeight = 1.65;
+  private viewCenterX = 0;
+  private viewCenterY = 0;
   private lastDrawList: DrawListSnapshot | null = null;
   private disposed = false;
+  private pendingReadyRender = false;
+  private rafId: number | null = null;
 
   constructor(canvas: HTMLCanvasElement) {
     ensureShadersRegistered();
@@ -384,7 +395,42 @@ export class BabylonDrawListRenderer {
     this.presentMaterial.depthFunction = Constants.ALWAYS;
     this.presentMaterial.setTexture('uLinearTarget', this.linearTarget);
     this.presentMaterial.setInt('uBackdropMode', backdropToModeInt(this.backdrop));
+    this.presentMaterial.onCompiled = () => this.requestRender();
     this.presentQuad.material = this.presentMaterial;
+
+    // Persistent pre-compiled overlay ShaderMaterials (never recompiled during slider scrubs)
+    this.wireframeOverlayMat = new ShaderMaterial(
+      'hayat-wireframe-overlay-mat',
+      this.scene,
+      { vertex: 'hayatOverlay', fragment: 'hayatOverlay' },
+      {
+        attributes: ['position'],
+        uniforms: ['worldViewProjection', 'uColor', 'uOpacity'],
+        needAlphaBlending: true,
+      }
+    );
+    this.wireframeOverlayMat.backFaceCulling = false;
+    this.wireframeOverlayMat.disableDepthWrite = true;
+    this.wireframeOverlayMat.depthFunction = Constants.ALWAYS;
+    this.wireframeOverlayMat.alphaMode = Constants.ALPHA_PREMULTIPLIED_PORTERDUFF;
+    this.wireframeOverlayMat.fillMode = Constants.MATERIAL_LineListDrawMode;
+    this.wireframeOverlayMat.onCompiled = () => this.requestRender();
+
+    this.vertexOverlayMat = new ShaderMaterial(
+      'hayat-vertex-overlay-mat',
+      this.scene,
+      { vertex: 'hayatOverlay', fragment: 'hayatOverlay' },
+      {
+        attributes: ['position'],
+        uniforms: ['worldViewProjection', 'uColor', 'uOpacity'],
+        needAlphaBlending: true,
+      }
+    );
+    this.vertexOverlayMat.backFaceCulling = false;
+    this.vertexOverlayMat.disableDepthWrite = true;
+    this.vertexOverlayMat.depthFunction = Constants.ALWAYS;
+    this.vertexOverlayMat.alphaMode = Constants.ALPHA_PREMULTIPLIED_PORTERDUFF;
+    this.vertexOverlayMat.onCompiled = () => this.requestRender();
 
     this.updateOrthoFrustum();
   }
@@ -414,9 +460,47 @@ export class BabylonDrawListRenderer {
     return { ...this.diagnostics };
   }
 
+  getViewHalfHeight(): number {
+    return this.viewHalfHeight;
+  }
+
   setViewHalfHeight(halfHeight: number): void {
     this.viewHalfHeight = Math.max(0.25, Math.min(20, halfHeight));
     this.updateOrthoFrustum();
+    if (this.lastDrawList) {
+      this.rebuildOverlayMeshes(this.lastDrawList);
+    }
+    this.renderFrame();
+  }
+
+  getViewCenter(): { x: number; y: number } {
+    return { x: this.viewCenterX, y: this.viewCenterY };
+  }
+
+  setViewCenter(x: number, y: number): void {
+    this.viewCenterX = Math.max(-25, Math.min(25, x));
+    this.viewCenterY = Math.max(-25, Math.min(25, y));
+    this.updateOrthoFrustum();
+    this.renderFrame();
+  }
+
+  panByScreenDelta(deltaPxX: number, deltaPxY: number): void {
+    const height = Math.max(1, this.engine.getRenderHeight());
+    const worldPerPixel = (this.viewHalfHeight * 2) / height;
+    this.setViewCenter(
+      this.viewCenterX - deltaPxX * worldPerPixel,
+      this.viewCenterY + deltaPxY * worldPerPixel
+    );
+  }
+
+  resetView(defaultHalfHeight = 1.65): void {
+    this.viewHalfHeight = defaultHalfHeight;
+    this.viewCenterX = 0;
+    this.viewCenterY = 0;
+    this.updateOrthoFrustum();
+    if (this.lastDrawList) {
+      this.rebuildOverlayMeshes(this.lastDrawList);
+    }
     this.renderFrame();
   }
 
@@ -463,10 +547,10 @@ export class BabylonDrawListRenderer {
     const halfW = halfH * aspect;
 
     for (const cam of [this.artworkCamera, this.presentCamera]) {
-      cam.orthoLeft = -halfW;
-      cam.orthoRight = halfW;
-      cam.orthoBottom = -halfH;
-      cam.orthoTop = halfH;
+      cam.orthoLeft = this.viewCenterX - halfW;
+      cam.orthoRight = this.viewCenterX + halfW;
+      cam.orthoBottom = this.viewCenterY - halfH;
+      cam.orthoTop = this.viewCenterY + halfH;
     }
     this.presentMaterial.setVector2('uViewportSize', new Vector2(width, height));
   }
@@ -502,17 +586,74 @@ export class BabylonDrawListRenderer {
     this.textures.set(texture.textureId, rawTex);
   }
 
+  hasTexture(textureId: number): boolean {
+    return this.textures.has(textureId);
+  }
+
+  clearTextures(): void {
+    for (const tex of this.textures.values()) tex.dispose();
+    this.textures.clear();
+  }
+
   /**
    * Consumes an evaluated Rust/WASM DrawList directly without duplicating math in JS.
+   * Reuses existing Meshes and compiled ShaderMaterials in-place when topology matches so
+   * parameter/transform edits never trigger async WebGL2 shader recompilation or flicker.
    */
   applyDrawList(drawList: DrawListSnapshot): void {
     this.lastDrawList = drawList;
-    this.clearArtworkMeshes();
 
+    const canReuse =
+      this.artworkEntries.length === drawList.items.length &&
+      drawList.items.every((item, idx) => {
+        const entry = this.artworkEntries[idx];
+        return (
+          entry.nodeId === item.nodeId &&
+          entry.vertexCount === item.vertexCount &&
+          entry.indexCount === item.indexCount
+        );
+      });
+
+    if (canReuse) {
+      for (let idx = 0; idx < drawList.items.length; idx++) {
+        const item = drawList.items[idx];
+        const entry = this.artworkEntries[idx];
+        const tex = this.textures.get(item.textureId);
+        if (!tex) {
+          throw new Error(
+            `Texture ${item.textureId} must be uploaded before applying draw item for node ${item.nodeId}`
+          );
+        }
+
+        const pos3d = entry.positions3d;
+        for (let v = 0; v < item.vertexCount; v++) {
+          pos3d[v * 3] = item.positions[v * 2];
+          pos3d[v * 3 + 1] = item.positions[v * 2 + 1];
+          pos3d[v * 3 + 2] = 0;
+        }
+        entry.mesh.updateVerticesData(VertexBuffer.PositionKind, pos3d, false, false);
+        entry.mesh.refreshBoundingInfo();
+        entry.mesh.alphaIndex = idx;
+
+        entry.material.setTexture('uTexture', tex);
+        entry.material.setColor3(
+          'uLinearTint',
+          new Color3(item.linearTint[0], item.linearTint[1], item.linearTint[2])
+        );
+        entry.material.setFloat('uOpacity', item.opacity);
+      }
+
+      this.rebuildOverlayMeshes(drawList);
+      this.renderFrame();
+      this.scheduleRenderWhenReady();
+      return;
+    }
+
+    this.clearArtworkMeshes();
     const rttList: Mesh[] = [];
 
     drawList.items.forEach((item, idx) => {
-      const mesh = this.createMeshFromDrawItem(item, idx);
+      const { mesh, positions3d } = this.createMeshFromDrawItem(item, idx);
       const tex = this.textures.get(item.textureId);
       if (!tex) {
         throw new Error(
@@ -541,23 +682,55 @@ export class BabylonDrawListRenderer {
         new Color3(item.linearTint[0], item.linearTint[1], item.linearTint[2])
       );
       mat.setFloat('uOpacity', item.opacity);
+      mat.onCompiled = () => this.requestRender();
 
       mesh.material = mat;
       mesh.layerMask = ARTWORK_LAYER_MASK;
       mesh.alwaysSelectAsActiveMesh = true;
       mesh.alphaIndex = idx;
 
-      this.artworkMeshes.push(mesh);
-      this.artworkMaterials.push(mat);
+      this.artworkEntries.push({
+        nodeId: item.nodeId,
+        vertexCount: item.vertexCount,
+        indexCount: item.indexCount,
+        mesh,
+        material: mat,
+        positions3d,
+      });
       rttList.push(mesh);
     });
 
     this.linearTarget.renderList = rttList;
     this.rebuildOverlayMeshes(drawList);
     this.renderFrame();
+    this.scheduleRenderWhenReady();
   }
 
-  private createMeshFromDrawItem(item: DrawItemSnapshot, idx: number): Mesh {
+  private requestRender(): void {
+    if (this.disposed || this.rafId !== null) return;
+    if (typeof requestAnimationFrame === 'function') {
+      this.rafId = requestAnimationFrame(() => {
+        this.rafId = null;
+        if (!this.disposed) {
+          this.renderFrame();
+        }
+      });
+    }
+  }
+
+  private scheduleRenderWhenReady(): void {
+    if (this.disposed || this.pendingReadyRender) return;
+    this.pendingReadyRender = true;
+    this.scene.executeWhenReady(() => {
+      this.pendingReadyRender = false;
+      this.requestRender();
+    });
+  }
+
+  private createMeshFromDrawItem(
+    item: DrawItemSnapshot,
+    idx: number
+  ): { mesh: Mesh; positions3d: Float32Array } {
     const mesh = new Mesh(`hayat-node-${item.nodeId}-${idx}`, this.scene);
     const positions3d = new Float32Array(item.vertexCount * 3);
     for (let v = 0; v < item.vertexCount; v++) {
@@ -571,14 +744,12 @@ export class BabylonDrawListRenderer {
     vertexData.uvs = item.uvs;
     vertexData.indices = item.indices;
     vertexData.applyToMesh(mesh, true);
-    return mesh;
+    return { mesh, positions3d };
   }
 
   private rebuildOverlayMeshes(drawList: DrawListSnapshot): void {
     for (const m of this.overlayMeshes) m.dispose();
-    for (const mat of this.overlayMaterials) mat.dispose();
     this.overlayMeshes = [];
-    this.overlayMaterials = [];
 
     if (!this.overlay.showWireframe && !this.overlay.showVertices) {
       return;
@@ -588,73 +759,85 @@ export class BabylonDrawListRenderer {
     const [vr, vg, vb] = hexToRgbTuple(this.overlay.vertexColorHex);
 
     if (this.overlay.showWireframe) {
-      const lines: Vector3[][] = [];
+      const wirePositions: number[] = [];
+      const wireIndices: number[] = [];
+      let nextIdx = 0;
       for (const item of drawList.items) {
         for (let t = 0; t + 2 < item.indices.length; t += 3) {
           const i0 = item.indices[t];
           const i1 = item.indices[t + 1];
           const i2 = item.indices[t + 2];
-          const p0 = new Vector3(item.positions[i0 * 2], item.positions[i0 * 2 + 1], 0.1);
-          const p1 = new Vector3(item.positions[i1 * 2], item.positions[i1 * 2 + 1], 0.1);
-          const p2 = new Vector3(item.positions[i2 * 2], item.positions[i2 * 2 + 1], 0.1);
-          lines.push([p0, p1, p2, p0]);
+          const x0 = item.positions[i0 * 2];
+          const y0 = item.positions[i0 * 2 + 1];
+          const x1 = item.positions[i1 * 2];
+          const y1 = item.positions[i1 * 2 + 1];
+          const x2 = item.positions[i2 * 2];
+          const y2 = item.positions[i2 * 2 + 1];
+
+          wirePositions.push(x0, y0, 0.1, x1, y1, 0.1, x2, y2, 0.1);
+          wireIndices.push(
+            nextIdx, nextIdx + 1,
+            nextIdx + 1, nextIdx + 2,
+            nextIdx + 2, nextIdx
+          );
+          nextIdx += 3;
         }
       }
-      if (lines.length > 0) {
-        const lineSystem = MeshBuilder.CreateLineSystem(
-          'hayat-wireframe-overlay',
-          { lines },
-          this.scene
-        );
-        lineSystem.color = new Color3(wr, wg, wb);
-        lineSystem.alpha = this.overlay.opacity;
-        lineSystem.layerMask = PRESENT_LAYER_MASK;
-        lineSystem.renderingGroupId = 1;
-        lineSystem.alwaysSelectAsActiveMesh = true;
-        this.overlayMeshes.push(lineSystem);
+      if (wireIndices.length > 0) {
+        this.wireframeOverlayMat.setColor3('uColor', new Color3(wr, wg, wb));
+        this.wireframeOverlayMat.setFloat('uOpacity', this.overlay.opacity);
+
+        const wireMesh = new Mesh('hayat-wireframe-overlay', this.scene);
+        const vd = new VertexData();
+        vd.positions = wirePositions;
+        vd.indices = wireIndices;
+        vd.applyToMesh(wireMesh);
+        wireMesh.material = this.wireframeOverlayMat;
+        wireMesh.layerMask = PRESENT_LAYER_MASK;
+        wireMesh.renderingGroupId = 1;
+        wireMesh.alwaysSelectAsActiveMesh = true;
+        this.overlayMeshes.push(wireMesh);
       }
     }
 
     if (this.overlay.showVertices) {
-      const mat = new ShaderMaterial(
-        'hayat-vertex-overlay-mat',
-        this.scene,
-        { vertex: 'hayatOverlay', fragment: 'hayatOverlay' },
-        {
-          attributes: ['position'],
-          uniforms: ['worldViewProjection', 'uColor', 'uOpacity'],
-          needAlphaBlending: true,
-        }
-      );
-      mat.backFaceCulling = false;
-      mat.disableDepthWrite = true;
-      mat.depthFunction = Constants.ALWAYS;
-      mat.alphaMode = Constants.ALPHA_PREMULTIPLIED_PORTERDUFF;
-      mat.setColor3('uColor', new Color3(vr, vg, vb));
-      mat.setFloat('uOpacity', this.overlay.opacity);
-      this.overlayMaterials.push(mat);
-
+      const vtxPositions: number[] = [];
+      const vtxIndices: number[] = [];
+      let baseVtx = 0;
       const handleSize = this.viewHalfHeight * 0.022;
+
       for (const item of drawList.items) {
         for (let v = 0; v < item.vertexCount; v++) {
           const vx = item.positions[v * 2];
           const vy = item.positions[v * 2 + 1];
-          const marker = new Mesh(`hayat-vtx-${item.nodeId}-${v}`, this.scene);
-          const vd = new VertexData();
-          vd.positions = [
+          vtxPositions.push(
             vx - handleSize, vy - handleSize, 0.2,
             vx + handleSize, vy - handleSize, 0.2,
             vx + handleSize, vy + handleSize, 0.2,
-            vx - handleSize, vy + handleSize, 0.2,
-          ];
-          vd.indices = [0, 1, 2, 0, 2, 3];
-          vd.applyToMesh(marker);
-          marker.material = mat;
-          marker.layerMask = PRESENT_LAYER_MASK;
-          marker.renderingGroupId = 1;
-          marker.alwaysSelectAsActiveMesh = true;
-          this.overlayMeshes.push(marker);
+            vx - handleSize, vy + handleSize, 0.2
+          );
+          vtxIndices.push(
+            baseVtx, baseVtx + 1, baseVtx + 2,
+            baseVtx, baseVtx + 2, baseVtx + 3
+          );
+          baseVtx += 4;
         }
+      }
+
+      if (vtxIndices.length > 0) {
+        this.vertexOverlayMat.setColor3('uColor', new Color3(vr, vg, vb));
+        this.vertexOverlayMat.setFloat('uOpacity', this.overlay.opacity);
+
+        const markersMesh = new Mesh('hayat-vertices-overlay', this.scene);
+        const vd = new VertexData();
+        vd.positions = vtxPositions;
+        vd.indices = vtxIndices;
+        vd.applyToMesh(markersMesh);
+        markersMesh.material = this.vertexOverlayMat;
+        markersMesh.layerMask = PRESENT_LAYER_MASK;
+        markersMesh.renderingGroupId = 1;
+        markersMesh.alwaysSelectAsActiveMesh = true;
+        this.overlayMeshes.push(markersMesh);
       }
     }
   }
@@ -744,20 +927,25 @@ export class BabylonDrawListRenderer {
   }
 
   private clearArtworkMeshes(): void {
-    for (const m of this.artworkMeshes) m.dispose();
-    for (const mat of this.artworkMaterials) mat.dispose();
-    this.artworkMeshes.length = 0;
-    this.artworkMaterials.length = 0;
+    for (const entry of this.artworkEntries) {
+      entry.mesh.dispose();
+      entry.material.dispose();
+    }
+    this.artworkEntries.length = 0;
   }
 
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    if (this.rafId !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(this.rafId);
+      this.rafId = null;
+    }
     this.clearArtworkMeshes();
     for (const m of this.overlayMeshes) m.dispose();
-    for (const mat of this.overlayMaterials) mat.dispose();
-    for (const tex of this.textures.values()) tex.dispose();
-    this.textures.clear();
+    this.wireframeOverlayMat.dispose();
+    this.vertexOverlayMat.dispose();
+    this.clearTextures();
     this.presentQuad.dispose();
     this.presentMaterial.dispose();
     this.linearTarget.dispose();

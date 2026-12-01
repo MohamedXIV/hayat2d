@@ -1,794 +1,872 @@
 'use client';
 
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  FlipHorizontal2,
+  Crosshair,
   Grid2x2,
-  Layers,
-  Moon,
-  RotateCcw,
-  Sun,
+  Maximize2,
+  Square,
 } from 'lucide-react';
 import {
+  COMMAND_SCHEMA_VERSION,
+  HayatCommandError,
   HayatEngine,
   WASM_ARTIFACT_META,
+  createCommandId,
+  type CommandEnvelope,
+  type CommandPayload,
   type DrawListSnapshot,
   type FixtureName,
+  type HistoryStateSnapshot,
+  type ParameterSnapshot,
+  type SceneNodeSummary,
 } from '@hayat2d/sdk';
 import {
   BabylonDrawListRenderer,
   type RendererDiagnostics,
   type ViewportBackdrop,
 } from '@hayat2d/renderer-babylon';
-
-interface TransformState {
-  tx: number;
-  ty: number;
-  rotationDeg: number;
-  sx: number;
-  sy: number;
-  opacity: number;
-}
-
-interface OverlayPreset {
-  id: string;
-  label: string;
-  wireframe: string;
-  vertex: string;
-}
-
-const FIXTURE_TABS: { id: FixtureName; label: string }[] = [
-  { id: 'asymmetric-quad', label: 'Asymmetric Quad' },
-  { id: 'mirrored-quad', label: 'Mirrored Quad' },
-  { id: 'alpha-red-over-blue', label: 'Alpha Source-Over' },
-  { id: 'linear-white-over-black', label: 'Linear Blend' },
-  { id: 'transparent-edge', label: 'Transparent Edge' },
-];
-
-const BACKDROP_OPTIONS: { id: ViewportBackdrop; label: string }[] = [
-  { id: 'checker-dark', label: 'Checker Dark' },
-  { id: 'checker-light', label: 'Checker Light' },
-  { id: 'dark-neutral', label: 'Neutral Dark' },
-  { id: 'light-neutral', label: 'Neutral Light' },
-  { id: 'transparent', label: 'Transparent' },
-];
-
-const OVERLAY_PRESETS: OverlayPreset[] = [
-  { id: 'lagoon', label: 'Lagoon / Sunlight', wireframe: '#38D9D2', vertex: '#FFD166' },
-  { id: 'orchid', label: 'Orchid / Lagoon', wireframe: '#9B72F2', vertex: '#38D9D2' },
-  { id: 'coral', label: 'Coral / Azure', wireframe: '#FF6B78', vertex: '#4A9DFF' },
-  { id: 'ink', label: 'Ink / Crimson', wireframe: '#16213D', vertex: '#C82D44' },
-];
-
-function defaultTransformForFixture(fixture: FixtureName): TransformState {
-  if (fixture === 'mirrored-quad') {
-    return { tx: 0, ty: 0, rotationDeg: 0, sx: -1, sy: 1, opacity: 1 };
-  }
-  if (fixture === 'alpha-red-over-blue' || fixture === 'linear-white-over-black') {
-    return { tx: 0, ty: 0, rotationDeg: 0, sx: 1, sy: 1, opacity: 0.5 };
-  }
-  if (fixture === 'half-alpha-red-transparent') {
-    return { tx: 0, ty: 0, rotationDeg: 0, sx: 1, sy: 1, opacity: 0.5 };
-  }
-  return { tx: 0, ty: 0, rotationDeg: 0, sx: 1, sy: 1, opacity: 1 };
-}
-
-interface HayatConformanceBridge {
-  loadFixture: (fixture: FixtureName) => Promise<void>;
-  setBackdrop: (backdrop: ViewportBackdrop) => void;
-  setOverlaysVisible: (wireframe: boolean, vertices: boolean) => void;
-  getDrawList: () => DrawListSnapshot | null;
-  getDiagnostics: () => RendererDiagnostics | null;
-  sampleWorldPresentationPixel: (
-    worldX: number,
-    worldY: number
-  ) => [number, number, number, number];
-  sampleWorldLinearTargetPixel: (
-    worldX: number,
-    worldY: number
-  ) => {
-    linearPremul: [number, number, number, number];
-    straightSrgbExport: [number, number, number, number];
-  };
-}
+import { StudioTopBar } from './StudioTopBar';
+import { ToolRail } from './ToolRail';
+import { PartsHierarchyPanel } from './PartsHierarchyPanel';
+import { ParametersDockPanel } from './ParametersDockPanel';
+import { RightDockPanel } from './RightDockPanel';
+import { StatusBar } from './StatusBar';
+import type {
+  ActiveTool,
+  McpSessionClientState,
+  RejectedCommandNotice,
+  RightDockTab,
+} from './dccTypes';
 
 declare global {
   interface Window {
-    __HAYAT_STUDIO__?: HayatConformanceBridge;
+    __HAYAT_STUDIO__?: {
+      getDiagnostics: () => RendererDiagnostics | null;
+      getDrawList: () => DrawListSnapshot | null;
+      getParameters: () => ParameterSnapshot[];
+      getHistory: () => HistoryStateSnapshot | null;
+      getDocumentRevision: () => number;
+      getWasmMeta: () => typeof WASM_ARTIFACT_META;
+      getMcpSession: () => { sessionId: string; token: string; bridgeUrl: string } | null;
+      setFixture: (name: FixtureName) => Promise<void>;
+      setBackdrop: (backdrop: ViewportBackdrop) => void;
+      worldToCanvasPixel: (x: number, y: number) => { x: number; y: number } | null;
+      readPresentationPixel: (x: number, y: number) => [number, number, number, number] | null;
+      readLinearTargetPixel: (
+        x: number,
+        y: number
+      ) => {
+        linearPremul: [number, number, number, number];
+        straightSrgbExport: [number, number, number, number];
+      } | null;
+    };
   }
 }
 
-export const StudioWorkspace: React.FC = () => {
+const DEFAULT_HALF_HEIGHT = 1.65;
+
+export function StudioWorkspace() {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const engineRef = useRef<HayatEngine | null>(null);
   const rendererRef = useRef<BabylonDrawListRenderer | null>(null);
+  const engineRef = useRef<HayatEngine | null>(null);
+  const mcpSessionRef = useRef<McpSessionClientState | null>(null);
+  const eventSourceRef = useRef<EventSource | null>(null);
+  const panDragRef = useRef<{ active: boolean; lastX: number; lastY: number }>({
+    active: false,
+    lastX: 0,
+    lastY: 0,
+  });
+  const spacePressedRef = useRef(false);
 
   const [theme, setTheme] = useState<'dark' | 'light'>('dark');
-  const [fixture, setFixture] = useState<FixtureName>('asymmetric-quad');
-  const [drawList, setDrawList] = useState<DrawListSnapshot | null>(null);
-  const [selectedNodeId, setSelectedNodeId] = useState<number>(1);
-  const [transform, setTransform] = useState<TransformState>(
-    defaultTransformForFixture('asymmetric-quad')
-  );
-  const [diagnostics, setDiagnostics] = useState<RendererDiagnostics | null>(null);
-  const [errorMessage, setErrorMessage] = useState<string | null>(null);
-  const [isReady, setIsReady] = useState(false);
+  const [fixture, setFixture] = useState<FixtureName>('deformable-3x3-bend');
+  const [activeTool, setActiveTool] = useState<ActiveTool>('deform');
+  const [rightTab, setRightTab] = useState<RightDockTab>('inspector');
 
-  const [backdrop, setBackdrop] = useState<ViewportBackdrop>('checker-dark');
-  const [showWireframe, setShowWireframe] = useState<boolean>(true);
-  const [showVertices, setShowVertices] = useState<boolean>(true);
-  const [overlayPresetId, setOverlayPresetId] = useState<string>('lagoon');
-  const [overlayOpacity, setOverlayOpacity] = useState<number>(85);
+  const [projectId, setProjectId] = useState('hayat-local-demo');
+  const [documentRevision, setDocumentRevision] = useState(1);
+  const [nodes, setNodes] = useState<SceneNodeSummary[]>([]);
+  const [selectedNodeId, setSelectedNodeId] = useState<number | null>(1);
+  const [hiddenNodeIds, setHiddenNodeIds] = useState<Set<number>>(() => new Set());
+  const [parameters, setParameters] = useState<ParameterSnapshot[]>([]);
+  const [selectedParamId, setSelectedParamId] = useState<number | null>(1);
+  const [history, setHistory] = useState<HistoryStateSnapshot | null>(null);
+  const [drawList, setDrawList] = useState<DrawListSnapshot | null>(null);
+
+  const [showWireframe, setShowWireframe] = useState(true);
+  const [showVertices, setShowVertices] = useState(true);
+  const [useCheckerboard, setUseCheckerboard] = useState(true);
+  const [zoomPercent, setZoomPercent] = useState(100);
+  const [initError, setInitError] = useState<string | null>(null);
+
+  const [mcpSession, setMcpSession] = useState<McpSessionClientState | null>(null);
+  const [mcpBusy, setMcpBusy] = useState(false);
+  const [rejectedNotice, setRejectedNotice] = useState<RejectedCommandNotice | null>(null);
+  const noticeSeqRef = useRef(1);
 
   useEffect(() => {
+    mcpSessionRef.current = mcpSession;
+  }, [mcpSession]);
+
+  // Apply Living Coral Light/Dark theme class and sync viewport backdrop
+  useEffect(() => {
     const root = document.documentElement;
-    if (theme === 'dark') {
-      root.classList.add('dark');
-    } else {
-      root.classList.remove('dark');
-    }
+    root.classList.remove('dark', 'light');
+    root.classList.add(theme);
+    root.setAttribute('data-theme', theme);
   }, [theme]);
 
-  const syncRendererFromEngine = useCallback((engine: HayatEngine) => {
+  useEffect(() => {
     const renderer = rendererRef.current;
     if (!renderer) return;
-    const dl = engine.getDrawList();
-    const seenTextures = new Set<number>();
-    for (const item of dl.items) {
-      if (!seenTextures.has(item.textureId)) {
-        seenTextures.add(item.textureId);
-        renderer.uploadTexture(engine.getTexture(item.textureId));
+    const backdrop: ViewportBackdrop = useCheckerboard
+      ? theme === 'dark'
+        ? 'checker-dark'
+        : 'checker-light'
+      : theme === 'dark'
+        ? 'dark-neutral'
+        : 'light-neutral';
+    renderer.setBackdrop(backdrop);
+  }, [theme, useCheckerboard]);
+
+  useEffect(() => {
+    const renderer = rendererRef.current;
+    if (!renderer) return;
+    renderer.setOverlayOptions({
+      showWireframe,
+      showVertices,
+      opacity: 0.85,
+      wireframeColorHex: theme === 'dark' ? '#38D9D2' : '#0B7F77',
+      vertexColorHex: theme === 'dark' ? '#FFD166' : '#D4334A',
+    });
+  }, [showWireframe, showVertices, theme]);
+
+  const syncBridgeSnapshot = useCallback(
+    async (ack?: {
+      requestId: string;
+      outcome: { ok: boolean; result?: unknown; rejection?: unknown };
+    }) => {
+      const session = mcpSessionRef.current;
+      const engine = engineRef.current;
+      if (!session || !engine || engine.isDisposed()) return;
+      try {
+        await fetch('/api/mcp-bridge/state', {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'x-session-id': session.sessionId,
+            'x-studio-secret': session.studioSecret,
+          },
+          body: JSON.stringify({
+            snapshot: engine.inspectScene(),
+            ack,
+          }),
+        });
+      } catch {
+        // Ignore transient sync failures when session is tearing down
       }
-    }
-    renderer.applyDrawList(dl);
-    setDrawList(dl);
-  }, []);
+    },
+    []
+  );
+
+  const syncFromEngine = useCallback(
+    (forceTextureUpload = false, hiddenOverride?: ReadonlySet<number>) => {
+      const engine = engineRef.current;
+      const renderer = rendererRef.current;
+      if (!engine || !renderer || engine.isDisposed()) return;
+
+      const dl = engine.getDrawList();
+      const hidden = hiddenOverride ?? hiddenNodeIds;
+      const visibleDrawList: DrawListSnapshot = {
+        conventions: dl.conventions,
+        items: dl.items.filter((item) => !hidden.has(item.nodeId)),
+      };
+
+      const uploadedIds = new Set<number>();
+      for (const item of visibleDrawList.items) {
+        if (!uploadedIds.has(item.textureId)) {
+          if (forceTextureUpload || !renderer.hasTexture(item.textureId)) {
+            renderer.uploadTexture(engine.getTexture(item.textureId));
+          }
+          uploadedIds.add(item.textureId);
+        }
+      }
+
+      renderer.applyDrawList(visibleDrawList);
+
+      const nextNodes = engine.getSceneNodes();
+      const nextParams = engine.getParameters();
+      const nextHistory = engine.getHistory();
+
+      setProjectId(engine.getProjectId());
+      setDocumentRevision(engine.getDocumentRevision());
+      setNodes(nextNodes);
+      setParameters(nextParams);
+      setHistory(nextHistory);
+      setDrawList(dl);
+
+      setSelectedNodeId((prev) =>
+        nextNodes.some((n) => n.nodeId === prev) ? prev : (nextNodes[0]?.nodeId ?? null)
+      );
+      setSelectedParamId((prev) =>
+        nextParams.some((p) => p.paramId === prev) ? prev : (nextParams[0]?.paramId ?? null)
+      );
+    },
+    [hiddenNodeIds]
+  );
 
   const loadFixture = useCallback(
     async (nextFixture: FixtureName) => {
-      setErrorMessage(null);
       try {
-        const nextEngine = await HayatEngine.createFixture(
-          nextFixture,
-          '/wasm/hayat_wasm_bg.wasm'
-        );
-        const prev = engineRef.current;
+        setInitError(null);
+        const nextEngine = await HayatEngine.createFixture(nextFixture);
+        const prevEngine = engineRef.current;
         engineRef.current = nextEngine;
-        if (prev) prev.dispose();
+        if (prevEngine) prevEngine.dispose();
 
-        const dl = nextEngine.getDrawList();
-        const activeItem = dl.items[dl.items.length - 1];
+        const nextHidden = new Set<number>();
+        setHiddenNodeIds(nextHidden);
         setFixture(nextFixture);
-        setSelectedNodeId(activeItem?.nodeId ?? 1);
-        setTransform(defaultTransformForFixture(nextFixture));
-        syncRendererFromEngine(nextEngine);
-        setIsReady(true);
+        setRejectedNotice(null);
+
+        if (rendererRef.current) {
+          rendererRef.current.clearTextures();
+          rendererRef.current.resetView(DEFAULT_HALF_HEIGHT);
+          setZoomPercent(100);
+        }
+
+        syncFromEngine(true, nextHidden);
+        void syncBridgeSnapshot();
       } catch (err) {
-        setErrorMessage(err instanceof Error ? err.message : String(err));
+        setInitError(err instanceof Error ? err.message : String(err));
       }
     },
-    [syncRendererFromEngine]
+    [syncFromEngine, syncBridgeSnapshot]
   );
 
-  // Mount Babylon WebGL2 renderer and initial Rust/WASM fixture once
+  const executeHumanCommand = useCallback(
+    (payload: CommandPayload) => {
+      const engine = engineRef.current;
+      if (!engine || engine.isDisposed()) return;
+      try {
+        engine.applyCommand({
+          version: COMMAND_SCHEMA_VERSION,
+          command_id: createCommandId('human'),
+          project_id: engine.getProjectId(),
+          base_revision: engine.getDocumentRevision(),
+          actor: { kind: 'human', label: 'Human' },
+          payload,
+        });
+        setRejectedNotice(null);
+        syncFromEngine(false);
+        void syncBridgeSnapshot();
+      } catch (err) {
+        if (err instanceof HayatCommandError) {
+          setRejectedNotice({
+            id: noticeSeqRef.current++,
+            source: 'human',
+            rejection: err.rejection,
+            timestamp: new Date().toISOString(),
+          });
+        }
+      }
+    },
+    [syncFromEngine, syncBridgeSnapshot]
+  );
+
+  // Execute incoming authorized MCP command via the EXACT SAME Rust/WASM engine path
+  const executeRelayedMcpCommand = useCallback(
+    async (requestId: string, envelope: CommandEnvelope) => {
+      const engine = engineRef.current;
+      if (!engine || engine.isDisposed()) return;
+      try {
+        const result = engine.applyCommand({
+          ...envelope,
+          actor: {
+            kind: 'mcp_agent',
+            label: envelope.actor.label || 'MCP Agent',
+          },
+        });
+        setRejectedNotice(null);
+        syncFromEngine(false);
+        await syncBridgeSnapshot({
+          requestId,
+          outcome: { ok: true, result },
+        });
+      } catch (err) {
+        const rejection =
+          err instanceof HayatCommandError
+            ? err.rejection
+            : {
+                code: 'validation_error' as const,
+                message: err instanceof Error ? err.message : String(err),
+                expectedRevision: null,
+                actualRevision: null,
+              };
+        setRejectedNotice({
+          id: noticeSeqRef.current++,
+          source: 'mcp_agent',
+          rejection,
+          timestamp: new Date().toISOString(),
+        });
+        await syncBridgeSnapshot({
+          requestId,
+          outcome: { ok: false, rejection },
+        });
+      }
+    },
+    [syncFromEngine, syncBridgeSnapshot]
+  );
+
+  // Mount Babylon.js WebGL2 renderer once and load initial fixture
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
 
     const renderer = new BabylonDrawListRenderer(canvas);
     rendererRef.current = renderer;
-    renderer.resize();
-    setDiagnostics(renderer.getDiagnostics());
 
-    const handleResize = () => renderer.resize();
-    const resizeObserver = new ResizeObserver(handleResize);
+    const resizeObserver = new ResizeObserver(() => {
+      renderer.resize();
+    });
     resizeObserver.observe(canvas);
-    window.addEventListener('resize', handleResize);
 
-    void loadFixture('asymmetric-quad');
-
-    window.__HAYAT_STUDIO__ = {
-      loadFixture: async (name: FixtureName) => {
-        await loadFixture(name);
-      },
-      setBackdrop: (b: ViewportBackdrop) => {
-        setBackdrop(b);
-        rendererRef.current?.setBackdrop(b);
-      },
-      setOverlaysVisible: (wireframe: boolean, vertices: boolean) => {
-        setShowWireframe(wireframe);
-        setShowVertices(vertices);
-        rendererRef.current?.setOverlayOptions({
-          showWireframe: wireframe,
-          showVertices: vertices,
-        });
-      },
-      getDrawList: () => engineRef.current?.getDrawList() ?? null,
-      getDiagnostics: () => rendererRef.current?.getDiagnostics() ?? null,
-      sampleWorldPresentationPixel: (wx: number, wy: number) => {
-        const r = rendererRef.current;
-        if (!r) throw new Error('Renderer not initialized');
-        const pt = r.worldToCanvasPixel(wx, wy);
-        return r.readPresentationPixel(pt.x, pt.y);
-      },
-      sampleWorldLinearTargetPixel: (wx: number, wy: number) => {
-        const r = rendererRef.current;
-        if (!r) throw new Error('Renderer not initialized');
-        const pt = r.worldToCanvasPixel(wx, wy);
-        return r.readLinearTargetPixel(pt.x, pt.y);
-      },
-    };
+    void loadFixture('deformable-3x3-bend');
 
     return () => {
-      delete window.__HAYAT_STUDIO__;
-      window.removeEventListener('resize', handleResize);
       resizeObserver.disconnect();
-      engineRef.current?.dispose();
-      engineRef.current = null;
+      if (eventSourceRef.current) {
+        eventSourceRef.current.close();
+        eventSourceRef.current = null;
+      }
+      if (engineRef.current) {
+        engineRef.current.dispose();
+        engineRef.current = null;
+      }
       renderer.dispose();
       rendererRef.current = null;
     };
+    // Mount WebGL2 renderer strictly once
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Expose read-only inspection hooks for deterministic verification
+  useEffect(() => {
+    window.__HAYAT_STUDIO__ = {
+      getDiagnostics: () => rendererRef.current?.getDiagnostics() ?? null,
+      getDrawList: () => engineRef.current?.getDrawList() ?? null,
+      getParameters: () => engineRef.current?.getParameters() ?? [],
+      getHistory: () => engineRef.current?.getHistory() ?? null,
+      getDocumentRevision: () => engineRef.current?.getDocumentRevision() ?? 0,
+      getWasmMeta: () => WASM_ARTIFACT_META,
+      getMcpSession: () =>
+        mcpSessionRef.current
+          ? {
+              sessionId: mcpSessionRef.current.sessionId,
+              token: mcpSessionRef.current.token,
+              bridgeUrl: mcpSessionRef.current.bridgeUrl,
+            }
+          : null,
+      setFixture: loadFixture,
+      setBackdrop: (backdrop: ViewportBackdrop) => {
+        rendererRef.current?.setBackdrop(backdrop);
+      },
+      worldToCanvasPixel: (x: number, y: number) =>
+        rendererRef.current?.worldToCanvasPixel(x, y) ?? null,
+      readPresentationPixel: (x: number, y: number) =>
+        rendererRef.current?.readPresentationPixel(x, y) ?? null,
+      readLinearTargetPixel: (x: number, y: number) =>
+        rendererRef.current?.readLinearTargetPixel(x, y) ?? null,
+    };
+    return () => {
+      delete window.__HAYAT_STUDIO__;
+    };
   }, [loadFixture]);
 
-  // Sync backdrop & overlay state to Babylon renderer
+  // Global DCC keyboard shortcuts (Undo, Redo, Tools, Fit, Space-Pan)
   useEffect(() => {
-    rendererRef.current?.setBackdrop(backdrop);
-  }, [backdrop]);
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const isEditable =
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable);
 
-  useEffect(() => {
-    const preset =
-      OVERLAY_PRESETS.find((p) => p.id === overlayPresetId) ?? OVERLAY_PRESETS[0];
-    rendererRef.current?.setOverlayOptions({
-      showWireframe,
-      showVertices,
-      opacity: overlayOpacity / 100,
-      wireframeColorHex: preset.wireframe,
-      vertexColorHex: preset.vertex,
-    });
-  }, [showWireframe, showVertices, overlayPresetId, overlayOpacity]);
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'z') {
+        if (!isEditable) {
+          e.preventDefault();
+          if (e.shiftKey) {
+            executeHumanCommand({ type: 'redo' });
+          } else {
+            executeHumanCommand({ type: 'undo' });
+          }
+        }
+        return;
+      }
 
-  const applyTransformUpdate = useCallback(
-    (next: TransformState) => {
-      setTransform(next);
+      if (isEditable) return;
+
+      if (e.code === 'Space') {
+        spacePressedRef.current = true;
+        return;
+      }
+
+      const key = e.key.toLowerCase();
+      if (key === 'v') setActiveTool('select');
+      else if (key === 'p') setActiveTool('deform');
+      else if (key === 'h') setActiveTool('pan');
+      else if (key === 'm') setShowWireframe((v) => !v);
+      else if (key === 'k') setShowVertices((v) => !v);
+      else if (key === 'f') {
+        rendererRef.current?.resetView(DEFAULT_HALF_HEIGHT);
+        setZoomPercent(100);
+      }
+    };
+
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (e.code === 'Space') {
+        spacePressedRef.current = false;
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('keyup', onKeyUp);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keyup', onKeyUp);
+    };
+  }, [executeHumanCommand]);
+
+  // Parameter preview handlers (transient, never increment revision)
+  const handlePreviewChange = useCallback(
+    (paramId: number, value: number) => {
       const engine = engineRef.current;
       if (!engine || engine.isDisposed()) return;
-      try {
-        setErrorMessage(null);
-        engine.setNodeTransform(selectedNodeId, {
-          translation: [next.tx, next.ty],
-          rotation: (next.rotationDeg * Math.PI) / 180,
-          scale: [next.sx, next.sy],
-        });
-        engine.setNodeOpacity(selectedNodeId, next.opacity);
-        syncRendererFromEngine(engine);
-      } catch (err) {
-        setErrorMessage(err instanceof Error ? err.message : String(err));
-      }
+      engine.setParameterPreview(paramId, value);
+      syncFromEngine(false);
     },
-    [selectedNodeId, syncRendererFromEngine]
+    [syncFromEngine]
   );
 
-  const handleReset = useCallback(() => {
-    applyTransformUpdate(defaultTransformForFixture(fixture));
-  }, [applyTransformUpdate, fixture]);
+  const handleDiscardPreview = useCallback(
+    (paramId: number) => {
+      const engine = engineRef.current;
+      if (!engine || engine.isDisposed()) return;
+      engine.discardParameterPreview(paramId);
+      syncFromEngine(false);
+    },
+    [syncFromEngine]
+  );
 
-  const activeItem =
-    drawList?.items.find((item) => item.nodeId === selectedNodeId) ??
-    drawList?.items[0] ??
-    null;
+  // Canonical persisted edits via Rust shared command engine
+  const handleCommitDefault = useCallback(
+    (paramId: number) => {
+      executeHumanCommand({ type: 'commit_parameter_default', param_id: paramId });
+    },
+    [executeHumanCommand]
+  );
+
+  const handleCommitKeyform = useCallback(
+    (paramId: number) => {
+      executeHumanCommand({ type: 'commit_parameter_keyform', param_id: paramId });
+    },
+    [executeHumanCommand]
+  );
+
+  const handleApplyNodeTransform = useCallback(
+    (nodeId: number, tx: number, ty: number) => {
+      const node = nodes.find((n) => n.nodeId === nodeId);
+      executeHumanCommand({
+        type: 'set_node_transform',
+        node_id: nodeId,
+        transform: {
+          translation: [tx, ty],
+          rotation: node?.transform.rotation ?? 0,
+          scale: node?.transform.scale ?? [1, 1],
+        },
+      });
+    },
+    [nodes, executeHumanCommand]
+  );
+
+  const handleToggleNodeVisibility = useCallback(
+    (nodeId: number) => {
+      setHiddenNodeIds((prev) => {
+        const next = new Set(prev);
+        if (next.has(nodeId)) next.delete(nodeId);
+        else next.add(nodeId);
+        syncFromEngine(false, next);
+        return next;
+      });
+    },
+    [syncFromEngine]
+  );
+
+  // Local MCP Bridge Session Start & Disconnect
+  const handleStartMcpSession = useCallback(async () => {
+    const engine = engineRef.current;
+    if (!engine || engine.isDisposed() || mcpBusy) return;
+    setMcpBusy(true);
+    try {
+      const res = await fetch('/api/mcp-bridge/session', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ snapshot: engine.inspectScene() }),
+      });
+      const data = (await res.json()) as {
+        ok: boolean;
+        sessionId: string;
+        token: string;
+        studioSecret: string;
+        bridgeUrl: string;
+        createdAt: string;
+      };
+      if (!res.ok || !data.ok) {
+        throw new Error('Failed to start local MCP bridge session');
+      }
+
+      const nextSession: McpSessionClientState = {
+        sessionId: data.sessionId,
+        token: data.token,
+        studioSecret: data.studioSecret,
+        bridgeUrl: data.bridgeUrl,
+        createdAt: data.createdAt,
+        streamStatus: 'connecting',
+      };
+      mcpSessionRef.current = nextSession;
+      setMcpSession(nextSession);
+      setRightTab('history');
+
+      if (eventSourceRef.current) {
+        eventSourceRef.current.close();
+      }
+
+      const sseUrl = `/api/mcp-bridge/events?sessionId=${encodeURIComponent(
+        data.sessionId
+      )}&studioSecret=${encodeURIComponent(data.studioSecret)}`;
+      const es = new EventSource(sseUrl);
+      eventSourceRef.current = es;
+
+      es.addEventListener('connected', () => {
+        setMcpSession((prev) => (prev ? { ...prev, streamStatus: 'connected' } : null));
+      });
+
+      es.addEventListener('command', (evt) => {
+        try {
+          const payload = JSON.parse((evt as MessageEvent).data) as {
+            requestId: string;
+            envelope: CommandEnvelope;
+          };
+          void executeRelayedMcpCommand(payload.requestId, payload.envelope);
+        } catch {
+          // ignore malformed SSE packet
+        }
+      });
+
+      es.addEventListener('disconnected', () => {
+        es.close();
+        eventSourceRef.current = null;
+        mcpSessionRef.current = null;
+        setMcpSession(null);
+      });
+    } catch (err) {
+      setRejectedNotice({
+        id: noticeSeqRef.current++,
+        source: 'mcp_agent',
+        rejection: {
+          code: 'validation_error',
+          message: err instanceof Error ? err.message : 'Unable to start MCP session',
+          expectedRevision: null,
+          actualRevision: null,
+        },
+        timestamp: new Date().toISOString(),
+      });
+    } finally {
+      setMcpBusy(false);
+    }
+  }, [mcpBusy, executeRelayedMcpCommand]);
+
+  const handleDisconnectMcpSession = useCallback(async () => {
+    const session = mcpSessionRef.current;
+    if (!session || mcpBusy) return;
+    setMcpBusy(true);
+    try {
+      if (eventSourceRef.current) {
+        eventSourceRef.current.close();
+        eventSourceRef.current = null;
+      }
+      await fetch(
+        `/api/mcp-bridge/session?sessionId=${encodeURIComponent(session.sessionId)}`,
+        {
+          method: 'DELETE',
+          headers: { 'x-studio-secret': session.studioSecret },
+        }
+      );
+    } finally {
+      mcpSessionRef.current = null;
+      setMcpSession(null);
+      setMcpBusy(false);
+    }
+  }, [mcpBusy]);
+
+  // Viewport Pan & Wheel Zoom
+  const handleResetView = useCallback(() => {
+    rendererRef.current?.resetView(DEFAULT_HALF_HEIGHT);
+    setZoomPercent(100);
+  }, []);
+
+  const handleCanvasWheel = useCallback((e: React.WheelEvent<HTMLCanvasElement>) => {
+    const renderer = rendererRef.current;
+    if (!renderer) return;
+    const factor = e.deltaY > 0 ? 1.12 : 0.89;
+    const nextHalfHeight = Math.max(0.35, Math.min(8.0, renderer.getViewHalfHeight() * factor));
+    renderer.setViewHalfHeight(nextHalfHeight);
+    setZoomPercent(Math.round((DEFAULT_HALF_HEIGHT / nextHalfHeight) * 100));
+  }, []);
+
+  const handleCanvasPointerDown = useCallback(
+    (e: React.PointerEvent<HTMLCanvasElement>) => {
+      if (activeTool === 'pan' || e.button === 1 || spacePressedRef.current) {
+        panDragRef.current = { active: true, lastX: e.clientX, lastY: e.clientY };
+        e.currentTarget.setPointerCapture(e.pointerId);
+      }
+    },
+    [activeTool]
+  );
+
+  const handleCanvasPointerMove = useCallback((e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (!panDragRef.current.active) return;
+    const dx = e.clientX - panDragRef.current.lastX;
+    const dy = e.clientY - panDragRef.current.lastY;
+    panDragRef.current.lastX = e.clientX;
+    panDragRef.current.lastY = e.clientY;
+    rendererRef.current?.panByScreenDelta(dx, dy);
+  }, []);
+
+  const handleCanvasPointerUp = useCallback((e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (panDragRef.current.active) {
+      panDragRef.current.active = false;
+      try {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      } catch {
+        // ignore if not captured
+      }
+    }
+  }, []);
+
+  const selectedNode = useMemo(
+    () => nodes.find((n) => n.nodeId === selectedNodeId) ?? nodes[0] ?? null,
+    [nodes, selectedNodeId]
+  );
+
+  const selectedDrawItem = useMemo(
+    () =>
+      drawList?.items.find((i) => i.nodeId === selectedNode?.nodeId) ??
+      drawList?.items[0] ??
+      null,
+    [drawList, selectedNode]
+  );
+
+  const selectedParameter = useMemo(
+    () => parameters.find((p) => p.paramId === selectedParamId) ?? parameters[0] ?? null,
+    [parameters, selectedParamId]
+  );
 
   return (
     <div
-      data-studio-ready={isReady ? 'true' : 'false'}
-      className="flex h-screen flex-col overflow-hidden bg-[var(--bg-canvas)] text-[var(--fg-primary)]"
+      className="flex h-screen w-screen flex-col overflow-hidden"
+      style={{ backgroundColor: 'var(--dcc-bar)' }}
+      data-testid="hayat-studio-shell"
     >
-      {/* Top Studio Bar: strict 3-zone contract */}
-      <header className="flex h-12 shrink-0 items-center justify-between gap-8 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-4">
-        {/* Zone 1: Single wordmark */}
-        <span className="font-display text-base font-extrabold tracking-tight text-[var(--fg-primary)] whitespace-nowrap shrink-0">
-          Hayat<span className="text-[var(--accent-primary)]">2D</span>
-        </span>
+      {/* Top 40px DCC Command Bar */}
+      <StudioTopBar
+        fixture={fixture}
+        onSelectFixture={(next) => void loadFixture(next)}
+        documentRevision={documentRevision}
+        history={history}
+        onUndo={() => executeHumanCommand({ type: 'undo' })}
+        onRedo={() => executeHumanCommand({ type: 'redo' })}
+        zoomPercent={zoomPercent}
+        onResetView={handleResetView}
+        mcpSession={mcpSession}
+        onOpenMcpPanel={() => setRightTab('history')}
+        theme={theme}
+        onToggleTheme={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
+      />
 
-        {/* Zone 2: Fixture selector tabs */}
-        <nav
-          aria-label="Slice 01 conformance fixtures"
-          className="flex items-center gap-1 overflow-x-auto"
-        >
-          {FIXTURE_TABS.map((tab) => {
-            const active = fixture === tab.id;
-            return (
-              <button
-                key={tab.id}
-                type="button"
-                onClick={() => void loadFixture(tab.id)}
-                aria-current={active ? 'page' : undefined}
-                className={`rounded-md px-3 py-1.5 text-xs font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
-                  active
-                    ? 'bg-[var(--bg-surface-muted)] text-[var(--fg-primary)] font-semibold'
-                    : 'text-[var(--fg-muted)] hover:text-[var(--fg-primary)]'
-                }`}
-              >
-                {tab.label}
-              </button>
-            );
-          })}
-        </nav>
-
-        {/* Zone 3: 1 primary action */}
-        <button
-          type="button"
-          onClick={handleReset}
-          className="inline-flex items-center gap-1.5 rounded-md bg-[var(--accent-primary)] px-3.5 py-1.5 text-xs font-semibold text-[var(--accent-primary-fg)] transition-colors hover:bg-[var(--accent-primary-hover)] whitespace-nowrap shrink-0 cursor-pointer"
-        >
-          <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
-          Reset Pose
-        </button>
-      </header>
-
-      {/* Main 3-Pane Studio Workspace */}
+      {/* Main Docked Workspace Grid: Rail + Left Dock + Center Viewport + Right Dock */}
       <div className="flex min-h-0 flex-1 overflow-hidden">
-        {/* Left Panel: Scene Hierarchy & Draw List */}
+        <ToolRail
+          activeTool={activeTool}
+          onSelectTool={setActiveTool}
+          showWireframe={showWireframe}
+          onToggleWireframe={() => setShowWireframe((v) => !v)}
+          showVertices={showVertices}
+          onToggleVertices={() => setShowVertices((v) => !v)}
+          onResetView={handleResetView}
+        />
+
+        {/* Left 272px Dock: Parts Hierarchy (top) + Live2D-style Parameters (bottom) */}
         <aside
-          aria-label="Scene hierarchy and engine diagnostics"
-          className="hidden w-64 shrink-0 flex-col justify-between overflow-y-auto border-r border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3.5 lg:flex"
+          aria-label="Parts and Parameters dock"
+          className="flex w-[272px] shrink-0 flex-col border-r"
+          style={{
+            backgroundColor: 'var(--dcc-panel)',
+            borderColor: 'var(--dcc-border)',
+          }}
         >
-          <div className="space-y-5">
-            <div>
-              <div className="flex items-center justify-between text-xs font-semibold text-[var(--fg-secondary)]">
-                <span className="inline-flex items-center gap-1.5">
-                  <Layers className="h-3.5 w-3.5" aria-hidden="true" />
-                  Draw List (Back → Front)
-                </span>
-                <span className="font-mono text-[11px] text-[var(--fg-muted)] tabular-nums">
-                  {drawList?.items.length ?? 0}
-                </span>
-              </div>
-
-              <ul className="mt-2.5 space-y-1">
-                {drawList?.items.map((item) => {
-                  const selected = item.nodeId === selectedNodeId;
-                  const isMirrored = item.evaluatedSignedArea < 0;
-                  return (
-                    <li key={item.nodeId}>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setSelectedNodeId(item.nodeId);
-                          setTransform((prev) => ({
-                            ...prev,
-                            opacity: item.opacity,
-                          }));
-                        }}
-                        aria-pressed={selected}
-                        className={`w-full rounded-md border px-2.5 py-2 text-left transition-colors cursor-pointer ${
-                          selected
-                            ? 'border-[var(--accent-lagoon)] bg-[var(--bg-surface-muted)] text-[var(--fg-primary)]'
-                            : 'border-transparent hover:bg-[var(--bg-surface-muted)]/50 text-[var(--fg-secondary)]'
-                        }`}
-                      >
-                        <div className="truncate text-xs font-semibold text-[var(--fg-primary)]">
-                          {item.nodeName}
-                        </div>
-                        <div className="mt-1 flex items-center justify-between font-mono text-[11px] text-[var(--fg-muted)] tabular-nums">
-                          <span>
-                            node:{item.nodeId} · mesh:{item.meshId}
-                          </span>
-                          <span>{isMirrored ? 'Mirrored CW' : 'CCW'}</span>
-                        </div>
-                      </button>
-                    </li>
-                  );
-                })}
-              </ul>
-            </div>
-
-            {activeItem && (
-              <div className="border-t border-[var(--border-subtle)] pt-4">
-                <div className="text-xs font-semibold text-[var(--fg-secondary)]">
-                  Evaluated Mesh Metrics
-                </div>
-                <dl className="mt-2 space-y-1.5 font-mono text-[11px] tabular-nums">
-                  <div className="flex justify-between">
-                    <dt className="text-[var(--fg-muted)]">Vertices / Tris</dt>
-                    <dd className="text-[var(--fg-primary)]">
-                      {activeItem.vertexCount} / {activeItem.indexCount / 3}
-                    </dd>
-                  </div>
-                  <div className="flex justify-between">
-                    <dt className="text-[var(--fg-muted)]">Rest area</dt>
-                    <dd className="text-[var(--fg-primary)]">
-                      {activeItem.restSignedArea.toFixed(3)}
-                    </dd>
-                  </div>
-                  <div className="flex justify-between">
-                    <dt className="text-[var(--fg-muted)]">Runtime area</dt>
-                    <dd
-                      data-testid="evaluated-signed-area"
-                      className={
-                        activeItem.evaluatedSignedArea < 0
-                          ? 'text-[var(--accent-sunlight)] font-semibold'
-                          : 'text-[var(--accent-lagoon)] font-semibold'
-                      }
-                    >
-                      {activeItem.evaluatedSignedArea.toFixed(3)}
-                    </dd>
-                  </div>
-                  <div className="flex justify-between">
-                    <dt className="text-[var(--fg-muted)]">Indices</dt>
-                    <dd className="text-[var(--fg-primary)]">
-                      [{Array.from(activeItem.indices).join(',')}]
-                    </dd>
-                  </div>
-                </dl>
-              </div>
-            )}
-          </div>
-
-          {/* Rust/WASM & WebGL2 Contract Summary */}
-          <div className="mt-6 border-t border-[var(--border-subtle)] pt-3.5 text-[11px]">
-            <div className="font-semibold text-[var(--fg-secondary)]">
-              Runtime &amp; Adapter
-            </div>
-            <dl className="mt-2 space-y-1 font-mono text-[var(--fg-muted)] tabular-nums">
-              <div className="flex justify-between gap-2">
-                <dt>Core WASM</dt>
-                <dd className="truncate text-[var(--fg-primary)]" title={WASM_ARTIFACT_META.sha256}>
-                  {WASM_ARTIFACT_META.sha256.slice(0, 12)}
-                </dd>
-              </div>
-              <div className="flex justify-between gap-2">
-                <dt>WebGL</dt>
-                <dd className="text-[var(--fg-primary)]">
-                  v{diagnostics?.webGLVersion ?? 2} · {diagnostics?.fboFormat ?? '—'}
-                </dd>
-              </div>
-              <div className="flex justify-between gap-2">
-                <dt>Texture</dt>
-                <dd className="text-[var(--fg-primary)]">
-                  {diagnostics?.textureFormat ?? '—'} premul
-                </dd>
-              </div>
-              <div className="flex justify-between gap-2">
-                <dt>Device</dt>
-                <dd className="truncate text-[var(--fg-primary)]" title={diagnostics?.rendererString}>
-                  {diagnostics?.isSoftwareWebGL ? 'Software WebGL' : 'Hardware GPU'}
-                </dd>
-              </div>
-            </dl>
-          </div>
+          <PartsHierarchyPanel
+            projectId={projectId}
+            nodes={nodes}
+            selectedNodeId={selectedNode?.nodeId ?? null}
+            hiddenNodeIds={hiddenNodeIds}
+            onSelectNode={setSelectedNodeId}
+            onToggleNodeVisibility={handleToggleNodeVisibility}
+          />
+          <ParametersDockPanel
+            parameters={parameters}
+            selectedParamId={selectedParameter?.paramId ?? null}
+            onSelectParam={setSelectedParamId}
+            onPreviewChange={handlePreviewChange}
+            onDiscardPreview={handleDiscardPreview}
+            onCommitDefault={handleCommitDefault}
+            onCommitKeyform={handleCommitKeyform}
+          />
         </aside>
 
-        {/* Center Viewport: Babylon.js Orthographic Canvas */}
-        <main className="relative flex min-w-0 flex-1 flex-col bg-[var(--bg-canvas)]">
-          {errorMessage && (
+        {/* Center Expansive WebGL2 Canvas Viewport */}
+        <main
+          aria-label="Rigging viewport"
+          className="relative flex min-w-0 flex-1 items-center justify-center overflow-hidden"
+          style={{ backgroundColor: 'var(--dcc-canvas-frame)' }}
+        >
+          <canvas
+            ref={canvasRef}
+            data-testid="hayat-viewport-canvas"
+            onWheel={handleCanvasWheel}
+            onPointerDown={handleCanvasPointerDown}
+            onPointerMove={handleCanvasPointerMove}
+            onPointerUp={handleCanvasPointerUp}
+            onDoubleClick={handleResetView}
+            className="h-full w-full block touch-none"
+            style={{
+              cursor: activeTool === 'pan' ? 'grab' : 'default',
+            }}
+          />
+
+          {initError && (
             <div
               role="alert"
-              className="border-b border-[var(--semantic-destructive)] bg-[var(--bg-surface)] px-4 py-2 text-xs font-medium text-[var(--semantic-destructive)]"
+              className="absolute inset-x-6 top-4 rounded border px-3 py-2 text-xs font-medium"
+              style={{
+                backgroundColor: 'var(--dcc-panel)',
+                borderColor: 'var(--semantic-destructive)',
+                color: 'var(--semantic-destructive)',
+              }}
             >
-              Core error: {errorMessage}
+              Engine error: {initError}
             </div>
           )}
 
-          <div className="relative min-h-0 flex-1">
-            <canvas
-              ref={canvasRef}
-              data-testid="babylon-canvas"
-              className="block h-full w-full outline-none"
-            />
-          </div>
-
-          {/* Bottom Viewport Controls Bar */}
-          <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3.5 py-2">
-            <div className="flex flex-wrap items-center gap-1" role="group" aria-label="Canvas backdrop">
-              {BACKDROP_OPTIONS.map((opt) => (
-                <button
-                  key={opt.id}
-                  type="button"
-                  onClick={() => setBackdrop(opt.id)}
-                  aria-pressed={backdrop === opt.id}
-                  className={`rounded px-2.5 py-1 text-xs font-medium whitespace-nowrap transition-colors cursor-pointer ${
-                    backdrop === opt.id
-                      ? 'bg-[var(--bg-surface-muted)] text-[var(--fg-primary)] font-semibold'
-                      : 'text-[var(--fg-muted)] hover:text-[var(--fg-primary)]'
-                  }`}
-                >
-                  {opt.label}
-                </button>
-              ))}
-            </div>
-
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                onClick={() => setShowWireframe((v) => !v)}
-                aria-pressed={showWireframe}
-                className={`inline-flex items-center gap-1.5 rounded border px-2.5 py-1 text-xs font-medium whitespace-nowrap transition-colors cursor-pointer ${
-                  showWireframe
-                    ? 'border-[var(--accent-lagoon)] bg-[var(--bg-surface-muted)] text-[var(--fg-primary)]'
-                    : 'border-[var(--border-subtle)] text-[var(--fg-muted)] hover:text-[var(--fg-primary)]'
-                }`}
-              >
-                <Grid2x2 className="h-3.5 w-3.5" aria-hidden="true" />
-                Wireframe
-              </button>
-
-              <button
-                type="button"
-                onClick={() => setShowVertices((v) => !v)}
-                aria-pressed={showVertices}
-                className={`rounded border px-2.5 py-1 text-xs font-medium whitespace-nowrap transition-colors cursor-pointer ${
-                  showVertices
-                    ? 'border-[var(--accent-lagoon)] bg-[var(--bg-surface-muted)] text-[var(--fg-primary)]'
-                    : 'border-[var(--border-subtle)] text-[var(--fg-muted)] hover:text-[var(--fg-primary)]'
-                }`}
-              >
-                Vertices
-              </button>
-
-              <button
-                type="button"
-                onClick={() => {
-                  const nextTheme = theme === 'dark' ? 'light' : 'dark';
-                  setTheme(nextTheme);
-                  setBackdrop((prev) => {
-                    if (nextTheme === 'light' && prev === 'checker-dark') return 'checker-light';
-                    if (nextTheme === 'dark' && prev === 'checker-light') return 'checker-dark';
-                    return prev;
-                  });
-                }}
-                aria-label={`Switch to ${theme === 'dark' ? 'light' : 'dark'} theme`}
-                className="inline-flex items-center gap-1.5 rounded border border-[var(--border-subtle)] px-2.5 py-1 text-xs font-medium text-[var(--fg-secondary)] hover:bg-[var(--bg-surface-muted)] hover:text-[var(--fg-primary)] whitespace-nowrap cursor-pointer"
-              >
-                {theme === 'dark' ? (
-                  <>
-                    <Sun className="h-3.5 w-3.5" aria-hidden="true" />
-                    Light
-                  </>
-                ) : (
-                  <>
-                    <Moon className="h-3.5 w-3.5" aria-hidden="true" />
-                    Dark
-                  </>
-                )}
-              </button>
-            </div>
+          {/* Minimal Bottom-Right Corner Viewport Overlay Micro-Strip (unobtrusive) */}
+          <div
+            className="absolute right-2.5 bottom-2.5 flex items-center gap-1 rounded border p-0.5 backdrop-blur-sm"
+            style={{
+              backgroundColor: 'color-mix(in srgb, var(--dcc-bar) 84%, transparent)',
+              borderColor: 'var(--dcc-border)',
+            }}
+          >
+            <button
+              type="button"
+              onClick={() => setShowWireframe((v) => !v)}
+              aria-label="Toggle wireframe overlay"
+              aria-pressed={showWireframe}
+              title="Wireframe (M)"
+              className="flex h-6 items-center gap-1 rounded px-1.5 text-[11px] font-medium transition-colors"
+              style={{
+                backgroundColor: showWireframe ? 'var(--dcc-panel-hover)' : 'transparent',
+                color: showWireframe ? 'var(--accent-lagoon)' : 'var(--fg-muted)',
+              }}
+            >
+              <Grid2x2 className="h-3 w-3" aria-hidden="true" />
+              <span>Mesh</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowVertices((v) => !v)}
+              aria-label="Toggle vertex overlay"
+              aria-pressed={showVertices}
+              title="Vertices (K)"
+              className="flex h-6 items-center gap-1 rounded px-1.5 text-[11px] font-medium transition-colors"
+              style={{
+                backgroundColor: showVertices ? 'var(--dcc-panel-hover)' : 'transparent',
+                color: showVertices ? 'var(--accent-sunlight)' : 'var(--fg-muted)',
+              }}
+            >
+              <Crosshair className="h-3 w-3" aria-hidden="true" />
+              <span>Verts</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setUseCheckerboard((v) => !v)}
+              aria-label="Toggle transparency checkerboard"
+              aria-pressed={useCheckerboard}
+              title="Transparency Checkerboard"
+              className="flex h-6 items-center gap-1 rounded px-1.5 text-[11px] font-medium transition-colors"
+              style={{
+                backgroundColor: useCheckerboard ? 'var(--dcc-panel-hover)' : 'transparent',
+                color: useCheckerboard ? 'var(--fg-primary)' : 'var(--fg-muted)',
+              }}
+            >
+              <Square className="h-3 w-3" aria-hidden="true" />
+              <span>Alpha</span>
+            </button>
+            <button
+              type="button"
+              onClick={handleResetView}
+              aria-label="Fit artwork in viewport"
+              title="Fit View (F)"
+              className="flex h-6 items-center gap-1 rounded px-1.5 text-[11px] font-medium text-[var(--fg-muted)] transition-colors hover:bg-[var(--dcc-panel-hover)] hover:text-[var(--fg-primary)]"
+            >
+              <Maximize2 className="h-3 w-3" aria-hidden="true" />
+              <span>Fit</span>
+            </button>
           </div>
         </main>
 
-        {/* Right Panel: Node Transform & Overlay Inspector */}
-        <aside
-          aria-label="Node transform and overlay inspector"
-          className="hidden w-72 shrink-0 flex-col gap-5 overflow-y-auto border-l border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 md:flex"
-        >
-          <div>
-            <div className="flex items-center justify-between">
-              <h2 className="font-display text-xs font-bold text-[var(--fg-primary)]">
-                Canonical Transform (T × R × S)
-              </h2>
-              <button
-                type="button"
-                onClick={() =>
-                  applyTransformUpdate({ ...transform, sx: -transform.sx })
-                }
-                className="inline-flex items-center gap-1 rounded border border-[var(--border-subtle)] px-2 py-1 text-[11px] font-medium text-[var(--fg-secondary)] hover:bg-[var(--bg-surface-muted)] hover:text-[var(--fg-primary)] whitespace-nowrap cursor-pointer"
-              >
-                <FlipHorizontal2 className="h-3 w-3" aria-hidden="true" />
-                Mirror X
-              </button>
-            </div>
-            <p className="mt-1 text-[11px] text-[var(--fg-muted)]">
-              Evaluated in pure Rust/WASM (+X right, +Y up, CCW radians).
-            </p>
-
-            <div className="mt-3.5 space-y-3">
-              <div className="grid grid-cols-2 gap-2.5">
-                <div>
-                  <label
-                    htmlFor="tx-input"
-                    className="block text-[11px] font-medium text-[var(--fg-secondary)]"
-                  >
-                    Translate X
-                  </label>
-                  <input
-                    id="tx-input"
-                    type="number"
-                    step={0.1}
-                    value={transform.tx}
-                    onChange={(e) =>
-                      applyTransformUpdate({
-                        ...transform,
-                        tx: Number(e.target.value) || 0,
-                      })
-                    }
-                    className="mt-1 w-full rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2 py-1.5 font-mono text-xs text-[var(--fg-primary)] tabular-nums"
-                  />
-                </div>
-                <div>
-                  <label
-                    htmlFor="ty-input"
-                    className="block text-[11px] font-medium text-[var(--fg-secondary)]"
-                  >
-                    Translate Y
-                  </label>
-                  <input
-                    id="ty-input"
-                    type="number"
-                    step={0.1}
-                    value={transform.ty}
-                    onChange={(e) =>
-                      applyTransformUpdate({
-                        ...transform,
-                        ty: Number(e.target.value) || 0,
-                      })
-                    }
-                    className="mt-1 w-full rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2 py-1.5 font-mono text-xs text-[var(--fg-primary)] tabular-nums"
-                  />
-                </div>
-              </div>
-
-              <div>
-                <div className="flex justify-between text-[11px]">
-                  <label
-                    htmlFor="rot-slider"
-                    className="font-medium text-[var(--fg-secondary)]"
-                  >
-                    Rotation (CCW deg)
-                  </label>
-                  <span className="font-mono text-[var(--fg-primary)] tabular-nums">
-                    {transform.rotationDeg}°
-                  </span>
-                </div>
-                <input
-                  id="rot-slider"
-                  type="range"
-                  min={-180}
-                  max={180}
-                  step={5}
-                  value={transform.rotationDeg}
-                  onChange={(e) =>
-                    applyTransformUpdate({
-                      ...transform,
-                      rotationDeg: Number(e.target.value),
-                    })
-                  }
-                  className="mt-1.5 w-full accent-[var(--accent-primary)] cursor-pointer"
-                />
-              </div>
-
-              <div className="grid grid-cols-2 gap-2.5">
-                <div>
-                  <label
-                    htmlFor="sx-input"
-                    className="block text-[11px] font-medium text-[var(--fg-secondary)]"
-                  >
-                    Scale X
-                  </label>
-                  <input
-                    id="sx-input"
-                    type="number"
-                    step={0.1}
-                    value={transform.sx}
-                    onChange={(e) =>
-                      applyTransformUpdate({
-                        ...transform,
-                        sx: Number(e.target.value),
-                      })
-                    }
-                    className="mt-1 w-full rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2 py-1.5 font-mono text-xs text-[var(--fg-primary)] tabular-nums"
-                  />
-                </div>
-                <div>
-                  <label
-                    htmlFor="sy-input"
-                    className="block text-[11px] font-medium text-[var(--fg-secondary)]"
-                  >
-                    Scale Y
-                  </label>
-                  <input
-                    id="sy-input"
-                    type="number"
-                    step={0.1}
-                    value={transform.sy}
-                    onChange={(e) =>
-                      applyTransformUpdate({
-                        ...transform,
-                        sy: Number(e.target.value),
-                      })
-                    }
-                    className="mt-1 w-full rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2 py-1.5 font-mono text-xs text-[var(--fg-primary)] tabular-nums"
-                  />
-                </div>
-              </div>
-
-              <div>
-                <div className="flex justify-between text-[11px]">
-                  <label
-                    htmlFor="opacity-slider"
-                    className="font-medium text-[var(--fg-secondary)]"
-                  >
-                    Linear Opacity
-                  </label>
-                  <span className="font-mono text-[var(--fg-primary)] tabular-nums">
-                    {Math.round(transform.opacity * 100)}%
-                  </span>
-                </div>
-                <input
-                  id="opacity-slider"
-                  type="range"
-                  min={0}
-                  max={100}
-                  step={5}
-                  value={Math.round(transform.opacity * 100)}
-                  onChange={(e) =>
-                    applyTransformUpdate({
-                      ...transform,
-                      opacity: Number(e.target.value) / 100,
-                    })
-                  }
-                  className="mt-1.5 w-full accent-[var(--accent-primary)] cursor-pointer"
-                />
-              </div>
-            </div>
-          </div>
-
-          {/* Independent Overlay Controls */}
-          <div className="border-t border-[var(--border-subtle)] pt-4">
-            <h2 className="font-display text-xs font-bold text-[var(--fg-primary)]">
-              Mesh Overlay (Non-Destructive)
-            </h2>
-            <p className="mt-1 text-[11px] text-[var(--fg-muted)]">
-              Rendered after artwork presentation; never affects exported pixels.
-            </p>
-
-            <div className="mt-3 space-y-3">
-              <div>
-                <label
-                  htmlFor="overlay-preset-select"
-                  className="block text-[11px] font-medium text-[var(--fg-secondary)]"
-                >
-                  Overlay palette
-                </label>
-                <select
-                  id="overlay-preset-select"
-                  value={overlayPresetId}
-                  onChange={(e) => setOverlayPresetId(e.target.value)}
-                  className="mt-1 w-full rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2 py-1.5 text-xs text-[var(--fg-primary)]"
-                >
-                  {OVERLAY_PRESETS.map((preset) => (
-                    <option key={preset.id} value={preset.id}>
-                      {preset.label}
-                    </option>
-                  ))}
-                </select>
-              </div>
-
-              <div>
-                <div className="flex justify-between text-[11px]">
-                  <label
-                    htmlFor="overlay-opacity-input"
-                    className="font-medium text-[var(--fg-secondary)]"
-                  >
-                    Overlay opacity
-                  </label>
-                  <span className="font-mono text-[var(--fg-primary)] tabular-nums">
-                    {overlayOpacity}%
-                  </span>
-                </div>
-                <input
-                  id="overlay-opacity-input"
-                  type="range"
-                  min={10}
-                  max={100}
-                  step={5}
-                  value={overlayOpacity}
-                  onChange={(e) => setOverlayOpacity(Number(e.target.value))}
-                  className="mt-1.5 w-full accent-[var(--accent-primary)] cursor-pointer"
-                />
-              </div>
-            </div>
-          </div>
-        </aside>
+        {/* Right 312px Dock: Inspector + Activity/Undo & Local MCP Bridge */}
+        <RightDockPanel
+          activeTab={rightTab}
+          onTabChange={setRightTab}
+          selectedNode={selectedNode}
+          selectedDrawItem={selectedDrawItem}
+          selectedParameter={selectedParameter}
+          onApplyNodeTransform={handleApplyNodeTransform}
+          onSnapToKeyform={handlePreviewChange}
+          history={history}
+          onUndo={() => executeHumanCommand({ type: 'undo' })}
+          onRedo={() => executeHumanCommand({ type: 'redo' })}
+          mcpSession={mcpSession}
+          mcpBusy={mcpBusy}
+          onStartMcpSession={() => void handleStartMcpSession()}
+          onDisconnectMcpSession={() => void handleDisconnectMcpSession()}
+          rejectedNotice={rejectedNotice}
+          onDismissRejectedNotice={() => setRejectedNotice(null)}
+        />
       </div>
+
+      {/* Bottom 24px DCC Status Bar */}
+      <StatusBar
+        activeTool={activeTool}
+        selectedNode={selectedNode}
+        documentRevision={documentRevision}
+        history={history}
+        mcpSession={mcpSession}
+        zoomPercent={zoomPercent}
+      />
     </div>
   );
-};
+}

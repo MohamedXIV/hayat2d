@@ -18,6 +18,12 @@ function getStringFromWasm0(ptr, len) {
     return cachedTextDecoder.decode(getUint8ArrayMemory0().subarray(ptr, ptr + len));
 }
 
+function takeFromExternrefTable0(idx) {
+    const value = wasm.__wbindgen_export_0.get(idx);
+    wasm.__externref_table_dealloc(idx);
+    return value;
+}
+
 let cachedFloat32ArrayMemory0 = null;
 
 function getFloat32ArrayMemory0() {
@@ -52,25 +58,9 @@ function passArray32ToWasm0(arg, malloc) {
     return ptr;
 }
 
-function takeFromExternrefTable0(idx) {
-    const value = wasm.__wbindgen_export_0.get(idx);
-    wasm.__externref_table_dealloc(idx);
-    return value;
-}
-
 function getArrayU8FromWasm0(ptr, len) {
     ptr = ptr >>> 0;
     return getUint8ArrayMemory0().subarray(ptr / 1, ptr / 1 + len);
-}
-
-function getArrayF32FromWasm0(ptr, len) {
-    ptr = ptr >>> 0;
-    return getFloat32ArrayMemory0().subarray(ptr / 4, ptr / 4 + len);
-}
-
-function getArrayU32FromWasm0(ptr, len) {
-    ptr = ptr >>> 0;
-    return getUint32ArrayMemory0().subarray(ptr / 4, ptr / 4 + len);
 }
 
 const cachedTextEncoder = (typeof TextEncoder !== 'undefined' ? new TextEncoder('utf-8') : { encode: () => { throw Error('TextEncoder not available') } } );
@@ -127,6 +117,16 @@ function passStringToWasm0(arg, malloc, realloc) {
     return ptr;
 }
 
+function getArrayF32FromWasm0(ptr, len) {
+    ptr = ptr >>> 0;
+    return getFloat32ArrayMemory0().subarray(ptr / 4, ptr / 4 + len);
+}
+
+function getArrayU32FromWasm0(ptr, len) {
+    ptr = ptr >>> 0;
+    return getUint32ArrayMemory0().subarray(ptr / 4, ptr / 4 + len);
+}
+
 const HayatWasmEngineFinalization = (typeof FinalizationRegistry === 'undefined')
     ? { register: () => {}, unregister: () => {} }
     : new FinalizationRegistry(ptr => wasm.__wbg_hayatwasmengine_free(ptr >>> 0, 1));
@@ -151,6 +151,44 @@ export class HayatWasmEngine {
     free() {
         const ptr = this.__destroy_into_raw();
         wasm.__wbg_hayatwasmengine_free(ptr, 0);
+    }
+    /**
+     * Returns the stable project identifier owned by this document.
+     * @returns {string}
+     */
+    project_id() {
+        let deferred1_0;
+        let deferred1_1;
+        try {
+            const ret = wasm.hayatwasmengine_project_id(this.__wbg_ptr);
+            deferred1_0 = ret[0];
+            deferred1_1 = ret[1];
+            return getStringFromWasm0(ret[0], ret[1]);
+        } finally {
+            wasm.__wbindgen_free(deferred1_0, deferred1_1, 1);
+        }
+    }
+    /**
+     * Returns JSON HistoryStateSnapshot describing the bounded Undo/Redo stack.
+     * @returns {string}
+     */
+    history_json() {
+        let deferred2_0;
+        let deferred2_1;
+        try {
+            const ret = wasm.hayatwasmengine_history_json(this.__wbg_ptr);
+            var ptr1 = ret[0];
+            var len1 = ret[1];
+            if (ret[3]) {
+                ptr1 = 0; len1 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred2_0 = ptr1;
+            deferred2_1 = len1;
+            return getStringFromWasm0(ptr1, len1);
+        } finally {
+            wasm.__wbindgen_free(deferred2_0, deferred2_1, 1);
+        }
     }
     /**
      * Validates a candidate custom mesh through hayat-core without JS math duplication.
@@ -182,6 +220,28 @@ export class HayatWasmEngine {
         return ret >>> 0;
     }
     /**
+     * Returns JSON array of ParameterSnapshot entries for all 1D parameters in the document.
+     * @returns {string}
+     */
+    parameters_json() {
+        let deferred2_0;
+        let deferred2_1;
+        try {
+            const ret = wasm.hayatwasmengine_parameters_json(this.__wbg_ptr);
+            var ptr1 = ret[0];
+            var len1 = ret[1];
+            if (ret[3]) {
+                ptr1 = 0; len1 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred2_0 = ptr1;
+            deferred2_1 = len1;
+            return getStringFromWasm0(ptr1, len1);
+        } finally {
+            wasm.__wbindgen_free(deferred2_0, deferred2_1, 1);
+        }
+    }
+    /**
      * Returns JSON metadata for the canonical CoordinateConventions of the evaluated DrawList.
      * @returns {string}
      */
@@ -190,6 +250,28 @@ export class HayatWasmEngine {
         let deferred2_1;
         try {
             const ret = wasm.hayatwasmengine_conventions_json(this.__wbg_ptr);
+            var ptr1 = ret[0];
+            var len1 = ret[1];
+            if (ret[3]) {
+                ptr1 = 0; len1 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred2_0 = ptr1;
+            deferred2_1 = len1;
+            return getStringFromWasm0(ptr1, len1);
+        } finally {
+            wasm.__wbindgen_free(deferred2_0, deferred2_1, 1);
+        }
+    }
+    /**
+     * Returns JSON array of SceneNodeSummary entries for Parts Hierarchy and MCP inspection.
+     * @returns {string}
+     */
+    scene_nodes_json() {
+        let deferred2_0;
+        let deferred2_1;
+        try {
+            const ret = wasm.hayatwasmengine_scene_nodes_json(this.__wbg_ptr);
             var ptr1 = ret[0];
             var len1 = ret[1];
             if (ret[3]) {
@@ -229,6 +311,14 @@ export class HayatWasmEngine {
         return v1;
     }
     /**
+     * Returns the persisted document revision counter (unchanged by transient parameter previews).
+     * @returns {number}
+     */
+    document_revision() {
+        const ret = wasm.hayatwasmengine_document_revision(this.__wbg_ptr);
+        return ret >>> 0;
+    }
+    /**
      * Returns JSON texture dimensions and byte length for a TextureId.
      * @param {number} texture_id
      * @returns {string}
@@ -249,6 +339,32 @@ export class HayatWasmEngine {
             return getStringFromWasm0(ptr1, len1);
         } finally {
             wasm.__wbindgen_free(deferred2_0, deferred2_1, 1);
+        }
+    }
+    /**
+     * Executes a canonical versioned CommandEnvelope through hayat-core's single shared path.
+     * Always returns structured JSON `{ status: "ok", result }` or `{ status: "rejected", rejection }`.
+     * @param {string} envelope_json
+     * @returns {string}
+     */
+    apply_command_json(envelope_json) {
+        let deferred3_0;
+        let deferred3_1;
+        try {
+            const ptr0 = passStringToWasm0(envelope_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            const len0 = WASM_VECTOR_LEN;
+            const ret = wasm.hayatwasmengine_apply_command_json(this.__wbg_ptr, ptr0, len0);
+            var ptr2 = ret[0];
+            var len2 = ret[1];
+            if (ret[3]) {
+                ptr2 = 0; len2 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred3_0 = ptr2;
+            deferred3_1 = len2;
+            return getStringFromWasm0(ptr2, len2);
+        } finally {
+            wasm.__wbindgen_free(deferred3_0, deferred3_1, 1);
         }
     }
     /**
@@ -304,6 +420,31 @@ export class HayatWasmEngine {
         }
     }
     /**
+     * Sets a transient runtime preview value for a 1D parameter and re-evaluates the DrawList.
+     * Does NOT mutate persisted defaults, keyforms, or document revision.
+     * @param {number} param_id
+     * @param {number} value
+     * @returns {string}
+     */
+    set_parameter_preview(param_id, value) {
+        let deferred2_0;
+        let deferred2_1;
+        try {
+            const ret = wasm.hayatwasmengine_set_parameter_preview(this.__wbg_ptr, param_id, value);
+            var ptr1 = ret[0];
+            var len1 = ret[1];
+            if (ret[3]) {
+                ptr1 = 0; len1 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred2_0 = ptr1;
+            deferred2_1 = len1;
+            return getStringFromWasm0(ptr1, len1);
+        } finally {
+            wasm.__wbindgen_free(deferred2_0, deferred2_1, 1);
+        }
+    }
+    /**
      * Copied Uint32Array of authored triangle indices.
      * @param {number} index
      * @returns {Uint32Array}
@@ -316,6 +457,52 @@ export class HayatWasmEngine {
         var v1 = getArrayU32FromWasm0(ret[0], ret[1]).slice();
         wasm.__wbindgen_free(ret[0], ret[1] * 4, 4);
         return v1;
+    }
+    /**
+     * Commits the current effective parameter value as the persisted default in the document.
+     * @param {number} param_id
+     * @returns {string}
+     */
+    commit_parameter_default(param_id) {
+        let deferred2_0;
+        let deferred2_1;
+        try {
+            const ret = wasm.hayatwasmengine_commit_parameter_default(this.__wbg_ptr, param_id);
+            var ptr1 = ret[0];
+            var len1 = ret[1];
+            if (ret[3]) {
+                ptr1 = 0; len1 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred2_0 = ptr1;
+            deferred2_1 = len1;
+            return getStringFromWasm0(ptr1, len1);
+        } finally {
+            wasm.__wbindgen_free(deferred2_0, deferred2_1, 1);
+        }
+    }
+    /**
+     * Persists the current evaluated deformation at the effective value as an authored keyform.
+     * @param {number} param_id
+     * @returns {string}
+     */
+    commit_parameter_keyform(param_id) {
+        let deferred2_0;
+        let deferred2_1;
+        try {
+            const ret = wasm.hayatwasmengine_commit_parameter_keyform(this.__wbg_ptr, param_id);
+            var ptr1 = ret[0];
+            var len1 = ret[1];
+            if (ret[3]) {
+                ptr1 = 0; len1 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred2_0 = ptr1;
+            deferred2_1 = len1;
+            return getStringFromWasm0(ptr1, len1);
+        } finally {
+            wasm.__wbindgen_free(deferred2_0, deferred2_1, 1);
+        }
     }
     /**
      * Copied Float32Array of evaluated canonical XY positions [x0, y0, x1, y1, ...].
@@ -332,6 +519,29 @@ export class HayatWasmEngine {
         return v1;
     }
     /**
+     * Discards the transient preview for a 1D parameter, reverting to its persisted default.
+     * @param {number} param_id
+     * @returns {string}
+     */
+    discard_parameter_preview(param_id) {
+        let deferred2_0;
+        let deferred2_1;
+        try {
+            const ret = wasm.hayatwasmengine_discard_parameter_preview(this.__wbg_ptr, param_id);
+            var ptr1 = ret[0];
+            var len1 = ret[1];
+            if (ret[3]) {
+                ptr1 = 0; len1 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred2_0 = ptr1;
+            deferred2_1 = len1;
+            return getStringFromWasm0(ptr1, len1);
+        } finally {
+            wasm.__wbindgen_free(deferred2_0, deferred2_1, 1);
+        }
+    }
+    /**
      * Copied Float32Array of column-major 4x4 world matrix.
      * @param {number} index
      * @returns {Float32Array}
@@ -346,7 +556,7 @@ export class HayatWasmEngine {
         return v1;
     }
     /**
-     * Constructs an engine handle preloaded with one of the canonical Slice 01 fixtures.
+     * Constructs an engine handle preloaded with one of the canonical Slice 01/02/03 fixtures.
      * @param {string} fixture_name
      */
     constructor(fixture_name) {

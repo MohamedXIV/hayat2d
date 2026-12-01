@@ -135,3 +135,167 @@ test('Invalid inputs are rejected by Rust core and disposed handles throw DISPOS
     (err: unknown) => err instanceof HayatSdkError && err.code === 'DISPOSED'
   );
 });
+
+test('Slice 02 Native/WASM parity: 3x3 Bend parameter endpoints, midpoint, clamping, and error handling', async () => {
+  const engine = await HayatEngine.createFixture('deformable-3x3-bend');
+  try {
+    assert.equal(engine.getDocumentRevision(), 1);
+    const params = engine.getParameters();
+    assert.equal(params.length, 1);
+    assert.equal(params[0].name, 'Bend');
+    assert.equal(params[0].min, -1);
+    assert.equal(params[0].max, 1);
+    assert.equal(params[0].defaultValue, 0);
+    assert.equal(params[0].isPreviewActive, false);
+    assert.deepEqual(params[0].keyformValues, [-1, 0, 1]);
+
+    const readVertex = (idx: number): [number, number] => {
+      const dl = engine.getDrawList();
+      return [dl.items[0].positions[idx * 2], dl.items[0].positions[idx * 2 + 1]];
+    };
+
+    // Neutral (0.0): v12=(-1,1), v15=(1,1)
+    assertClose(readVertex(12)[0], -1.0, 'neutral v12.x');
+    assertClose(readVertex(15)[0], 1.0, 'neutral v15.x');
+
+    // Transient preview at +0.5 midpoint -> revision stays 1
+    const midSnap = engine.setParameterPreview(1, 0.5);
+    assert.equal(midSnap.isPreviewActive, true);
+    assert.equal(midSnap.documentRevision, 1);
+    assertClose(readVertex(12)[0], -0.775, 'mid v12.x');
+    assertClose(readVertex(12)[1], 0.94, 'mid v12.y');
+    assertClose(readVertex(15)[0], 1.225, 'mid v15.x');
+    assertClose(readVertex(15)[1], 0.94, 'mid v15.y');
+
+    // Endpoints (+1.0 and -1.0) and out-of-range clamping (+3.5 -> +1.0)
+    const clampedHi = engine.setParameterPreview(1, 3.5);
+    assertClose(clampedHi.effectiveValue, 1.0, 'clamped hi');
+    assertClose(readVertex(15)[0], 1.45, '+1 v15.x');
+    assertClose(readVertex(15)[1], 0.88, '+1 v15.y');
+
+    const negSnap = engine.setParameterPreview(1, -1.0);
+    assertClose(negSnap.effectiveValue, -1.0, '-1 endpoint');
+    assertClose(readVertex(12)[0], -1.45, '-1 v12.x');
+    assertClose(readVertex(15)[0], 0.55, '-1 v15.x');
+
+    // Persist keyform at +0.5 -> revision becomes 2 and keyformValues includes 0.5
+    engine.setParameterPreview(1, 0.5);
+    const kfSnap = engine.commitParameterKeyform(1);
+    assert.equal(kfSnap.documentRevision, 2);
+    assert.deepEqual(kfSnap.keyformValues, [-1, 0, 0.5, 1]);
+    assert.equal(kfSnap.matchedKeyformIndex, 2);
+
+    // Discard preview -> returns to default 0.0 without changing revision
+    const discarded = engine.discardParameterPreview(1);
+    assert.equal(discarded.isPreviewActive, false);
+    assertClose(discarded.effectiveValue, 0.0, 'discarded effective');
+    assert.equal(discarded.documentRevision, 2);
+    assertClose(readVertex(15)[0], 1.0, 'discarded v15.x');
+
+    // Commit preview as persisted default -> revision becomes 3
+    engine.setParameterPreview(1, 0.5);
+    const committedDefault = engine.commitParameterDefault(1);
+    assert.equal(committedDefault.isPreviewActive, false);
+    assertClose(committedDefault.defaultValue, 0.5, 'committed default');
+    assert.equal(committedDefault.documentRevision, 3);
+
+    // Reject NaN and unknown param ID cleanly via Rust core
+    assert.throws(
+      () => engine.setParameterPreview(1, Number.NaN),
+      (err: unknown) =>
+        err instanceof HayatSdkError && err.code === 'CORE_VALIDATION_ERROR'
+    );
+    assert.throws(
+      () => engine.setParameterPreview(999, 0.25),
+      (err: unknown) =>
+        err instanceof HayatSdkError && err.code === 'CORE_VALIDATION_ERROR'
+    );
+  } finally {
+    engine.dispose();
+  }
+});
+
+test('Slice 03 #22 WASM/SDK parity: canonical commands, idempotency, revision conflicts, and undo/redo', async () => {
+  const { COMMAND_SCHEMA_VERSION, HayatCommandError } = await import('./index');
+  const engine = await HayatEngine.createFixture('deformable-3x3-bend');
+  try {
+    const projectId = engine.getProjectId();
+    assert.equal(projectId, 'hayat-local-demo');
+    assert.equal(engine.getSceneNodes().length, 1);
+    assert.equal(engine.getHistory().undoCount, 0);
+
+    // Invalid out-of-range edit rejected atomically
+    assert.throws(
+      () =>
+        engine.applyCommand({
+          version: COMMAND_SCHEMA_VERSION,
+          command_id: 'sdk-bad-1',
+          project_id: projectId,
+          base_revision: 1,
+          actor: { kind: 'mcp_agent', label: 'MCP Agent' },
+          payload: { type: 'set_parameter_default', param_id: 1, default_value: 4.5 },
+        }),
+      (err: unknown) =>
+        err instanceof HayatCommandError && err.rejection.code === 'validation_error'
+    );
+    assert.equal(engine.getDocumentRevision(), 1);
+    assert.equal(engine.getHistory().undoCount, 0);
+
+    // Valid MCP agent edit applies cleanly and updates geometry
+    const applyCmd = {
+      version: COMMAND_SCHEMA_VERSION,
+      command_id: 'sdk-mcp-1',
+      project_id: projectId,
+      base_revision: 1,
+      actor: { kind: 'mcp_agent' as const, label: 'MCP Agent' },
+      payload: { type: 'set_parameter_default' as const, param_id: 1, default_value: 0.5 },
+    };
+    const res1 = engine.applyCommand(applyCmd);
+    assert.equal(res1.deduplicated, false);
+    assert.equal(res1.revisionAfter, 2);
+    assert.equal(res1.history.undoCount, 1);
+    assert.equal(res1.history.undoStack[0].actor.kind, 'mcp_agent');
+    assertClose(engine.getDrawList().items[0].positions[15 * 2], 1.225, 'deformed v15.x');
+
+    // Duplicate command_id retry returns deduplicated=true without mutating state
+    const retry = engine.applyCommand(applyCmd);
+    assert.equal(retry.deduplicated, true);
+    assert.equal(engine.getDocumentRevision(), 2);
+    assert.equal(engine.getHistory().undoCount, 1);
+
+    // Stale base_revision rejected with structured RevisionConflict
+    assert.throws(
+      () =>
+        engine.applyCommand({
+          version: COMMAND_SCHEMA_VERSION,
+          command_id: 'sdk-stale-1',
+          project_id: projectId,
+          base_revision: 1,
+          actor: { kind: 'human', label: 'Human' },
+          payload: { type: 'set_parameter_default', param_id: 1, default_value: -0.5 },
+        }),
+      (err: unknown) =>
+        err instanceof HayatCommandError &&
+        err.rejection.code === 'revision_conflict' &&
+        err.rejection.expectedRevision === 1 &&
+        err.rejection.actualRevision === 2
+    );
+
+    // Human undo reverts agent edit back to neutral rest geometry
+    const undone = engine.applyCommand({
+      version: COMMAND_SCHEMA_VERSION,
+      command_id: 'sdk-undo-1',
+      project_id: projectId,
+      base_revision: 2,
+      actor: { kind: 'human', label: 'Human' },
+      payload: { type: 'undo' },
+    });
+    assert.equal(undone.revisionAfter, 3);
+    assert.equal(undone.history.undoCount, 0);
+    assert.equal(undone.history.redoCount, 1);
+    assertClose(engine.getParameters()[0].defaultValue, 0.0, 'undone default');
+    assertClose(engine.getDrawList().items[0].positions[15 * 2], 1.0, 'restored v15.x');
+  } finally {
+    engine.dispose();
+  }
+});

@@ -2,13 +2,13 @@ import type { Metadata } from 'next';
 import './globals.css';
 
 export const metadata: Metadata = {
-  title: 'Hayat2D Studio — Slice 01 Living Mesh',
+  title: 'Hayat2D Studio — 2D Rigging & AI-Native Animation',
   description:
-    'Open-source, AI-native 2D rigging and animation Studio powered by pure Rust/WASM core and orthographic WebGL2 Babylon.js renderer.',
+    'Open-source, AI-native 2D rigging and animation Studio powered by pure Rust/WASM core, orthographic WebGL2 Babylon.js renderer, and local MCP.',
   openGraph: {
-    title: 'Hayat2D Studio — Slice 01 Living Mesh',
+    title: 'Hayat2D Studio — 2D Rigging & AI-Native Animation',
     description:
-      'Open-source, AI-native 2D rigging and animation Studio powered by pure Rust/WASM core and orthographic WebGL2 Babylon.js renderer.',
+      'Open-source, AI-native 2D rigging and animation Studio powered by pure Rust/WASM core, orthographic WebGL2 Babylon.js renderer, and local MCP.',
   },
 };
 
@@ -18,7 +18,7 @@ export default function RootLayout({
   children: React.ReactNode;
 }>) {
   return (
-    <html lang="en" className="dark">
+    <html lang="en" className="dark" data-theme="dark">
       <head>
         <link rel="preconnect" href="https://fonts.googleapis.com" />
         <link rel="preconnect" href="https://fonts.gstatic.com" crossOrigin="anonymous" />
@@ -27,7 +27,7 @@ export default function RootLayout({
           rel="stylesheet"
         />
       </head>
-      <body className="antialiased selection:bg-[var(--accent-lagoon)]/25">
+      <body className="h-screen w-screen overflow-hidden antialiased selection:bg-[var(--accent-lagoon)]/25">
         {children}
       </body>
     </html>

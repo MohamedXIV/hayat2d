@@ -1,14 +1,21 @@
+pub mod command;
 pub mod draw_list;
 pub mod error;
 pub mod fixtures;
 pub mod ids;
 pub mod math;
 pub mod mesh;
+pub mod param;
 pub mod scene;
 
+pub use command::{
+    CommandActor, CommandActorKind, CommandApplyResult, CommandEnvelope, CommandErrorCode,
+    CommandHistoryEntry, CommandPayload, CommandRejection, HistoryStateSnapshot,
+    COMMAND_SCHEMA_VERSION, DEFAULT_MAX_UNDO_DEPTH,
+};
 pub use draw_list::{CoordinateConventions, DrawItem, DrawList};
 pub use error::CoreError;
-pub use ids::{MeshId, NodeId, TextureId};
+pub use ids::{MeshId, NodeId, ParamId, TextureId};
 pub use math::{
     compose_world_matrix, linear_channel_to_srgb, linear_to_srgb_u8, premultiply_linear_rgba,
     signed_triangle_area_2d, source_over_premul, srgb_channel_to_linear, srgb_u8_to_linear,
@@ -16,7 +23,8 @@ pub use math::{
     REST_AREA_EPSILON,
 };
 pub use mesh::MeshRestData;
-pub use scene::{CoreDocument, SceneNode, TextureAsset};
+pub use param::{InterpolateMode, Keyform1D, Parameter1D, ParameterSnapshot, KEYFORM_MATCH_EPSILON};
+pub use scene::{CoreDocument, SceneNode, SceneNodeSummary, TextureAsset, DEFAULT_PROJECT_ID};
 
 #[cfg(test)]
 mod tests {
@@ -204,5 +212,387 @@ mod tests {
             .set_node_transform(NodeId(1), Transform2D::new([f32::INFINITY, 0.0], 0.0, [1.0, 1.0]))
             .unwrap_err();
         assert!(matches!(err, CoreError::NonFiniteValue { .. }));
+    }
+
+    #[test]
+    fn parameter_1d_endpoints_midpoint_and_clamping_match_analytic_values() {
+        let mut doc = fixtures::deformable_bend_3x3_fixture().expect("bend fixture valid");
+        let rest_mesh = doc.mesh(MeshId(1)).unwrap().clone();
+        assert_eq!(rest_mesh.positions.len(), 16);
+        assert_eq!(rest_mesh.indices.len(), 54);
+        assert!((rest_mesh.signed_rest_area() - 4.0).abs() <= GEOMETRY_TOLERANCE);
+
+        // Top-left corner is vertex index 12 (row=3, col=0) -> rest (-1.0, +1.0)
+        // Top-right corner is vertex index 15 (row=3, col=3) -> rest (+1.0, +1.0)
+        // Center-top-left interior vertex index 9 (row=2, col=1) -> rest (-1/3, +1/3)
+        let eval_vertex = |d: &CoreDocument, idx: usize| -> [f32; 2] {
+            let dl = d.evaluate_draw_list().unwrap();
+            [dl.items[0].positions[idx * 2], dl.items[0].positions[idx * 2 + 1]]
+        };
+
+        // Neutral default (0.0): exact rest geometry
+        assert_vec2_close(eval_vertex(&doc, 12), [-1.0, 1.0]);
+        assert_vec2_close(eval_vertex(&doc, 15), [1.0, 1.0]);
+
+        // Positive endpoint (+1.0): dx = +0.45 * y^2, dy = -0.12 * x^2
+        doc.set_parameter_preview(ParamId(1), 1.0).unwrap();
+        assert_vec2_close(eval_vertex(&doc, 12), [-0.55, 0.88]);
+        assert_vec2_close(eval_vertex(&doc, 15), [1.45, 0.88]);
+
+        // Negative endpoint (-1.0): dx = -0.45 * y^2, dy = -0.12 * x^2
+        doc.set_parameter_preview(ParamId(1), -1.0).unwrap();
+        assert_vec2_close(eval_vertex(&doc, 12), [-1.45, 0.88]);
+        assert_vec2_close(eval_vertex(&doc, 15), [0.55, 0.88]);
+
+        // Exact midpoint (+0.5): linear interp halfway between k=0 and k=+1
+        doc.set_parameter_preview(ParamId(1), 0.5).unwrap();
+        assert_vec2_close(eval_vertex(&doc, 12), [-0.775, 0.94]);
+        assert_vec2_close(eval_vertex(&doc, 15), [1.225, 0.94]);
+        let third = 1.0f32 / 3.0;
+        let expected_v9 = [
+            -third + 0.225 * third * third,
+            third - 0.06 * third * third,
+        ];
+        assert_vec2_close(eval_vertex(&doc, 9), expected_v9);
+
+        // Deterministic clamping outside [-1.0, 1.0]
+        let snap_hi = doc.set_parameter_preview(ParamId(1), 4.25).unwrap();
+        assert!((snap_hi.effective_value - 1.0).abs() <= GEOMETRY_TOLERANCE);
+        assert_vec2_close(eval_vertex(&doc, 15), [1.45, 0.88]);
+
+        let snap_lo = doc.set_parameter_preview(ParamId(1), -9.0).unwrap();
+        assert!((snap_lo.effective_value + 1.0).abs() <= GEOMETRY_TOLERANCE);
+        assert_vec2_close(eval_vertex(&doc, 12), [-1.45, 0.88]);
+    }
+
+    #[test]
+    fn parameter_1d_custom_range_and_single_keyform_avoid_nan() {
+        // Non-[-1,1] custom range [0.0, 100.0] with default 25.0
+        let param = Parameter1D::new(
+            ParamId(2),
+            "Blink",
+            NodeId(1),
+            0.0,
+            100.0,
+            25.0,
+            InterpolateMode::Linear,
+            vec![
+                Keyform1D {
+                    key_value: 0.0,
+                    vertex_deltas: vec![[0.0, 0.0]],
+                },
+                Keyform1D {
+                    key_value: 100.0,
+                    vertex_deltas: vec![[0.0, -2.0]],
+                },
+            ],
+        )
+        .unwrap();
+        let (val, deltas) = param.evaluate_deltas(25.0).unwrap();
+        assert!((val - 25.0).abs() <= GEOMETRY_TOLERANCE);
+        assert_vec2_close(deltas[0], [0.0, -0.5]);
+
+        // Single-keyform degenerate interval must never divide by zero -> NaN
+        let single = Parameter1D::new(
+            ParamId(3),
+            "Static",
+            NodeId(1),
+            10.0,
+            20.0,
+            15.0,
+            InterpolateMode::Linear,
+            vec![Keyform1D {
+                key_value: 15.0,
+                vertex_deltas: vec![[0.25, -0.75]],
+            }],
+        )
+        .unwrap();
+        let (_, single_deltas) = single.evaluate_deltas(12.0).unwrap();
+        assert_vec2_close(single_deltas[0], [0.25, -0.75]);
+    }
+
+    #[test]
+    fn parameter_transient_preview_vs_persisted_document_edits() {
+        let mut doc = fixtures::deformable_bend_3x3_fixture().unwrap();
+        assert_eq!(doc.document_revision(), 1);
+
+        // Transient preview must NOT increment document revision or alter persisted default
+        let snap = doc.set_parameter_preview(ParamId(1), 0.5).unwrap();
+        assert!(snap.is_preview_active);
+        assert!((snap.effective_value - 0.5).abs() <= GEOMETRY_TOLERANCE);
+        assert!((snap.default_value - 0.0).abs() <= GEOMETRY_TOLERANCE);
+        assert_eq!(doc.document_revision(), 1);
+
+        // Persisting keyform at +0.5 increments document_revision and adds sorted knot
+        let snap_kf = doc.commit_parameter_keyform(ParamId(1)).unwrap();
+        assert_eq!(doc.document_revision(), 2);
+        assert_eq!(snap_kf.keyform_values, vec![-1.0, 0.0, 0.5, 1.0]);
+        assert_eq!(snap_kf.matched_keyform_index, Some(2));
+
+        // Discarding preview restores default 0.0 without incrementing revision
+        let snap_discard = doc.discard_parameter_preview(ParamId(1)).unwrap();
+        assert!(!snap_discard.is_preview_active);
+        assert!((snap_discard.effective_value - 0.0).abs() <= GEOMETRY_TOLERANCE);
+        assert_eq!(doc.document_revision(), 2);
+
+        // Committing preview as persisted default updates default_value and increments revision
+        doc.set_parameter_preview(ParamId(1), -0.5).unwrap();
+        let snap_commit = doc.commit_parameter_default(ParamId(1)).unwrap();
+        assert!(!snap_commit.is_preview_active);
+        assert!((snap_commit.default_value + 0.5).abs() <= GEOMETRY_TOLERANCE);
+        assert!((snap_commit.effective_value + 0.5).abs() <= GEOMETRY_TOLERANCE);
+        assert_eq!(doc.document_revision(), 3);
+    }
+
+    #[test]
+    fn parameter_1d_rejects_invalid_ranges_nan_and_mismatched_counts() {
+        // Invalid range min >= max
+        let err = Parameter1D::new(
+            ParamId(10),
+            "BadRange",
+            NodeId(1),
+            1.0,
+            1.0,
+            1.0,
+            InterpolateMode::Linear,
+            vec![Keyform1D {
+                key_value: 1.0,
+                vertex_deltas: vec![[0.0, 0.0]],
+            }],
+        )
+        .unwrap_err();
+        assert!(matches!(err, CoreError::InvalidParameterRange { .. }));
+
+        // Default outside [min, max]
+        let err = Parameter1D::new(
+            ParamId(11),
+            "BadDefault",
+            NodeId(1),
+            -1.0,
+            1.0,
+            2.0,
+            InterpolateMode::Linear,
+            vec![Keyform1D {
+                key_value: 0.0,
+                vertex_deltas: vec![[0.0, 0.0]],
+            }],
+        )
+        .unwrap_err();
+        assert!(matches!(err, CoreError::DefaultOutOfRange { .. }));
+
+        // NaN preview value rejected
+        let mut doc = fixtures::deformable_bend_3x3_fixture().unwrap();
+        let err = doc
+            .set_parameter_preview(ParamId(1), f32::NAN)
+            .unwrap_err();
+        assert!(matches!(err, CoreError::NonFiniteValue { .. }));
+
+        // +Inf preview value rejected
+        let err = doc
+            .set_parameter_preview(ParamId(1), f32::INFINITY)
+            .unwrap_err();
+        assert!(matches!(err, CoreError::NonFiniteValue { .. }));
+
+        // Mismatched vertex delta count against target mesh (4 vs 16)
+        let bad_param = Parameter1D::new(
+            ParamId(12),
+            "WrongCount",
+            NodeId(1),
+            -1.0,
+            1.0,
+            0.0,
+            InterpolateMode::Linear,
+            vec![Keyform1D {
+                key_value: 0.0,
+                vertex_deltas: vec![[0.0, 0.0]; 4],
+            }],
+        )
+        .unwrap();
+        let err = doc.add_parameter(bad_param).unwrap_err();
+        assert!(matches!(
+            err,
+            CoreError::MismatchedKeyformVertexCount {
+                expected: 16,
+                actual: 4,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn canonical_commands_handle_idempotency_conflicts_atomic_rejection_and_undo_redo() {
+        let mut doc = fixtures::deformable_bend_3x3_fixture().unwrap();
+        let project_id = doc.project_id().to_string();
+        assert_eq!(doc.document_revision(), 1);
+
+        // 1. Invalid command (out-of-range default) leaves document and history completely unchanged
+        let bad_res = doc.apply_command(CommandEnvelope {
+            version: COMMAND_SCHEMA_VERSION,
+            command_id: "cmd-bad-range".to_string(),
+            project_id: project_id.clone(),
+            base_revision: 1,
+            actor: CommandActor::mcp_agent("MCP Agent"),
+            payload: CommandPayload::SetParameterDefault {
+                param_id: ParamId(1),
+                default_value: 9.5,
+            },
+        });
+        let rejection = bad_res.unwrap_err();
+        assert_eq!(rejection.code, CommandErrorCode::ValidationError);
+        assert_eq!(doc.document_revision(), 1);
+        assert_eq!(doc.history_snapshot().undo_count, 0);
+        assert!((doc.parameter_snapshot(ParamId(1)).unwrap().default_value - 0.0).abs() <= GEOMETRY_TOLERANCE);
+
+        // 2. Non-finite command value rejected atomically
+        let nan_rej = doc
+            .apply_command(CommandEnvelope {
+                version: COMMAND_SCHEMA_VERSION,
+                command_id: "cmd-nan".to_string(),
+                project_id: project_id.clone(),
+                base_revision: 1,
+                actor: CommandActor::human("Human"),
+                payload: CommandPayload::SetParameterDefault {
+                    param_id: ParamId(1),
+                    default_value: f32::NAN,
+                },
+            })
+            .unwrap_err();
+        assert_eq!(nan_rej.code, CommandErrorCode::ValidationError);
+        assert_eq!(doc.document_revision(), 1);
+
+        // 3. Valid MCP agent parameter edit applies cleanly
+        let cmd1 = CommandEnvelope {
+            version: COMMAND_SCHEMA_VERSION,
+            command_id: "cmd-mcp-1".to_string(),
+            project_id: project_id.clone(),
+            base_revision: 1,
+            actor: CommandActor::mcp_agent("MCP Agent"),
+            payload: CommandPayload::SetParameterDefault {
+                param_id: ParamId(1),
+                default_value: 0.75,
+            },
+        };
+        let res1 = doc.apply_command(cmd1.clone()).unwrap();
+        assert!(!res1.deduplicated);
+        assert_eq!(res1.revision_before, 1);
+        assert_eq!(res1.revision_after, 2);
+        assert_eq!(res1.actor.kind, CommandActorKind::McpAgent);
+        assert_eq!(doc.document_revision(), 2);
+        assert!((doc.parameter_snapshot(ParamId(1)).unwrap().default_value - 0.75).abs() <= GEOMETRY_TOLERANCE);
+
+        // 4. Retry with identical command_id does NOT apply twice and returns deduplicated=true
+        let retry = doc.apply_command(cmd1).unwrap();
+        assert!(retry.deduplicated);
+        assert_eq!(retry.revision_after, 2);
+        assert_eq!(doc.document_revision(), 2);
+        assert_eq!(doc.history_snapshot().undo_count, 1);
+
+        // 5. Stale base_revision produces explicit RevisionConflict and leaves state unchanged
+        let conflict = doc
+            .apply_command(CommandEnvelope {
+                version: COMMAND_SCHEMA_VERSION,
+                command_id: "cmd-stale-rev".to_string(),
+                project_id: project_id.clone(),
+                base_revision: 1,
+                actor: CommandActor::human("Human"),
+                payload: CommandPayload::SetParameterDefault {
+                    param_id: ParamId(1),
+                    default_value: -0.5,
+                },
+            })
+            .unwrap_err();
+        assert_eq!(conflict.code, CommandErrorCode::RevisionConflict);
+        assert_eq!(conflict.expected_revision, Some(1));
+        assert_eq!(conflict.actual_revision, Some(2));
+        assert_eq!(doc.document_revision(), 2);
+
+        // 6. Human undo restores prior default value (0.0) cleanly
+        let undo_res = doc
+            .apply_command(CommandEnvelope {
+                version: COMMAND_SCHEMA_VERSION,
+                command_id: "cmd-human-undo".to_string(),
+                project_id: project_id.clone(),
+                base_revision: 2,
+                actor: CommandActor::human("Human"),
+                payload: CommandPayload::Undo,
+            })
+            .unwrap();
+        assert_eq!(undo_res.revision_after, 3);
+        assert_eq!(undo_res.history.undo_count, 0);
+        assert_eq!(undo_res.history.redo_count, 1);
+        assert!((doc.parameter_snapshot(ParamId(1)).unwrap().default_value - 0.0).abs() <= GEOMETRY_TOLERANCE);
+
+        // 7. Redo restores 0.75
+        let redo_res = doc
+            .apply_command(CommandEnvelope {
+                version: COMMAND_SCHEMA_VERSION,
+                command_id: "cmd-human-redo".to_string(),
+                project_id: project_id.clone(),
+                base_revision: 3,
+                actor: CommandActor::human("Human"),
+                payload: CommandPayload::Redo,
+            })
+            .unwrap();
+        assert_eq!(redo_res.revision_after, 4);
+        assert_eq!(redo_res.history.undo_count, 1);
+        assert_eq!(redo_res.history.redo_count, 0);
+        assert!((doc.parameter_snapshot(ParamId(1)).unwrap().default_value - 0.75).abs() <= GEOMETRY_TOLERANCE);
+
+        // 8. Undo then apply a new edit truncates the redo stack cleanly
+        doc.apply_command(CommandEnvelope {
+            version: COMMAND_SCHEMA_VERSION,
+            command_id: "cmd-undo-2".to_string(),
+            project_id: project_id.clone(),
+            base_revision: 4,
+            actor: CommandActor::human("Human"),
+            payload: CommandPayload::Undo,
+        })
+        .unwrap();
+        assert_eq!(doc.history_snapshot().redo_count, 1);
+
+        doc.apply_command(CommandEnvelope {
+            version: COMMAND_SCHEMA_VERSION,
+            command_id: "cmd-new-branch".to_string(),
+            project_id: project_id.clone(),
+            base_revision: 5,
+            actor: CommandActor::human("Human"),
+            payload: CommandPayload::SetParameterDefault {
+                param_id: ParamId(1),
+                default_value: -0.25,
+            },
+        })
+        .unwrap();
+        assert_eq!(doc.history_snapshot().redo_count, 0);
+        assert_eq!(doc.history_snapshot().undo_count, 1);
+        assert!((doc.parameter_snapshot(ParamId(1)).unwrap().default_value + 0.25).abs() <= GEOMETRY_TOLERANCE);
+    }
+
+    #[test]
+    fn bounded_undo_stack_evicts_oldest_entries() {
+        let mut doc = fixtures::deformable_bend_3x3_fixture().unwrap();
+        doc.set_max_undo_depth(2);
+        let project_id = doc.project_id().to_string();
+
+        for (idx, val) in [0.1f32, 0.2, 0.3].into_iter().enumerate() {
+            let rev = doc.document_revision();
+            doc.apply_command(CommandEnvelope {
+                version: COMMAND_SCHEMA_VERSION,
+                command_id: format!("cmd-bounded-{idx}"),
+                project_id: project_id.clone(),
+                base_revision: rev,
+                actor: CommandActor::human("Human"),
+                payload: CommandPayload::SetParameterDefault {
+                    param_id: ParamId(1),
+                    default_value: val,
+                },
+            })
+            .unwrap();
+        }
+
+        let hist = doc.history_snapshot();
+        assert_eq!(hist.max_undo_depth, 2);
+        assert_eq!(hist.undo_count, 2);
+        assert_eq!(hist.undo_stack[0].command_id, "cmd-bounded-1");
+        assert_eq!(hist.undo_stack[1].command_id, "cmd-bounded-2");
     }
 }

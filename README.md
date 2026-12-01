@@ -18,7 +18,7 @@
 
 **Hayat (حياة) means life.** Hayat2D aims to turn layered illustrations into expressive, interactive characters — without tying creative freedom to a subscription or a proprietary cloud.
 
-> **Project status: Slice 01 (First Living Mesh) implemented locally / pre-alpha.** The minimal Rust/WASM core (`crates/hayat-core`, `crates/hayat-wasm`), TypeScript SDK (`packages/sdk`), orthographic WebGL2 Babylon.js renderer (`packages/renderer-babylon`), and minimal Living Coral Studio (`apps/studio`) are executable locally for Slice 01 conformance fixtures (`#15`–`#18`). Full authoring, deformers, rigging, physics, MCP, and optional cloud sync (Slices 02–11) remain planned.
+> **Project status: Slices 01 & 02 (First Living Mesh + First Parameter) implemented locally / pre-alpha.** The pure Rust/WASM core (`crates/hayat-core`, `crates/hayat-wasm`), TypeScript SDK (`packages/sdk`), orthographic WebGL2 Babylon.js renderer (`packages/renderer-babylon`), and Living Coral HeroUI v3 Studio (`apps/studio`) are executable locally for Slice 01 conformance fixtures (`#15`–`#18`) and Slice 02 1D parameter deformation (`#19`–`#21`). Shared undo/command bus, MCP, artwork import, rigging tools, physics, and optional cloud sync (Slices 03–11) remain planned.
 
 ## One creative workflow, three ways to use it
 
@@ -79,7 +79,7 @@ The Rust core owns mathematical evaluation and scene semantics. The renderer con
 
 No final quotas, pricing or release dates have been announced. External agents use their own model access; built-in AI is a future opt-in feature.
 
-## Local Development (Slice 01 — First Living Mesh)
+## Local Development (Slices 01–02 — Living Mesh & 1D Parameters)
 
 ### Pinned Toolchains
 
@@ -87,13 +87,13 @@ No final quotas, pricing or release dates have been announced. External agents u
 - **wasm-bindgen-cli**: `0.2.100` (pinned to match `wasm-bindgen = "=0.2.100"` in `Cargo.toml`)
 - **Node.js**: `22.x` with **pnpm** `10.6.5` (`pnpm-lock.yaml`, `Cargo.lock`)
 
-### Workspace Packages (Slice 01 Scope Only)
+### Workspace Packages (Slices 01–02 Scope Only)
 
-- `crates/hayat-core` — Pure headless Rust math, scene, mesh validation, and canonical `DrawList` evaluator
-- `crates/hayat-wasm` — `wasm-bindgen` facade over `hayat-core`
+- `crates/hayat-core` — Pure headless Rust math, scene, mesh validation, 1D parameter interpolation/deformation, and canonical `DrawList` evaluator
+- `crates/hayat-wasm` — `wasm-bindgen` facade over `hayat-core` (meshes, transforms, transient parameter preview, and persisted default/keyform edits)
 - `packages/sdk` (`@hayat2d/sdk`) — Minimal TypeScript host wrapper with explicit buffer copy ownership and disposal semantics
 - `packages/renderer-babylon` (`@hayat2d/renderer-babylon`) — Orthographic right-handed WebGL2-first Babylon.js adapter (linear premultiplied textures/FBO, single-pass sRGB presentation, non-destructive mesh overlays)
-- `apps/studio` (`@hayat2d/studio`) — Minimal Living Coral Next.js Studio workspace
+- `apps/studio` (`@hayat2d/studio`) — Living Coral Next.js + HeroUI v3 Studio workspace with real-time 1D parameter inspector and conformance fixtures
 
 ### Reproducible Commands
 
@@ -121,7 +121,7 @@ pnpm run dev
 
 ## Get involved
 
-Start with the [roadmap](docs/ROADMAP.md), [engineering contracts](docs/ENGINE_CONTRACT.md), [Slice 01 handoff](docs/HANDOFF_S01.md) and [contribution guide](CONTRIBUTING.md). Coding agents must read [AGENTS.md](AGENTS.md) before changing the project.
+Start with the [roadmap](docs/ROADMAP.md), [engineering contracts](docs/ENGINE_CONTRACT.md), [Slice 01 handoff](docs/HANDOFF_S01.md), [Slice 02 handoff](docs/HANDOFF_S02.md) and [contribution guide](CONTRIBUTING.md). Coding agents must read [AGENTS.md](AGENTS.md) before changing the project.
 
 Hayat2D is an independent project informed by open Inochi2D technologies and public animation documentation. It is not affiliated with Inochi2D or Live2D. See [reference and licensing policy](docs/REFERENCES.md).
 

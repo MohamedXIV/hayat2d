@@ -1,5 +1,6 @@
 use hayat_core::{
-    fixtures, CoreDocument, DrawList, MeshId, MeshRestData, NodeId, TextureId, Transform2D,
+    fixtures, CommandApplyResult, CommandEnvelope, CommandRejection, CoreDocument, DrawList,
+    MeshId, MeshRestData, NodeId, ParamId, TextureId, Transform2D,
 };
 use serde::Serialize;
 use wasm_bindgen::prelude::*;
@@ -27,6 +28,13 @@ struct TextureMeta {
     byte_length: usize,
 }
 
+#[derive(Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+enum WasmCommandResponse {
+    Ok { result: CommandApplyResult },
+    Rejected { rejection: CommandRejection },
+}
+
 /// Thin WASM host handle owning a single CoreDocument and its latest evaluated DrawList.
 ///
 /// Buffer ownership contract:
@@ -42,7 +50,7 @@ pub struct HayatWasmEngine {
 
 #[wasm_bindgen]
 impl HayatWasmEngine {
-    /// Constructs an engine handle preloaded with one of the canonical Slice 01 fixtures.
+    /// Constructs an engine handle preloaded with one of the canonical Slice 01/02/03 fixtures.
     #[wasm_bindgen(constructor)]
     pub fn new(fixture_name: &str) -> Result<HayatWasmEngine, JsValue> {
         let document = fixtures::build_named_fixture(fixture_name)
@@ -53,6 +61,103 @@ impl HayatWasmEngine {
         };
         engine.evaluate()?;
         Ok(engine)
+    }
+
+    /// Returns the stable project identifier owned by this document.
+    pub fn project_id(&self) -> String {
+        self.document.project_id().to_string()
+    }
+
+    /// Returns the persisted document revision counter (unchanged by transient parameter previews).
+    pub fn document_revision(&self) -> u32 {
+        self.document.document_revision()
+    }
+
+    /// Returns JSON array of ParameterSnapshot entries for all 1D parameters in the document.
+    pub fn parameters_json(&self) -> Result<String, JsValue> {
+        let snapshots = self.document.parameter_snapshots();
+        serde_json::to_string(&snapshots).map_err(|err| JsValue::from_str(&err.to_string()))
+    }
+
+    /// Returns JSON array of SceneNodeSummary entries for Parts Hierarchy and MCP inspection.
+    pub fn scene_nodes_json(&self) -> Result<String, JsValue> {
+        let summaries = self.document.scene_nodes_summary();
+        serde_json::to_string(&summaries).map_err(|err| JsValue::from_str(&err.to_string()))
+    }
+
+    /// Returns JSON HistoryStateSnapshot describing the bounded Undo/Redo stack.
+    pub fn history_json(&self) -> Result<String, JsValue> {
+        let history = self.document.history_snapshot();
+        serde_json::to_string(&history).map_err(|err| JsValue::from_str(&err.to_string()))
+    }
+
+    /// Executes a canonical versioned CommandEnvelope through hayat-core's single shared path.
+    /// Always returns structured JSON `{ status: "ok", result }` or `{ status: "rejected", rejection }`.
+    pub fn apply_command_json(&mut self, envelope_json: &str) -> Result<String, JsValue> {
+        let envelope: CommandEnvelope = match serde_json::from_str(envelope_json) {
+            Ok(env) => env,
+            Err(err) => {
+                let response = WasmCommandResponse::Rejected {
+                    rejection: CommandRejection::new(
+                        hayat_core::CommandErrorCode::ValidationError,
+                        format!("invalid command JSON: {err}"),
+                    ),
+                };
+                return serde_json::to_string(&response)
+                    .map_err(|ser_err| JsValue::from_str(&ser_err.to_string()));
+            }
+        };
+
+        let response = match self.document.apply_command(envelope) {
+            Ok(result) => {
+                self.evaluate()?;
+                WasmCommandResponse::Ok { result }
+            }
+            Err(rejection) => WasmCommandResponse::Rejected { rejection },
+        };
+
+        serde_json::to_string(&response).map_err(|err| JsValue::from_str(&err.to_string()))
+    }
+
+    /// Sets a transient runtime preview value for a 1D parameter and re-evaluates the DrawList.
+    /// Does NOT mutate persisted defaults, keyforms, or document revision.
+    pub fn set_parameter_preview(&mut self, param_id: u32, value: f32) -> Result<String, JsValue> {
+        let snap = self
+            .document
+            .set_parameter_preview(ParamId(param_id as u64), value)
+            .map_err(|err| JsValue::from_str(&err.to_string()))?;
+        self.evaluate()?;
+        serde_json::to_string(&snap).map_err(|err| JsValue::from_str(&err.to_string()))
+    }
+
+    /// Discards the transient preview for a 1D parameter, reverting to its persisted default.
+    pub fn discard_parameter_preview(&mut self, param_id: u32) -> Result<String, JsValue> {
+        let snap = self
+            .document
+            .discard_parameter_preview(ParamId(param_id as u64))
+            .map_err(|err| JsValue::from_str(&err.to_string()))?;
+        self.evaluate()?;
+        serde_json::to_string(&snap).map_err(|err| JsValue::from_str(&err.to_string()))
+    }
+
+    /// Commits the current effective parameter value as the persisted default in the document.
+    pub fn commit_parameter_default(&mut self, param_id: u32) -> Result<String, JsValue> {
+        let snap = self
+            .document
+            .commit_parameter_default(ParamId(param_id as u64))
+            .map_err(|err| JsValue::from_str(&err.to_string()))?;
+        self.evaluate()?;
+        serde_json::to_string(&snap).map_err(|err| JsValue::from_str(&err.to_string()))
+    }
+
+    /// Persists the current evaluated deformation at the effective value as an authored keyform.
+    pub fn commit_parameter_keyform(&mut self, param_id: u32) -> Result<String, JsValue> {
+        let snap = self
+            .document
+            .commit_parameter_keyform(ParamId(param_id as u64))
+            .map_err(|err| JsValue::from_str(&err.to_string()))?;
+        self.evaluate()?;
+        serde_json::to_string(&snap).map_err(|err| JsValue::from_str(&err.to_string()))
     }
 
     /// Validates a candidate custom mesh through hayat-core without JS math duplication.

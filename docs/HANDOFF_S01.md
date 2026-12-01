@@ -50,9 +50,9 @@ This durable handoff follows [docs/WORKFLOW.md](WORKFLOW.md) because GitHub writ
 - **Software WebGL**: Browser conformance ran on SwiftShader Vulkan WebGL2 (`isSoftwareWebGL: true`); hardware GPU validation should be repeated in CI or on a GPU workstation.
 - **No cloud, auth, or future-slice packages**: Intentionally omitted per Slice 01 non-negotiables (`AGENTS.md`, `ROADMAP.md`).
 
-## Next Ready Tasks (Slice 02 — Authorable Artwork & Mesh Editor)
+## Next Ready Tasks (Slice 02 — First Parameter)
 
-Once Slice 01 (`#15`–`#18`) is reviewed and merged:
-1. **`#19` [S02]** — Validated PNG/layered artwork import, document model, and undo/redo command bus in `hayat-core`.
-2. **`#20` [S02]** — Interactive mesh triangulation and vertex editing tools via shared command API.
-3. **`#21` [S02]** — Local project save/load (IndexedDB/OPFS) and deterministic round-trip tests.
+Once Slice 01 (`#15`–`#18`) is reviewed and merged (note: Slice 02 has subsequently been implemented locally in `docs/HANDOFF_S02.md`):
+1. **`#19` [S02]** — Implement real 1D parameter and interpolation.
+2. **`#20` [S02]** — Expose parameter evaluation through WASM and SDK.
+3. **`#21` [S02]** — Add parameter inspector and visible deformation.

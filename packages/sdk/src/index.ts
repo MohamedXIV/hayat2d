@@ -1,11 +1,23 @@
 import initWasmModule, { HayatWasmEngine } from '../wasm/hayat_wasm.js';
 import artifactMeta from '../wasm/artifact-meta.json';
 import {
+  COMMAND_SCHEMA_VERSION,
+  HayatCommandError,
   HayatSdkError,
+  type CommandActor,
+  type CommandApplyResult,
+  type CommandEnvelope,
+  type CommandErrorCode,
+  type CommandHistoryEntry,
+  type CommandRejection,
   type CoordinateConventions,
   type DrawItemSnapshot,
   type DrawListSnapshot,
   type FixtureName,
+  type HistoryStateSnapshot,
+  type ParameterSnapshot,
+  type SceneInspectionSnapshot,
+  type SceneNodeSummary,
   type TextureSnapshot,
   type Transform2DInput,
   type WasmArtifactMeta,
@@ -36,6 +48,170 @@ interface RawTextureMeta {
   width: number;
   height: number;
   byte_length: number;
+}
+
+interface RawParameterSnapshot {
+  param_id: number;
+  name: string;
+  node_id: number;
+  min: number;
+  max: number;
+  default_value: number;
+  effective_value: number;
+  is_preview_active: boolean;
+  document_revision: number;
+  keyform_values: number[];
+  matched_keyform_index: number | null;
+}
+
+interface RawSceneNodeSummary {
+  node_id: number;
+  name: string;
+  parent_id: number | null;
+  mesh_id: number;
+  texture_id: number;
+  draw_order: number;
+  transform: Transform2DInput;
+  opacity: number;
+  vertex_count: number;
+  triangle_count: number;
+}
+
+interface RawCommandHistoryEntry {
+  entry_id: number;
+  command_id: string;
+  actor: CommandActor;
+  kind: string;
+  summary: string;
+  revision_before: number;
+  revision_after: number;
+}
+
+interface RawHistoryStateSnapshot {
+  project_id: string;
+  document_revision: number;
+  max_undo_depth: number;
+  undo_count: number;
+  redo_count: number;
+  can_undo: boolean;
+  can_redo: boolean;
+  undo_stack: RawCommandHistoryEntry[];
+  redo_stack: RawCommandHistoryEntry[];
+}
+
+interface RawCommandApplyResult {
+  command_id: string;
+  project_id: string;
+  revision_before: number;
+  revision_after: number;
+  deduplicated: boolean;
+  kind: string;
+  summary: string;
+  actor: CommandActor;
+  history: RawHistoryStateSnapshot;
+  parameters: RawParameterSnapshot[];
+}
+
+interface RawCommandRejection {
+  code: CommandErrorCode;
+  message: string;
+  expected_revision: number | null;
+  actual_revision: number | null;
+}
+
+type RawWasmCommandResponse =
+  | { status: 'ok'; result: RawCommandApplyResult }
+  | { status: 'rejected'; rejection: RawCommandRejection };
+
+function mapParameterSnapshot(raw: RawParameterSnapshot): ParameterSnapshot {
+  return {
+    paramId: raw.param_id,
+    name: raw.name,
+    nodeId: raw.node_id,
+    min: raw.min,
+    max: raw.max,
+    defaultValue: raw.default_value,
+    effectiveValue: raw.effective_value,
+    isPreviewActive: raw.is_preview_active,
+    documentRevision: raw.document_revision,
+    keyformValues: raw.keyform_values,
+    matchedKeyformIndex: raw.matched_keyform_index,
+  };
+}
+
+function mapSceneNodeSummary(raw: RawSceneNodeSummary): SceneNodeSummary {
+  return {
+    nodeId: raw.node_id,
+    name: raw.name,
+    parentId: raw.parent_id,
+    meshId: raw.mesh_id,
+    textureId: raw.texture_id,
+    drawOrder: raw.draw_order,
+    transform: raw.transform,
+    opacity: raw.opacity,
+    vertexCount: raw.vertex_count,
+    triangleCount: raw.triangle_count,
+  };
+}
+
+function mapHistoryEntry(raw: RawCommandHistoryEntry): CommandHistoryEntry {
+  return {
+    entryId: raw.entry_id,
+    commandId: raw.command_id,
+    actor: raw.actor,
+    kind: raw.kind,
+    summary: raw.summary,
+    revisionBefore: raw.revision_before,
+    revisionAfter: raw.revision_after,
+  };
+}
+
+function mapHistorySnapshot(raw: RawHistoryStateSnapshot): HistoryStateSnapshot {
+  return {
+    projectId: raw.project_id,
+    documentRevision: raw.document_revision,
+    maxUndoDepth: raw.max_undo_depth,
+    undoCount: raw.undo_count,
+    redoCount: raw.redo_count,
+    canUndo: raw.can_undo,
+    canRedo: raw.can_redo,
+    undoStack: raw.undo_stack.map(mapHistoryEntry),
+    redoStack: raw.redo_stack.map(mapHistoryEntry),
+  };
+}
+
+function mapCommandResult(raw: RawCommandApplyResult): CommandApplyResult {
+  return {
+    commandId: raw.command_id,
+    projectId: raw.project_id,
+    revisionBefore: raw.revision_before,
+    revisionAfter: raw.revision_after,
+    deduplicated: raw.deduplicated,
+    kind: raw.kind,
+    summary: raw.summary,
+    actor: raw.actor,
+    history: mapHistorySnapshot(raw.history),
+    parameters: raw.parameters.map(mapParameterSnapshot),
+  };
+}
+
+function mapCommandRejection(raw: RawCommandRejection): CommandRejection {
+  return {
+    code: raw.code,
+    message: raw.message,
+    expectedRevision: raw.expected_revision,
+    actualRevision: raw.actual_revision,
+  };
+}
+
+let commandSequence = 0;
+
+export function createCommandId(prefix = 'cmd'): string {
+  commandSequence += 1;
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return `${prefix}-${crypto.randomUUID()}`;
+  }
+  return `${prefix}-${Date.now()}-${commandSequence}`;
 }
 
 let wasmInitPromise: Promise<void> | null = null;
@@ -90,14 +266,16 @@ function normalizeCoreError(err: unknown): HayatSdkError {
 /**
  * TypeScript host wrapper around a live Rust/WASM `HayatWasmEngine` instance.
  * Performs zero mathematical evaluation in JS: all geometry, transforms, winding,
- * and draw-list ordering come directly from `crates/hayat-core` compiled to WASM.
+ * draw-list ordering, and canonical command/undo semantics come directly from `crates/hayat-core`.
  */
 export class HayatEngine {
   private handle: HayatWasmEngine | null;
+  private readonly fixtureName: FixtureName;
   private disposed = false;
 
-  private constructor(handle: HayatWasmEngine) {
+  private constructor(handle: HayatWasmEngine, fixtureName: FixtureName) {
     this.handle = handle;
+    this.fixtureName = fixtureName;
   }
 
   static async createFixture(
@@ -107,7 +285,7 @@ export class HayatEngine {
     await initHayatWasm(wasmSource);
     try {
       const handle = new HayatWasmEngine(fixture);
-      return new HayatEngine(handle);
+      return new HayatEngine(handle, fixture);
     } catch (err) {
       throw normalizeCoreError(err);
     }
@@ -134,6 +312,14 @@ export class HayatEngine {
       );
     }
     return this.handle;
+  }
+
+  getProjectId(): string {
+    return this.requireHandle().project_id();
+  }
+
+  getFixtureName(): FixtureName {
+    return this.fixtureName;
   }
 
   setNodeTransform(nodeId: number, transform: Transform2DInput): void {
@@ -170,6 +356,138 @@ export class HayatEngine {
     const handle = this.requireHandle();
     try {
       return handle.validate_mesh(meshId, positions, uvs, indices);
+    } catch (err) {
+      throw normalizeCoreError(err);
+    }
+  }
+
+  /** Returns the persisted document revision (never incremented by transient previews). */
+  getDocumentRevision(): number {
+    const handle = this.requireHandle();
+    return handle.document_revision();
+  }
+
+  /** Returns immutable snapshots of all 1D parameters evaluated by Rust core. */
+  getParameters(): ParameterSnapshot[] {
+    const handle = this.requireHandle();
+    try {
+      const raw = JSON.parse(handle.parameters_json()) as RawParameterSnapshot[];
+      return raw.map(mapParameterSnapshot);
+    } catch (err) {
+      throw normalizeCoreError(err);
+    }
+  }
+
+  /** Returns read-only scene node metadata for Parts Hierarchy and MCP inspection. */
+  getSceneNodes(): SceneNodeSummary[] {
+    const handle = this.requireHandle();
+    try {
+      const raw = JSON.parse(handle.scene_nodes_json()) as RawSceneNodeSummary[];
+      return raw.map(mapSceneNodeSummary);
+    } catch (err) {
+      throw normalizeCoreError(err);
+    }
+  }
+
+  /** Returns the current bounded Undo/Redo history snapshot from Rust core. */
+  getHistory(): HistoryStateSnapshot {
+    const handle = this.requireHandle();
+    try {
+      const raw = JSON.parse(handle.history_json()) as RawHistoryStateSnapshot;
+      return mapHistorySnapshot(raw);
+    } catch (err) {
+      throw normalizeCoreError(err);
+    }
+  }
+
+  /** Returns a complete inspection snapshot suitable for Studio sync and MCP inspect_scene. */
+  inspectScene(): SceneInspectionSnapshot {
+    return {
+      projectId: this.getProjectId(),
+      fixtureName: this.fixtureName,
+      documentRevision: this.getDocumentRevision(),
+      nodes: this.getSceneNodes(),
+      parameters: this.getParameters(),
+      history: this.getHistory(),
+    };
+  }
+
+  /**
+   * Executes a canonical versioned CommandEnvelope through Rust core's single shared path.
+   * Throws `HayatCommandError` with a structured `rejection` on any validation, conflict, or
+   * empty-history failure while leaving document state strictly unchanged.
+   */
+  applyCommand(envelope: CommandEnvelope): CommandApplyResult {
+    const handle = this.requireHandle();
+    let response: RawWasmCommandResponse;
+    try {
+      const rawJson = handle.apply_command_json(
+        JSON.stringify({
+          ...envelope,
+          version: envelope.version ?? COMMAND_SCHEMA_VERSION,
+        })
+      );
+      response = JSON.parse(rawJson) as RawWasmCommandResponse;
+    } catch (err) {
+      throw normalizeCoreError(err);
+    }
+
+    if (response.status === 'rejected') {
+      throw new HayatCommandError(mapCommandRejection(response.rejection));
+    }
+    return mapCommandResult(response.result);
+  }
+
+  /**
+   * Applies a transient runtime preview value in Rust/WASM and re-evaluates geometry.
+   * Does not mutate persisted document defaults, keyforms, or document revision.
+   */
+  setParameterPreview(paramId: number, value: number): ParameterSnapshot {
+    const handle = this.requireHandle();
+    try {
+      const raw = JSON.parse(
+        handle.set_parameter_preview(paramId, value)
+      ) as RawParameterSnapshot;
+      return mapParameterSnapshot(raw);
+    } catch (err) {
+      throw normalizeCoreError(err);
+    }
+  }
+
+  /** Discards a transient parameter preview, restoring evaluation to the persisted default. */
+  discardParameterPreview(paramId: number): ParameterSnapshot {
+    const handle = this.requireHandle();
+    try {
+      const raw = JSON.parse(
+        handle.discard_parameter_preview(paramId)
+      ) as RawParameterSnapshot;
+      return mapParameterSnapshot(raw);
+    } catch (err) {
+      throw normalizeCoreError(err);
+    }
+  }
+
+  /** Commits the current effective parameter value as the persisted document default. */
+  commitParameterDefault(paramId: number): ParameterSnapshot {
+    const handle = this.requireHandle();
+    try {
+      const raw = JSON.parse(
+        handle.commit_parameter_default(paramId)
+      ) as RawParameterSnapshot;
+      return mapParameterSnapshot(raw);
+    } catch (err) {
+      throw normalizeCoreError(err);
+    }
+  }
+
+  /** Persists the current evaluated deformation at the effective value as an authored keyform. */
+  commitParameterKeyform(paramId: number): ParameterSnapshot {
+    const handle = this.requireHandle();
+    try {
+      const raw = JSON.parse(
+        handle.commit_parameter_keyform(paramId)
+      ) as RawParameterSnapshot;
+      return mapParameterSnapshot(raw);
     } catch (err) {
       throw normalizeCoreError(err);
     }

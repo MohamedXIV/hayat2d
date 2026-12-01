@@ -12,6 +12,14 @@
 export class HayatWasmEngine {
   free(): void;
   /**
+   * Returns the stable project identifier owned by this document.
+   */
+  project_id(): string;
+  /**
+   * Returns JSON HistoryStateSnapshot describing the bounded Undo/Redo stack.
+   */
+  history_json(): string;
+  /**
    * Validates a candidate custom mesh through hayat-core without JS math duplication.
    */
   validate_mesh(mesh_id: number, positions: Float32Array, uvs: Float32Array, indices: Uint32Array): number;
@@ -20,9 +28,17 @@ export class HayatWasmEngine {
    */
   draw_item_count(): number;
   /**
+   * Returns JSON array of ParameterSnapshot entries for all 1D parameters in the document.
+   */
+  parameters_json(): string;
+  /**
    * Returns JSON metadata for the canonical CoordinateConventions of the evaluated DrawList.
    */
   conventions_json(): string;
+  /**
+   * Returns JSON array of SceneNodeSummary entries for Parts Hierarchy and MCP inspection.
+   */
+  scene_nodes_json(): string;
   /**
    * Updates a node's linear coverage opacity in [0.0, 1.0].
    */
@@ -32,9 +48,18 @@ export class HayatWasmEngine {
    */
   copy_texture_rgba(texture_id: number): Uint8Array;
   /**
+   * Returns the persisted document revision counter (unchanged by transient parameter previews).
+   */
+  document_revision(): number;
+  /**
    * Returns JSON texture dimensions and byte length for a TextureId.
    */
   texture_meta_json(texture_id: number): string;
+  /**
+   * Executes a canonical versioned CommandEnvelope through hayat-core's single shared path.
+   * Always returns structured JSON `{ status: "ok", result }` or `{ status: "rejected", rejection }`.
+   */
+  apply_command_json(envelope_json: string): string;
   /**
    * Copied Float32Array of canonical top-left UVs [u0, v0, u1, v1, ...].
    */
@@ -48,19 +73,36 @@ export class HayatWasmEngine {
    */
   draw_item_meta_json(index: number): string;
   /**
+   * Sets a transient runtime preview value for a 1D parameter and re-evaluates the DrawList.
+   * Does NOT mutate persisted defaults, keyforms, or document revision.
+   */
+  set_parameter_preview(param_id: number, value: number): string;
+  /**
    * Copied Uint32Array of authored triangle indices.
    */
   copy_draw_item_indices(index: number): Uint32Array;
+  /**
+   * Commits the current effective parameter value as the persisted default in the document.
+   */
+  commit_parameter_default(param_id: number): string;
+  /**
+   * Persists the current evaluated deformation at the effective value as an authored keyform.
+   */
+  commit_parameter_keyform(param_id: number): string;
   /**
    * Copied Float32Array of evaluated canonical XY positions [x0, y0, x1, y1, ...].
    */
   copy_draw_item_positions(index: number): Float32Array;
   /**
+   * Discards the transient preview for a 1D parameter, reverting to its persisted default.
+   */
+  discard_parameter_preview(param_id: number): string;
+  /**
    * Copied Float32Array of column-major 4x4 world matrix.
    */
   copy_draw_item_world_matrix(index: number): Float32Array;
   /**
-   * Constructs an engine handle preloaded with one of the canonical Slice 01 fixtures.
+   * Constructs an engine handle preloaded with one of the canonical Slice 01/02/03 fixtures.
    */
   constructor(fixture_name: string);
   /**
@@ -74,24 +116,34 @@ export type InitInput = RequestInfo | URL | Response | BufferSource | WebAssembl
 export interface InitOutput {
   readonly memory: WebAssembly.Memory;
   readonly __wbg_hayatwasmengine_free: (a: number, b: number) => void;
+  readonly hayatwasmengine_apply_command_json: (a: number, b: number, c: number) => [number, number, number, number];
+  readonly hayatwasmengine_commit_parameter_default: (a: number, b: number) => [number, number, number, number];
+  readonly hayatwasmengine_commit_parameter_keyform: (a: number, b: number) => [number, number, number, number];
   readonly hayatwasmengine_conventions_json: (a: number) => [number, number, number, number];
   readonly hayatwasmengine_copy_draw_item_indices: (a: number, b: number) => [number, number, number, number];
   readonly hayatwasmengine_copy_draw_item_positions: (a: number, b: number) => [number, number, number, number];
   readonly hayatwasmengine_copy_draw_item_uvs: (a: number, b: number) => [number, number, number, number];
   readonly hayatwasmengine_copy_draw_item_world_matrix: (a: number, b: number) => [number, number, number, number];
   readonly hayatwasmengine_copy_texture_rgba: (a: number, b: number) => [number, number, number, number];
+  readonly hayatwasmengine_discard_parameter_preview: (a: number, b: number) => [number, number, number, number];
+  readonly hayatwasmengine_document_revision: (a: number) => number;
   readonly hayatwasmengine_draw_item_count: (a: number) => number;
   readonly hayatwasmengine_draw_item_meta_json: (a: number, b: number) => [number, number, number, number];
   readonly hayatwasmengine_evaluate: (a: number) => [number, number];
+  readonly hayatwasmengine_history_json: (a: number) => [number, number, number, number];
   readonly hayatwasmengine_new: (a: number, b: number) => [number, number, number];
+  readonly hayatwasmengine_parameters_json: (a: number) => [number, number, number, number];
+  readonly hayatwasmengine_project_id: (a: number) => [number, number];
+  readonly hayatwasmengine_scene_nodes_json: (a: number) => [number, number, number, number];
   readonly hayatwasmengine_set_node_opacity: (a: number, b: number, c: number) => [number, number];
   readonly hayatwasmengine_set_node_transform: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number];
+  readonly hayatwasmengine_set_parameter_preview: (a: number, b: number, c: number) => [number, number, number, number];
   readonly hayatwasmengine_texture_meta_json: (a: number, b: number) => [number, number, number, number];
   readonly hayatwasmengine_validate_mesh: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => [number, number, number];
   readonly __wbindgen_export_0: WebAssembly.Table;
-  readonly __wbindgen_malloc: (a: number, b: number) => number;
-  readonly __externref_table_dealloc: (a: number) => void;
   readonly __wbindgen_free: (a: number, b: number, c: number) => void;
+  readonly __externref_table_dealloc: (a: number) => void;
+  readonly __wbindgen_malloc: (a: number, b: number) => number;
   readonly __wbindgen_realloc: (a: number, b: number, c: number, d: number) => number;
   readonly __wbindgen_start: () => void;
 }

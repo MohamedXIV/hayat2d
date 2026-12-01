@@ -1,10 +1,27 @@
+export const COMMAND_SCHEMA_VERSION = 1 as const;
+
 export type FixtureName =
+  | 'deformable-3x3-bend'
   | 'asymmetric-quad'
   | 'mirrored-quad'
   | 'alpha-red-over-blue'
   | 'linear-white-over-black'
   | 'half-alpha-red-transparent'
   | 'transparent-edge';
+
+export interface ParameterSnapshot {
+  paramId: number;
+  name: string;
+  nodeId: number;
+  min: number;
+  max: number;
+  defaultValue: number;
+  effectiveValue: number;
+  isPreviewActive: boolean;
+  documentRevision: number;
+  keyformValues: number[];
+  matchedKeyformIndex: number | null;
+}
 
 export interface CoordinateConventions {
   version: string;
@@ -21,6 +38,134 @@ export interface Transform2DInput {
   /** Positive counterclockwise rotation in radians. */
   rotation: number;
   scale: [number, number];
+}
+
+export interface SceneNodeSummary {
+  nodeId: number;
+  name: string;
+  parentId: number | null;
+  meshId: number;
+  textureId: number;
+  drawOrder: number;
+  transform: Transform2DInput;
+  opacity: number;
+  vertexCount: number;
+  triangleCount: number;
+}
+
+export type CommandActorKind = 'human' | 'mcp_agent';
+
+export interface CommandActor {
+  kind: CommandActorKind;
+  label: string;
+}
+
+export type CommandPayload =
+  | {
+      type: 'set_parameter_default';
+      param_id: number;
+      default_value: number;
+    }
+  | {
+      type: 'commit_parameter_default';
+      param_id: number;
+    }
+  | {
+      type: 'commit_parameter_keyform';
+      param_id: number;
+    }
+  | {
+      type: 'upsert_parameter_keyform';
+      param_id: number;
+      key_value: number;
+      vertex_deltas: [number, number][];
+    }
+  | {
+      type: 'set_node_transform';
+      node_id: number;
+      transform: Transform2DInput;
+    }
+  | {
+      type: 'set_node_opacity';
+      node_id: number;
+      opacity: number;
+    }
+  | {
+      type: 'undo';
+    }
+  | {
+      type: 'redo';
+    };
+
+export interface CommandEnvelope {
+  version: number;
+  command_id: string;
+  project_id: string;
+  base_revision: number;
+  actor: CommandActor;
+  payload: CommandPayload;
+}
+
+export interface CommandHistoryEntry {
+  entryId: number;
+  commandId: string;
+  actor: CommandActor;
+  kind: string;
+  summary: string;
+  revisionBefore: number;
+  revisionAfter: number;
+}
+
+export interface HistoryStateSnapshot {
+  projectId: string;
+  documentRevision: number;
+  maxUndoDepth: number;
+  undoCount: number;
+  redoCount: number;
+  canUndo: boolean;
+  canRedo: boolean;
+  undoStack: CommandHistoryEntry[];
+  redoStack: CommandHistoryEntry[];
+}
+
+export interface CommandApplyResult {
+  commandId: string;
+  projectId: string;
+  revisionBefore: number;
+  revisionAfter: number;
+  deduplicated: boolean;
+  kind: string;
+  summary: string;
+  actor: CommandActor;
+  history: HistoryStateSnapshot;
+  parameters: ParameterSnapshot[];
+}
+
+export type CommandErrorCode =
+  | 'unsupported_version'
+  | 'invalid_command_id'
+  | 'invalid_actor'
+  | 'project_mismatch'
+  | 'revision_conflict'
+  | 'validation_error'
+  | 'unknown_target'
+  | 'nothing_to_undo'
+  | 'nothing_to_redo';
+
+export interface CommandRejection {
+  code: CommandErrorCode;
+  message: string;
+  expectedRevision: number | null;
+  actualRevision: number | null;
+}
+
+export interface SceneInspectionSnapshot {
+  projectId: string;
+  fixtureName: FixtureName;
+  documentRevision: number;
+  nodes: SceneNodeSummary[];
+  parameters: ParameterSnapshot[];
+  history: HistoryStateSnapshot;
 }
 
 /**
@@ -74,7 +219,8 @@ export type HayatSdkErrorCode =
   | 'WASM_INIT_FAILED'
   | 'DISPOSED'
   | 'CORE_VALIDATION_ERROR'
-  | 'INVALID_ARGUMENT';
+  | 'INVALID_ARGUMENT'
+  | 'COMMAND_REJECTED';
 
 export class HayatSdkError extends Error {
   readonly code: HayatSdkErrorCode;
@@ -83,5 +229,15 @@ export class HayatSdkError extends Error {
     super(message, options);
     this.name = 'HayatSdkError';
     this.code = code;
+  }
+}
+
+export class HayatCommandError extends HayatSdkError {
+  readonly rejection: CommandRejection;
+
+  constructor(rejection: CommandRejection) {
+    super('COMMAND_REJECTED', rejection.message);
+    this.name = 'HayatCommandError';
+    this.rejection = rejection;
   }
 }

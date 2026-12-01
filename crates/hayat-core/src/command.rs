@@ -1,0 +1,189 @@
+use crate::ids::{NodeId, ParamId};
+use crate::math::Transform2D;
+use crate::param::ParameterSnapshot;
+use serde::{Deserialize, Serialize};
+
+pub const COMMAND_SCHEMA_VERSION: u32 = 1;
+pub const DEFAULT_MAX_UNDO_DEPTH: usize = 100;
+pub const MAX_IDEMPOTENCY_CACHE_ENTRIES: usize = 512;
+
+/// Canonical origin of a document command so UI and audit trails never guess authorship.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CommandActorKind {
+    Human,
+    McpAgent,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommandActor {
+    pub kind: CommandActorKind,
+    pub label: String,
+}
+
+impl CommandActor {
+    pub fn human(label: impl Into<String>) -> Self {
+        Self {
+            kind: CommandActorKind::Human,
+            label: label.into(),
+        }
+    }
+
+    pub fn mcp_agent(label: impl Into<String>) -> Self {
+        Self {
+            kind: CommandActorKind::McpAgent,
+            label: label.into(),
+        }
+    }
+}
+
+/// Typed, versioned command payloads routed through the single canonical execution path
+/// shared by Studio human interactions and local MCP agent tools.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum CommandPayload {
+    SetParameterDefault {
+        param_id: ParamId,
+        default_value: f32,
+    },
+    CommitParameterDefault {
+        param_id: ParamId,
+    },
+    CommitParameterKeyform {
+        param_id: ParamId,
+    },
+    UpsertParameterKeyform {
+        param_id: ParamId,
+        key_value: f32,
+        vertex_deltas: Vec<[f32; 2]>,
+    },
+    SetNodeTransform {
+        node_id: NodeId,
+        transform: Transform2D,
+    },
+    SetNodeOpacity {
+        node_id: NodeId,
+        opacity: f32,
+    },
+    Undo,
+    Redo,
+}
+
+impl CommandPayload {
+    pub fn kind_name(&self) -> &'static str {
+        match self {
+            Self::SetParameterDefault { .. } => "set_parameter_default",
+            Self::CommitParameterDefault { .. } => "commit_parameter_default",
+            Self::CommitParameterKeyform { .. } => "commit_parameter_keyform",
+            Self::UpsertParameterKeyform { .. } => "upsert_parameter_keyform",
+            Self::SetNodeTransform { .. } => "set_node_transform",
+            Self::SetNodeOpacity { .. } => "set_node_opacity",
+            Self::Undo => "undo",
+            Self::Redo => "redo",
+        }
+    }
+}
+
+/// Canonical command envelope with explicit schema version, idempotency key, target project,
+/// optimistic concurrency revision precondition, and actor attribution.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CommandEnvelope {
+    pub version: u32,
+    pub command_id: String,
+    pub project_id: String,
+    pub base_revision: u32,
+    pub actor: CommandActor,
+    pub payload: CommandPayload,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommandHistoryEntry {
+    pub entry_id: u64,
+    pub command_id: String,
+    pub actor: CommandActor,
+    pub kind: String,
+    pub summary: String,
+    pub revision_before: u32,
+    pub revision_after: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HistoryStateSnapshot {
+    pub project_id: String,
+    pub document_revision: u32,
+    pub max_undo_depth: usize,
+    pub undo_count: usize,
+    pub redo_count: usize,
+    pub can_undo: bool,
+    pub can_redo: bool,
+    pub undo_stack: Vec<CommandHistoryEntry>,
+    pub redo_stack: Vec<CommandHistoryEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CommandApplyResult {
+    pub command_id: String,
+    pub project_id: String,
+    pub revision_before: u32,
+    pub revision_after: u32,
+    pub deduplicated: bool,
+    pub kind: String,
+    pub summary: String,
+    pub actor: CommandActor,
+    pub history: HistoryStateSnapshot,
+    pub parameters: Vec<ParameterSnapshot>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CommandErrorCode {
+    UnsupportedVersion,
+    InvalidCommandId,
+    InvalidActor,
+    ProjectMismatch,
+    RevisionConflict,
+    ValidationError,
+    UnknownTarget,
+    NothingToUndo,
+    NothingToRedo,
+}
+
+/// Structured, atomic rejection returned when a command fails validation or preconditions.
+/// Guaranteed to leave the document, parameters, and undo/redo history completely unchanged.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommandRejection {
+    pub code: CommandErrorCode,
+    pub message: String,
+    pub expected_revision: Option<u32>,
+    pub actual_revision: Option<u32>,
+}
+
+impl CommandRejection {
+    pub fn new(code: CommandErrorCode, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            expected_revision: None,
+            actual_revision: None,
+        }
+    }
+
+    pub fn revision_conflict(expected: u32, actual: u32) -> Self {
+        Self {
+            code: CommandErrorCode::RevisionConflict,
+            message: format!(
+                "revision conflict: command expected base_revision {expected}, but document is at revision {actual}"
+            ),
+            expected_revision: Some(expected),
+            actual_revision: Some(actual),
+        }
+    }
+}
+
+impl std::fmt::Display for CommandRejection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.message)
+    }
+}
+
+impl std::error::Error for CommandRejection {}

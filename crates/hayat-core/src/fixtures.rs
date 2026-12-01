@@ -1,7 +1,8 @@
 use crate::error::CoreError;
-use crate::ids::{MeshId, NodeId, TextureId};
+use crate::ids::{MeshId, NodeId, ParamId, TextureId};
 use crate::math::Transform2D;
 use crate::mesh::MeshRestData;
+use crate::param::{InterpolateMode, Keyform1D, Parameter1D};
 use crate::scene::{CoreDocument, SceneNode, TextureAsset};
 
 /// Canonical asymmetric quad geometry defined in docs/ENGINE_CONTRACT.md v0.1:
@@ -194,6 +195,97 @@ pub fn transparent_edge_filtering_fixture() -> Result<CoreDocument, CoreError> {
     Ok(doc)
 }
 
+/// Canonical 3x3 subdivided mesh covering [-1, 1] x [-1, 1]:
+/// - 4x4 = 16 vertices ordered bottom-to-top (row 0..=3), left-to-right (col 0..=3)
+/// - Canonical top-left UVs: u = col / 3, v = 1 - row / 3
+/// - 9 cells x 2 CCW triangles = 18 triangles (54 indices), rest signed area = 4.0
+pub fn grid_3x3_unit_mesh(id: MeshId) -> Result<MeshRestData, CoreError> {
+    let mut positions = Vec::with_capacity(16);
+    let mut uvs = Vec::with_capacity(16);
+    for row in 0..4usize {
+        let t_y = (row as f32) / 3.0;
+        let y = -1.0 + 2.0 * t_y;
+        let v = 1.0 - t_y;
+        for col in 0..4usize {
+            let t_x = (col as f32) / 3.0;
+            let x = -1.0 + 2.0 * t_x;
+            let u = t_x;
+            positions.push([x, y]);
+            uvs.push([u, v]);
+        }
+    }
+
+    let mut indices = Vec::with_capacity(9 * 6);
+    for row in 0..3u32 {
+        for col in 0..3u32 {
+            let bl = row * 4 + col;
+            let br = row * 4 + (col + 1);
+            let tr = (row + 1) * 4 + (col + 1);
+            let tl = (row + 1) * 4 + col;
+            indices.extend_from_slice(&[bl, br, tr, bl, tr, tl]);
+        }
+    }
+
+    MeshRestData::new(id, positions, uvs, indices)
+}
+
+/// Analytic keyform delta formula for the Slice 02 `Bend` parameter at knot `k` in [-1, 1]:
+/// - `dx = k * 0.45 * y^2` (top & bottom rows bend smoothly horizontally into a C-curve)
+/// - `dy = -|k| * 0.12 * x^2` (symmetric vertical compression at left/right edges)
+pub fn bend_3x3_analytic_deltas(rest_positions: &[[f32; 2]], k: f32) -> Vec<[f32; 2]> {
+    rest_positions
+        .iter()
+        .map(|[x, y]| [k * 0.45 * y * y, -k.abs() * 0.12 * x * x])
+        .collect()
+}
+
+/// Fixture 7 (Slice 02): 3x3 deformable living mesh driven by a 1D `Bend` parameter [-1, 1]
+/// with authored keyforms at -1.0 (Bend Left), 0.0 (Neutral), and +1.0 (Bend Right).
+pub fn deformable_bend_3x3_fixture() -> Result<CoreDocument, CoreError> {
+    let mut doc = CoreDocument::new();
+    doc.add_texture(asymmetric_four_color_texture(TextureId(1))?)?;
+    let mesh = grid_3x3_unit_mesh(MeshId(1))?;
+    let rest_positions = mesh.positions.clone();
+    doc.add_mesh(mesh)?;
+    doc.add_node(SceneNode {
+        id: NodeId(1),
+        name: "Bendable 3x3 Living Mesh".to_string(),
+        parent_id: None,
+        mesh_id: MeshId(1),
+        texture_id: TextureId(1),
+        transform: Transform2D::default(),
+        draw_order: 0,
+        linear_tint: [1.0, 1.0, 1.0],
+        opacity: 1.0,
+    })?;
+
+    let bend_param = Parameter1D::new(
+        ParamId(1),
+        "Bend",
+        NodeId(1),
+        -1.0,
+        1.0,
+        0.0,
+        InterpolateMode::Linear,
+        vec![
+            Keyform1D {
+                key_value: -1.0,
+                vertex_deltas: bend_3x3_analytic_deltas(&rest_positions, -1.0),
+            },
+            Keyform1D {
+                key_value: 0.0,
+                vertex_deltas: bend_3x3_analytic_deltas(&rest_positions, 0.0),
+            },
+            Keyform1D {
+                key_value: 1.0,
+                vertex_deltas: bend_3x3_analytic_deltas(&rest_positions, 1.0),
+            },
+        ],
+    )?;
+    doc.add_parameter(bend_param)?;
+    Ok(doc)
+}
+
 pub fn build_named_fixture(name: &str) -> Result<CoreDocument, CoreError> {
     match name {
         "asymmetric-quad" => asymmetric_quad_fixture(),
@@ -202,6 +294,7 @@ pub fn build_named_fixture(name: &str) -> Result<CoreDocument, CoreError> {
         "linear-white-over-black" => linear_white_over_black_fixture(),
         "half-alpha-red-transparent" => half_alpha_red_transparent_fixture(),
         "transparent-edge" => transparent_edge_filtering_fixture(),
+        "deformable-3x3-bend" => deformable_bend_3x3_fixture(),
         _ => Err(CoreError::UnknownFixture {
             name: name.to_string(),
         }),

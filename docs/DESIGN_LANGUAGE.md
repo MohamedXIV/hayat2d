@@ -64,7 +64,7 @@ Recommended families: background, surface, foreground, muted-foreground, border,
 
 Brand coral is not automatically destructive red; error and delete states must have distinct semantic styling and text/icons. Agent authorship must be labeled, not merely purple. Overlay colors are separate from UI theme colors so a mesh remains visible on any artwork. Selection uses outline, shape or icon in addition to color.
 
-Use shadcn/ui and Tailwind through semantic CSS variables. Keep visual tokens out of the engine's document model and draw-list mathematics. Do not add a styling framework just for decorative effects.
+Use HeroUI v3 (`@heroui/react`, `@heroui/styles`) and Tailwind CSS v4 through Living Coral semantic CSS variables, overriding default radii where needed to preserve precise Studio geometry. Keep visual tokens out of the engine's document model and draw-list mathematics. Do not add a styling framework just for decorative effects.
 
 ## 5. Typography, geometry and motion
 

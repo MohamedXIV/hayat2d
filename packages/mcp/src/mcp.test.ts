@@ -1,0 +1,187 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+import { HayatEngine } from '@hayat2d/sdk';
+import { DirectWasmTarget, createHayatMcpServer } from './server';
+
+function parseToolJson(result: Awaited<ReturnType<Client['callTool']>>) {
+  const content = result.content as Array<{ type: string; text?: string }>;
+  assert.ok(content.length > 0, 'tool returned empty content');
+  assert.equal(content[0].type, 'text');
+  return JSON.parse(content[0].text ?? '{}');
+}
+
+test('Slice 03 #23: Real MCP client lists only safe scoped tools and edits parameter via shared Rust command path', async () => {
+  const engine = await HayatEngine.createFixture('deformable-3x3-bend');
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  const target = new DirectWasmTarget(engine, {
+    expectedToken: 'ephemeral-test-token',
+    providedToken: 'ephemeral-test-token',
+  });
+  const server = createHayatMcpServer(target, { agentLabel: 'Test MCP Agent' });
+  const client = new Client({ name: 'hayat2d-test-client', version: '0.1.0' });
+
+  try {
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+
+    // 1. List tools: strictly scoped, zero shell/filesystem tools
+    const listed = await client.listTools();
+    const names = listed.tools.map((t) => t.name).sort();
+    assert.deepEqual(names, [
+      'apply_parameter_command',
+      'inspect_scene',
+      'redo_command',
+      'undo_command',
+    ]);
+
+    // 2. Inspect scene via real MCP tool
+    const inspectRes = await client.callTool({ name: 'inspect_scene', arguments: {} });
+    assert.notEqual(inspectRes.isError, true);
+    const inspected = parseToolJson(inspectRes);
+    assert.equal(inspected.ok, true);
+    assert.equal(inspected.snapshot.documentRevision, 1);
+    assert.equal(inspected.snapshot.parameters[0].name, 'Bend');
+    assert.equal(inspected.snapshot.parameters[0].defaultValue, 0);
+
+    // 3. Apply valid parameter edit through canonical shared command path
+    const applyRes = await client.callTool({
+      name: 'apply_parameter_command',
+      arguments: {
+        action: 'set_parameter_default',
+        command_id: 'mcp-edit-001',
+        base_revision: 1,
+        param_id: 1,
+        default_value: 0.75,
+      },
+    });
+    assert.notEqual(applyRes.isError, true);
+    const applied = parseToolJson(applyRes);
+    assert.equal(applied.ok, true);
+    assert.equal(applied.result.revisionAfter, 2);
+    assert.equal(applied.result.deduplicated, false);
+    assert.equal(applied.result.actor.kind, 'mcp_agent');
+    assert.equal(engine.getParameters()[0].defaultValue, 0.75);
+
+    // 4. Retry with same command_id is deduplicated and cannot apply twice
+    const retryRes = await client.callTool({
+      name: 'apply_parameter_command',
+      arguments: {
+        action: 'set_parameter_default',
+        command_id: 'mcp-edit-001',
+        base_revision: 1,
+        param_id: 1,
+        default_value: 0.75,
+      },
+    });
+    const retried = parseToolJson(retryRes);
+    assert.equal(retried.ok, true);
+    assert.equal(retried.result.deduplicated, true);
+    assert.equal(engine.getDocumentRevision(), 2);
+
+    // 5. Invalid out-of-range value rejected atomically
+    const badRes = await client.callTool({
+      name: 'apply_parameter_command',
+      arguments: {
+        action: 'set_parameter_default',
+        command_id: 'mcp-edit-bad',
+        base_revision: 2,
+        param_id: 1,
+        default_value: 42.0,
+      },
+    });
+    assert.equal(badRes.isError, true);
+    const badBody = parseToolJson(badRes);
+    assert.equal(badBody.code, 'validation_error');
+    assert.equal(engine.getDocumentRevision(), 2);
+
+    // 6. Stale base_revision rejected with RevisionConflict
+    const staleRes = await client.callTool({
+      name: 'apply_parameter_command',
+      arguments: {
+        action: 'set_parameter_default',
+        command_id: 'mcp-edit-stale',
+        base_revision: 1,
+        param_id: 1,
+        default_value: -0.25,
+      },
+    });
+    assert.equal(staleRes.isError, true);
+    const staleBody = parseToolJson(staleRes);
+    assert.equal(staleBody.code, 'revision_conflict');
+    assert.equal(staleBody.rejection.expectedRevision, 1);
+    assert.equal(staleBody.rejection.actualRevision, 2);
+
+    // 7. Undo via MCP restores 0.0 cleanly
+    const undoRes = await client.callTool({
+      name: 'undo_command',
+      arguments: { command_id: 'mcp-undo-1', base_revision: 2 },
+    });
+    assert.notEqual(undoRes.isError, true);
+    assert.equal(engine.getParameters()[0].defaultValue, 0);
+    assert.equal(engine.getDocumentRevision(), 3);
+
+    // 8. Revoking authorization immediately rejects subsequent MCP calls
+    target.revoke();
+    const afterRevoke = await client.callTool({ name: 'inspect_scene', arguments: {} });
+    assert.equal(afterRevoke.isError, true);
+    const revokeBody = parseToolJson(afterRevoke);
+    assert.equal(revokeBody.code, 'UNAUTHORIZED');
+    assert.equal(revokeBody.status, 401);
+  } finally {
+    await client.close();
+    await server.close();
+    engine.dispose();
+  }
+});
+
+test('Slice 03 #23: Unauthorized MCP token is rejected before inspecting or mutating state', async () => {
+  const engine = await HayatEngine.createFixture('deformable-3x3-bend');
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  const target = new DirectWasmTarget(engine, {
+    expectedToken: 'valid-secret-token',
+    providedToken: 'wrong-token',
+  });
+  const server = createHayatMcpServer(target);
+  const client = new Client({ name: 'unauthorized-client', version: '0.1.0' });
+
+  try {
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+    const res = await client.callTool({ name: 'inspect_scene', arguments: {} });
+    assert.equal(res.isError, true);
+    const body = parseToolJson(res);
+    assert.equal(body.code, 'UNAUTHORIZED');
+    assert.equal(body.status, 401);
+  } finally {
+    await client.close();
+    await server.close();
+    engine.dispose();
+  }
+});
+
+test('Slice 03 #23: Real stdio subprocess MCP transport round-trip', async () => {
+  const transport = new StdioClientTransport({
+    command: 'npx',
+    args: ['tsx', 'src/cli.ts'],
+    cwd: process.cwd(),
+    env: {
+      ...process.env,
+      HAYAT_MCP_DIRECT_FIXTURE: 'deformable-3x3-bend',
+    },
+  });
+  const client = new Client({ name: 'stdio-client', version: '0.1.0' });
+
+  try {
+    await client.connect(transport);
+    const listed = await client.listTools();
+    assert.equal(listed.tools.length, 4);
+
+    const inspectRes = await client.callTool({ name: 'inspect_scene', arguments: {} });
+    const inspected = parseToolJson(inspectRes);
+    assert.equal(inspected.ok, true);
+    assert.equal(inspected.snapshot.parameters[0].name, 'Bend');
+  } finally {
+    await client.close();
+  }
+});

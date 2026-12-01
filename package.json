@@ -3,13 +3,19 @@
   "private": true,
   "version": "0.1.0",
   "license": "BSD-2-Clause",
+  "workspaces": [
+    "apps/*",
+    "packages/*"
+  ],
   "scripts": {
-    "dev": "pnpm --filter @hayat2d/studio dev",
-    "build": "pnpm --filter @hayat2d/studio build",
+    "dev": "npm --prefix apps/studio run dev",
+    "build": "npm --prefix apps/studio run build",
+    "start": "npm --prefix apps/studio run start",
     "build:wasm": "bash scripts/build-wasm.sh",
-    "build:all": "bash scripts/build-wasm.sh && pnpm -r build",
+    "build:all": "bash scripts/build-wasm.sh && npm --prefix apps/studio run build",
     "test:rust": "cargo test --workspace",
-    "test:sdk": "pnpm --filter @hayat2d/sdk test",
-    "lint": "pnpm -r typecheck"
+    "test:sdk": "npm --prefix packages/sdk test",
+    "test:renderer": "npm --prefix packages/renderer-babylon test",
+    "lint": "npm --prefix packages/sdk run typecheck && npm --prefix packages/renderer-babylon run typecheck && npm --prefix apps/studio run typecheck"
   }
 }
