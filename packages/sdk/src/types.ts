@@ -4,6 +4,7 @@ export const HAYAT_FORMAT_VERSION = 1 as const;
 
 export type FixtureName =
   | 'coral-puppet'
+  | 'clipping-mask-blend'
   | 'deformable-3x3-bend'
   | 'asymmetric-quad'
   | 'mirrored-quad'
@@ -12,6 +13,10 @@ export type FixtureName =
   | 'half-alpha-red-transparent'
   | 'transparent-edge'
   | 'loaded-project';
+
+export type BlendMode = 'normal' | 'multiply' | 'screen' | 'additive';
+
+export type MaskMode = 'none' | 'mask' | 'dodge_mask';
 
 export interface ParameterSnapshot {
   paramId: number;
@@ -50,6 +55,25 @@ export interface Parameter2DSnapshot {
 export interface VertexSculptEdit {
   vertex_index: number;
   world_position: [number, number];
+}
+
+export interface WarpHandleEdit {
+  handle_index: number;
+  world_position: [number, number];
+}
+
+export interface WarpDeformerSnapshot {
+  deformerId: number;
+  name: string;
+  parentNodeId: number | null;
+  targetNodeIds: number[];
+  cols: number;
+  rows: number;
+  bounds: [number, number, number, number];
+  enabled: boolean;
+  restPointsWorld: [number, number][];
+  evaluatedPointsWorld: [number, number][];
+  baseOffsets: [number, number][];
 }
 
 export type PhysicsDriverSource =
@@ -146,6 +170,10 @@ export interface SceneNodeSummary {
   effectiveVisible: boolean;
   vertexCount: number;
   triangleCount: number;
+  blendMode: BlendMode;
+  maskMode: MaskMode;
+  maskThreshold: number;
+  maskSourceIds: number[];
 }
 
 export type CommandActorKind = 'human' | 'mcp_agent';
@@ -259,6 +287,46 @@ export type CommandPayload =
       time: number;
     }
   | {
+      type: 'set_node_blend_mode';
+      node_id: number;
+      blend_mode: BlendMode;
+    }
+  | {
+      type: 'set_node_masking';
+      node_id: number;
+      mask_mode: MaskMode;
+      mask_threshold: number;
+      mask_source_ids: number[];
+    }
+  | {
+      type: 'create_warp_deformer';
+      name: string;
+      parent_node_id?: number | null;
+      target_node_ids: number[];
+      cols: number;
+      rows: number;
+      bounds?: [number, number, number, number] | null;
+    }
+  | {
+      type: 'set_warp_deformer_handles';
+      deformer_id: number;
+      edits: WarpHandleEdit[];
+    }
+  | {
+      type: 'set_warp_deformer_config';
+      deformer_id: number;
+      enabled: boolean;
+      target_node_ids: number[];
+    }
+  | {
+      type: 'reset_warp_deformer';
+      deformer_id: number;
+    }
+  | {
+      type: 'delete_warp_deformer';
+      deformer_id: number;
+    }
+  | {
       type: 'undo';
     }
   | {
@@ -351,6 +419,7 @@ export interface SceneInspectionSnapshot {
   parameters2D: Parameter2DSnapshot[];
   physicsRigs: PhysicsRigSnapshot[];
   timeline: TimelineSnapshot | null;
+  warpDeformers: WarpDeformerSnapshot[];
   history: HistoryStateSnapshot;
 }
 
@@ -375,11 +444,16 @@ export interface DrawItemSnapshot {
   opacity: number;
   restSignedArea: number;
   evaluatedSignedArea: number;
+  blendMode: BlendMode;
+  maskMode: MaskMode;
+  maskThreshold: number;
+  maskSourceIds: number[];
 }
 
 export interface DrawListSnapshot {
   conventions: CoordinateConventions;
   items: DrawItemSnapshot[];
+  maskOnlyItems: DrawItemSnapshot[];
 }
 
 export interface TextureSnapshot {
@@ -399,6 +473,21 @@ export interface WasmArtifactMeta {
   wasmFile: string;
   sizeBytes: number;
   sha256: string;
+}
+
+export interface RuntimeExportStats {
+  partCount: number;
+  textureCount: number;
+  meshCount: number;
+  vertexCount: number;
+  triangleCount: number;
+  parameter1DCount: number;
+  parameter2DCount: number;
+  physicsRigCount: number;
+  clipCount: number;
+  warpDeformerCount: number;
+  prunedTextures: number;
+  prunedMeshes: number;
 }
 
 export type HayatSdkErrorCode =

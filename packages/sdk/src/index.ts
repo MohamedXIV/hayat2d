@@ -4,6 +4,7 @@ import {
   COMMAND_SCHEMA_VERSION,
   HayatCommandError,
   HayatSdkError,
+  type BlendMode,
   type CommandActor,
   type CommandApplyResult,
   type CommandEnvelope,
@@ -15,11 +16,13 @@ import {
   type DrawListSnapshot,
   type FixtureName,
   type HistoryStateSnapshot,
+  type MaskMode,
   type Parameter2DSnapshot,
   type ParameterSnapshot,
   type PhysicsDriverSource,
   type PhysicsRigSnapshot,
   type PsdImportReport,
+  type RuntimeExportStats,
   type SceneInspectionSnapshot,
   type SceneNodeSummary,
   type TextureSnapshot,
@@ -28,6 +31,7 @@ import {
   type TimelineTarget,
   type TimelineTrackSnapshot,
   type Transform2DInput,
+  type WarpDeformerSnapshot,
   type WasmArtifactMeta,
 } from './types';
 
@@ -49,6 +53,10 @@ interface RawDrawItemMeta {
   opacity: number;
   rest_signed_area: number;
   evaluated_signed_area: number;
+  blend_mode: BlendMode;
+  mask_mode: MaskMode;
+  mask_threshold: number;
+  mask_source_ids: number[];
 }
 
 interface RawTextureMeta {
@@ -133,6 +141,20 @@ interface RawTimelineSnapshot {
   tracks: RawTimelineTrackSnapshot[];
 }
 
+interface RawWarpDeformerSnapshot {
+  deformer_id: number;
+  name: string;
+  parent_node_id: number | null;
+  target_node_ids: number[];
+  cols: number;
+  rows: number;
+  bounds: [number, number, number, number];
+  enabled: boolean;
+  rest_points_world: [number, number][];
+  evaluated_points_world: [number, number][];
+  base_offsets: [number, number][];
+}
+
 interface RawSceneNodeSummary {
   node_id: number;
   name: string;
@@ -149,6 +171,10 @@ interface RawSceneNodeSummary {
   effective_visible: boolean;
   vertex_count: number;
   triangle_count: number;
+  blend_mode: BlendMode;
+  mask_mode: MaskMode;
+  mask_threshold: number;
+  mask_source_ids: number[];
 }
 
 interface RawCommandHistoryEntry {
@@ -282,6 +308,22 @@ function mapTimelineSnapshot(raw: RawTimelineSnapshot): TimelineSnapshot {
   };
 }
 
+function mapWarpDeformerSnapshot(raw: RawWarpDeformerSnapshot): WarpDeformerSnapshot {
+  return {
+    deformerId: raw.deformer_id,
+    name: raw.name,
+    parentNodeId: raw.parent_node_id,
+    targetNodeIds: raw.target_node_ids,
+    cols: raw.cols,
+    rows: raw.rows,
+    bounds: raw.bounds,
+    enabled: raw.enabled,
+    restPointsWorld: raw.rest_points_world,
+    evaluatedPointsWorld: raw.evaluated_points_world,
+    baseOffsets: raw.base_offsets,
+  };
+}
+
 function mapSceneNodeSummary(raw: RawSceneNodeSummary): SceneNodeSummary {
   return {
     nodeId: raw.node_id,
@@ -299,6 +341,10 @@ function mapSceneNodeSummary(raw: RawSceneNodeSummary): SceneNodeSummary {
     effectiveVisible: raw.effective_visible,
     vertexCount: raw.vertex_count,
     triangleCount: raw.triangle_count,
+    blendMode: raw.blend_mode ?? 'normal',
+    maskMode: raw.mask_mode ?? 'none',
+    maskThreshold: raw.mask_threshold ?? 0.5,
+    maskSourceIds: raw.mask_source_ids ?? [],
   };
 }
 
@@ -457,6 +503,22 @@ export class HayatEngine {
   }
 
   /**
+   * Loads and validates a minimal `HAYAT2D_RUNTIME` v1 JSON bundle into a playable WASM engine.
+   */
+  static async fromRuntimeBundleJson(
+    bundleJson: string,
+    wasmSource?: BufferSource | URL | string
+  ): Promise<HayatEngine> {
+    await initHayatWasm(wasmSource);
+    try {
+      const handle = HayatWasmEngine.from_runtime_bundle_json(bundleJson);
+      return new HayatEngine(handle, 'loaded-project');
+    } catch (err) {
+      throw normalizeCoreError(err);
+    }
+  }
+
+  /**
    * Imports a binary Adobe Photoshop PSD v1 (`8BPS`) file into a Hayat2D document,
    * auto-meshing every opaque layer and returning an explicit compatibility loss report.
    */
@@ -548,6 +610,26 @@ export class HayatEngine {
     }
   }
 
+  /** Applies a transient runtime opacity preview in [0, 1] without bumping documentRevision. */
+  setNodeOpacityPreview(nodeId: number, opacity: number): void {
+    const handle = this.requireHandle();
+    try {
+      handle.set_node_opacity_preview(nodeId, opacity);
+    } catch (err) {
+      throw normalizeCoreError(err);
+    }
+  }
+
+  /** Clears a transient opacity preview, reverting evaluation to persisted node opacity. */
+  clearNodeOpacityPreview(nodeId: number): void {
+    const handle = this.requireHandle();
+    try {
+      handle.clear_node_opacity_preview(nodeId);
+    } catch (err) {
+      throw normalizeCoreError(err);
+    }
+  }
+
   validateMesh(
     meshId: number,
     positions: Float32Array,
@@ -613,6 +695,17 @@ export class HayatEngine {
     }
   }
 
+  /** Returns immutable evaluated snapshots of all hierarchical Warp Deformer cages in Rust core. */
+  getWarpDeformers(): WarpDeformerSnapshot[] {
+    const handle = this.requireHandle();
+    try {
+      const raw = JSON.parse(handle.warp_deformers_json()) as RawWarpDeformerSnapshot[];
+      return raw.map(mapWarpDeformerSnapshot);
+    } catch (err) {
+      throw normalizeCoreError(err);
+    }
+  }
+
   /** True when all enabled spring physics rigs are settled at equilibrium (safe to auto-sleep rAF). */
   isPhysicsSettled(): boolean {
     return this.requireHandle().is_physics_settled();
@@ -669,6 +762,43 @@ export class HayatEngine {
     }
   }
 
+  /** Applies a transient spring physics rig config preview without bumping documentRevision. */
+  setPhysicsRigPreview(config: {
+    rigId: number;
+    enabled: boolean;
+    stiffness: number;
+    damping: number;
+    inputGain: number;
+    velocityGain: number;
+  }): PhysicsRigSnapshot {
+    const handle = this.requireHandle();
+    try {
+      const raw = JSON.parse(
+        handle.set_physics_rig_preview(
+          config.rigId,
+          config.enabled,
+          config.stiffness,
+          config.damping,
+          config.inputGain,
+          config.velocityGain
+        )
+      ) as RawPhysicsRigSnapshot;
+      return mapPhysicsRigSnapshot(raw);
+    } catch (err) {
+      throw normalizeCoreError(err);
+    }
+  }
+
+  /** Clears a transient spring physics rig config preview, restoring persisted config. */
+  clearPhysicsRigPreview(rigId: number): void {
+    const handle = this.requireHandle();
+    try {
+      handle.clear_physics_rig_preview(rigId);
+    } catch (err) {
+      throw normalizeCoreError(err);
+    }
+  }
+
   /** Returns read-only scene node metadata for Parts Hierarchy and MCP inspection. */
   getSceneNodes(): SceneNodeSummary[] {
     const handle = this.requireHandle();
@@ -702,6 +832,7 @@ export class HayatEngine {
       parameters2D: this.getParameters2D(),
       physicsRigs: this.getPhysicsRigs(),
       timeline: this.getTimeline(),
+      warpDeformers: this.getWarpDeformers(),
       history: this.getHistory(),
     };
   }
@@ -750,6 +881,55 @@ export class HayatEngine {
     const handle = this.requireHandle();
     try {
       return handle.serialize_document_json();
+    } catch (err) {
+      throw normalizeCoreError(err);
+    }
+  }
+
+  /**
+   * Packages the active rig into a minimal, pruned `HAYAT2D_RUNTIME` v1 JSON bundle for web players.
+   */
+  exportRuntimeBundleJson(): string {
+    const handle = this.requireHandle();
+    try {
+      return handle.export_runtime_bundle_json();
+    } catch (err) {
+      throw normalizeCoreError(err);
+    }
+  }
+
+  /** Returns deterministic runtime export statistics for the active rig. */
+  getRuntimeExportStats(): RuntimeExportStats {
+    const handle = this.requireHandle();
+    try {
+      const raw = JSON.parse(handle.runtime_export_stats_json()) as {
+        part_count: number;
+        texture_count: number;
+        mesh_count: number;
+        vertex_count: number;
+        triangle_count: number;
+        parameter_1d_count: number;
+        parameter_2d_count: number;
+        physics_rig_count: number;
+        clip_count: number;
+        warp_deformer_count?: number;
+        pruned_textures: number;
+        pruned_meshes: number;
+      };
+      return {
+        partCount: raw.part_count,
+        textureCount: raw.texture_count,
+        meshCount: raw.mesh_count,
+        vertexCount: raw.vertex_count,
+        triangleCount: raw.triangle_count,
+        parameter1DCount: raw.parameter_1d_count,
+        parameter2DCount: raw.parameter_2d_count,
+        physicsRigCount: raw.physics_rig_count,
+        clipCount: raw.clip_count,
+        warpDeformerCount: raw.warp_deformer_count ?? 0,
+        prunedTextures: raw.pruned_textures,
+        prunedMeshes: raw.pruned_meshes,
+      };
     } catch (err) {
       throw normalizeCoreError(err);
     }
@@ -998,6 +1178,52 @@ export class HayatEngine {
     }
   }
 
+  /** Picks the closest evaluated Warp Deformer handle within `maxWorldDist` of `(worldX, worldY)`. */
+  pickWarpHandleAtWorld(
+    deformerId: number,
+    worldX: number,
+    worldY: number,
+    maxWorldDist: number
+  ): number | null {
+    const handle = this.requireHandle();
+    try {
+      const picked = handle.pick_warp_handle_at_world(
+        deformerId,
+        worldX,
+        worldY,
+        maxWorldDist
+      );
+      return picked === undefined ? null : picked;
+    } catch (err) {
+      throw normalizeCoreError(err);
+    }
+  }
+
+  /** Applies a live world-space drag preview for a single Warp Deformer handle without bumping revision. */
+  setWarpHandlePreview(
+    deformerId: number,
+    handleIndex: number,
+    worldX: number,
+    worldY: number
+  ): void {
+    const handle = this.requireHandle();
+    try {
+      handle.set_warp_handle_preview(deformerId, handleIndex, worldX, worldY);
+    } catch (err) {
+      throw normalizeCoreError(err);
+    }
+  }
+
+  /** Clears any active transient Warp Deformer handle drag preview and re-evaluates the DrawList. */
+  clearWarpPreview(): void {
+    const handle = this.requireHandle();
+    try {
+      handle.clear_warp_preview();
+    } catch (err) {
+      throw normalizeCoreError(err);
+    }
+  }
+
   /**
    * Returns an immutable DrawList snapshot with freshly copied typed arrays.
    * Safe to retain across future WASM allocations or engine disposal.
@@ -1027,10 +1253,41 @@ export class HayatEngine {
           opacity: meta.opacity,
           restSignedArea: meta.rest_signed_area,
           evaluatedSignedArea: meta.evaluated_signed_area,
+          blendMode: meta.blend_mode ?? 'normal',
+          maskMode: meta.mask_mode ?? 'none',
+          maskThreshold: meta.mask_threshold ?? 0.5,
+          maskSourceIds: meta.mask_source_ids ?? [],
         });
       }
 
-      return { conventions, items };
+      const maskCount = handle.mask_only_item_count();
+      const maskOnlyItems: DrawItemSnapshot[] = [];
+      for (let i = 0; i < maskCount; i++) {
+        const meta = JSON.parse(handle.mask_only_item_meta_json(i)) as RawDrawItemMeta;
+        maskOnlyItems.push({
+          nodeId: meta.node_id,
+          nodeName: meta.node_name,
+          meshId: meta.mesh_id,
+          textureId: meta.texture_id,
+          drawOrder: meta.draw_order,
+          vertexCount: meta.vertex_count,
+          indexCount: meta.index_count,
+          positions: handle.copy_mask_only_item_positions(i),
+          uvs: handle.copy_mask_only_item_uvs(i),
+          indices: handle.copy_mask_only_item_indices(i),
+          worldMatrix: handle.copy_mask_only_item_world_matrix(i),
+          linearTint: meta.linear_tint,
+          opacity: meta.opacity,
+          restSignedArea: meta.rest_signed_area,
+          evaluatedSignedArea: meta.evaluated_signed_area,
+          blendMode: meta.blend_mode ?? 'normal',
+          maskMode: meta.mask_mode ?? 'none',
+          maskThreshold: meta.mask_threshold ?? 0.5,
+          maskSourceIds: meta.mask_source_ids ?? [],
+        });
+      }
+
+      return { conventions, items, maskOnlyItems };
     } catch (err) {
       throw normalizeCoreError(err);
     }

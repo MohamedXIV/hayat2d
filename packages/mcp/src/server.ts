@@ -284,7 +284,7 @@ export function createHayatMcpServer(
   // 2. Canonical shared parameter & scene-graph command tool
   server.tool(
     'apply_parameter_command',
-    'Apply a validated canonical command to the active Hayat2D document (1D/2D parameters, keyforms, spring physics tuning, timeline keyframes, vertex sculpting, auto-meshing, or part transform, opacity, visibility, draw order, reparenting, rename) with optimistic base_revision and idempotent command_id.',
+    'Apply a validated canonical command to the active Hayat2D document (1D/2D parameters, keyforms, spring physics tuning, timeline keyframes, vertex sculpting, warp deformer cages, auto-meshing, or part transform, opacity, visibility, draw order, blend mode, clipping masks, reparenting, rename) with optimistic base_revision and idempotent command_id.',
     {
       action: z.enum([
         'set_parameter_default',
@@ -298,9 +298,16 @@ export function createHayatMcpServer(
         'set_node_opacity',
         'set_node_visibility',
         'set_node_draw_order',
+        'set_node_blend_mode',
+        'set_node_masking',
         'reparent_node',
         'rename_node',
         'auto_mesh_node',
+        'create_warp_deformer',
+        'set_warp_deformer_handles',
+        'set_warp_deformer_config',
+        'reset_warp_deformer',
+        'delete_warp_deformer',
       ]),
       command_id: z.string().min(1).max(128).optional(),
       base_revision: z.number().int().min(1),
@@ -328,11 +335,33 @@ export function createHayatMcpServer(
         )
         .min(1)
         .optional(),
+      deformer_id: z.number().int().positive().optional(),
+      parent_node_id: z.number().int().positive().nullable().optional(),
+      target_node_ids: z.array(z.number().int().positive()).optional(),
+      cols: z.number().int().min(2).max(8).optional(),
+      rows: z.number().int().min(2).max(8).optional(),
+      bounds: z
+        .tuple([FiniteNumberSchema, FiniteNumberSchema, FiniteNumberSchema, FiniteNumberSchema])
+        .nullable()
+        .optional(),
+      warp_edits: z
+        .array(
+          z.object({
+            handle_index: z.number().int().min(0),
+            world_position: z.tuple([FiniteNumberSchema, FiniteNumberSchema]),
+          })
+        )
+        .min(1)
+        .optional(),
       node_id: z.number().int().positive().optional(),
       parent_id: z.number().int().positive().nullable().optional(),
       opacity: FiniteNumberSchema.optional(),
       visible: z.boolean().optional(),
       draw_order: z.number().int().optional(),
+      blend_mode: z.enum(['normal', 'multiply', 'screen', 'additive']).optional(),
+      mask_mode: z.enum(['none', 'mask', 'dodge_mask']).optional(),
+      mask_threshold: FiniteNumberSchema.optional(),
+      mask_source_ids: z.array(z.number().int().positive()).optional(),
       name: z.string().min(1).max(64).optional(),
       density: z.number().int().min(2).max(12).optional(),
       alpha_threshold: z.number().int().min(0).max(255).optional(),
@@ -507,6 +536,34 @@ export function createHayatMcpServer(
             node_id: args.node_id,
             draw_order: args.draw_order,
           };
+        } else if (args.action === 'set_node_blend_mode') {
+          if (args.node_id === undefined || args.blend_mode === undefined) {
+            throw new McpTargetError(
+              'validation_error',
+              'set_node_blend_mode requires node_id and blend_mode',
+              400
+            );
+          }
+          payload = {
+            type: 'set_node_blend_mode',
+            node_id: args.node_id,
+            blend_mode: args.blend_mode,
+          };
+        } else if (args.action === 'set_node_masking') {
+          if (args.node_id === undefined || args.mask_mode === undefined) {
+            throw new McpTargetError(
+              'validation_error',
+              'set_node_masking requires node_id and mask_mode',
+              400
+            );
+          }
+          payload = {
+            type: 'set_node_masking',
+            node_id: args.node_id,
+            mask_mode: args.mask_mode,
+            mask_threshold: args.mask_threshold ?? 0.5,
+            mask_source_ids: args.mask_source_ids ?? [],
+          };
         } else if (args.action === 'reparent_node') {
           if (args.node_id === undefined) {
             throw new McpTargetError(
@@ -547,6 +604,78 @@ export function createHayatMcpServer(
             density: args.density ?? 6,
             alpha_threshold: args.alpha_threshold ?? 12,
             padding_px: args.padding_px ?? 3,
+          };
+        } else if (args.action === 'create_warp_deformer') {
+          if (!args.name || !args.target_node_ids) {
+            throw new McpTargetError(
+              'validation_error',
+              'create_warp_deformer requires name and target_node_ids',
+              400
+            );
+          }
+          payload = {
+            type: 'create_warp_deformer',
+            name: args.name,
+            parent_node_id: args.parent_node_id ?? null,
+            target_node_ids: args.target_node_ids,
+            cols: args.cols ?? 3,
+            rows: args.rows ?? 3,
+            bounds: args.bounds ?? null,
+          };
+        } else if (args.action === 'set_warp_deformer_handles') {
+          if (args.deformer_id === undefined || !args.warp_edits || args.warp_edits.length === 0) {
+            throw new McpTargetError(
+              'validation_error',
+              'set_warp_deformer_handles requires deformer_id and at least one warp_edits entry',
+              400
+            );
+          }
+          payload = {
+            type: 'set_warp_deformer_handles',
+            deformer_id: args.deformer_id,
+            edits: args.warp_edits,
+          };
+        } else if (args.action === 'set_warp_deformer_config') {
+          if (
+            args.deformer_id === undefined ||
+            args.enabled === undefined ||
+            !args.target_node_ids
+          ) {
+            throw new McpTargetError(
+              'validation_error',
+              'set_warp_deformer_config requires deformer_id, enabled, and target_node_ids',
+              400
+            );
+          }
+          payload = {
+            type: 'set_warp_deformer_config',
+            deformer_id: args.deformer_id,
+            enabled: args.enabled,
+            target_node_ids: args.target_node_ids,
+          };
+        } else if (args.action === 'reset_warp_deformer') {
+          if (args.deformer_id === undefined) {
+            throw new McpTargetError(
+              'validation_error',
+              'reset_warp_deformer requires deformer_id',
+              400
+            );
+          }
+          payload = {
+            type: 'reset_warp_deformer',
+            deformer_id: args.deformer_id,
+          };
+        } else if (args.action === 'delete_warp_deformer') {
+          if (args.deformer_id === undefined) {
+            throw new McpTargetError(
+              'validation_error',
+              'delete_warp_deformer requires deformer_id',
+              400
+            );
+          }
+          payload = {
+            type: 'delete_warp_deformer',
+            deformer_id: args.deformer_id,
           };
         } else {
           if (args.node_id === undefined) {

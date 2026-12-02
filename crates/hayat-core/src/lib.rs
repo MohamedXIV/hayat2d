@@ -13,19 +13,26 @@ pub mod physics;
 pub mod psd;
 pub mod scene;
 pub mod timeline;
+pub mod warp;
 
 pub use command::{
     CommandActor, CommandActorKind, CommandApplyResult, CommandEnvelope, CommandErrorCode,
     CommandHistoryEntry, CommandPayload, CommandRejection, HistoryStateSnapshot, VertexSculptEdit,
     COMMAND_SCHEMA_VERSION, DEFAULT_MAX_UNDO_DEPTH,
 };
-pub use draw_list::{CoordinateConventions, DrawItem, DrawList};
+pub use draw_list::{
+    BlendMode, CoordinateConventions, DrawItem, DrawList, MaskMode, DEFAULT_MASK_THRESHOLD,
+    MAX_MASK_THRESHOLD, MIN_MASK_THRESHOLD,
+};
 pub use error::CoreError;
 pub use format::{
-    base64_decode, base64_encode, HayatProjectFileV1, SerializedTexture, HAYAT_FORMAT_MAGIC,
-    HAYAT_FORMAT_VERSION,
+    base64_decode, base64_encode, HayatProjectFileV1, HayatRuntimeBundleV1, RuntimeExportStats,
+    SerializedTexture, HAYAT_FORMAT_MAGIC, HAYAT_FORMAT_VERSION, HAYAT_RUNTIME_MAGIC,
+    HAYAT_RUNTIME_VERSION,
 };
-pub use ids::{ClipId, MeshId, NodeId, Param2DId, ParamId, PhysicsRigId, TextureId};
+pub use ids::{
+    ClipId, MeshId, NodeId, Param2DId, ParamId, PhysicsRigId, TextureId, WarpDeformerId,
+};
 pub use math::{
     compose_world_matrix, linear_channel_to_srgb, linear_to_srgb_u8, premultiply_linear_rgba,
     signed_triangle_area_2d, source_over_premul, srgb_channel_to_linear, srgb_u8_to_linear,
@@ -54,6 +61,10 @@ pub use scene::{
 pub use timeline::{
     AnimationClip, TimelineEasing, TimelineKeyframe, TimelineSnapshot, TimelineTarget,
     TimelineTrack, TimelineTrackSnapshot,
+};
+pub use warp::{
+    WarpDeformer, WarpDeformerSnapshot, WarpHandleEdit, DEFAULT_WARP_GRID_DIM, MAX_WARP_GRID_DIM,
+    MIN_WARP_GRID_DIM,
 };
 
 #[cfg(test)]
@@ -233,6 +244,10 @@ mod tests {
                 linear_tint: [1.0, 1.0, 1.0],
                 opacity: 1.0,
                 visible: true,
+                blend_mode: BlendMode::Normal,
+                mask_mode: MaskMode::None,
+                mask_threshold: DEFAULT_MASK_THRESHOLD,
+                mask_source_ids: Vec::new(),
             })
             .unwrap_err();
         assert!(matches!(err, CoreError::UnknownTexture { .. }));
@@ -1454,5 +1469,457 @@ mod tests {
                 .len(),
             before_kf_count + 1
         );
+    }
+
+    #[test]
+    fn live_opacity_and_physics_previews_update_without_bumping_revision_and_head_xy_keeps_eyes_above_smile() {
+        let mut doc = fixtures::coral_puppet_fixture().unwrap();
+        let rev0 = doc.document_revision();
+
+        // 1. Live opacity preview updates DrawList immediately without mutating persisted node or revision
+        doc.set_node_opacity_preview(NodeId(1), 0.35).unwrap();
+        assert_eq!(doc.document_revision(), rev0);
+        let dl_prev = doc.evaluate_draw_list().unwrap();
+        let torso_item = dl_prev.items.iter().find(|i| i.node_id == NodeId(1)).unwrap();
+        assert!((torso_item.opacity - 0.35).abs() <= 1e-5);
+        // Child Head inherits Torso preview opacity multiplicatively
+        let head_item = dl_prev.items.iter().find(|i| i.node_id == NodeId(4)).unwrap();
+        assert!((head_item.opacity - 0.35).abs() <= 1e-5);
+        // Persisted summary opacity remains 1.0 until committed
+        let torso_summary = doc
+            .scene_nodes_summary()
+            .into_iter()
+            .find(|n| n.node_id == 1)
+            .unwrap();
+        assert!((torso_summary.opacity - 1.0).abs() <= 1e-5);
+
+        doc.clear_node_opacity_preview(NodeId(1));
+        let dl_restored = doc.evaluate_draw_list().unwrap();
+        let torso_restored = dl_restored
+            .items
+            .iter()
+            .find(|i| i.node_id == NodeId(1))
+            .unwrap();
+        assert!((torso_restored.opacity - 1.0).abs() <= 1e-5);
+
+        // 2. Live physics rig preview updates snapshot & simulation without bumping revision
+        let phys_prev = doc
+            .set_physics_rig_preview(PhysicsRigId(1), true, 92.0, 3.4, 0.55, 0.72)
+            .unwrap();
+        assert_eq!(doc.document_revision(), rev0);
+        assert!((phys_prev.stiffness - 92.0).abs() <= 1e-4);
+        assert!((phys_prev.input_gain - 0.55).abs() <= 1e-4);
+        doc.clear_physics_rig_preview(PhysicsRigId(1));
+        let phys_after = doc.physics_rig_snapshot(PhysicsRigId(1)).unwrap();
+        assert!((phys_after.stiffness - 46.0).abs() <= 1e-4);
+
+        // 3. Head Angle XY at extreme (-1.0, -1.0): Head warps cohesively with Eyes so Eyes
+        // stay cleanly above the painted smile (Head local row y=0.22) with positive mesh areas
+        doc.set_parameter_2d_preview(Param2DId(1), -1.0, -1.0).unwrap();
+        let dl_extreme = doc.evaluate_draw_list().unwrap();
+        let head_extreme = dl_extreme.items.iter().find(|i| i.node_id == NodeId(4)).unwrap();
+        let eyes_extreme = dl_extreme.items.iter().find(|i| i.node_id == NodeId(6)).unwrap();
+        assert!(head_extreme.evaluated_signed_area > 0.5);
+        assert!(eyes_extreme.evaluated_signed_area > 0.1);
+
+        // Head inner smile row (vertices 5 & 6 in 4x4 grid, local y=0.22) average world Y
+        let smile_y = 0.5 * (head_extreme.positions[5 * 2 + 1] + head_extreme.positions[6 * 2 + 1]);
+        // Eyes center world Y (average of all 16 vertices)
+        let eyes_center_y = eyes_extreme
+            .positions
+            .chunks_exact(2)
+            .map(|p| p[1])
+            .sum::<f32>()
+            / (eyes_extreme.positions.len() as f32 / 2.0);
+        // Eyes center must remain well above the smile row even at full downward turn (-1, -1)
+        assert!(
+            eyes_center_y > smile_y + 0.11,
+            "eyes_center_y ({eyes_center_y}) must stay above smile_y ({smile_y})"
+        );
+    }
+
+    #[test]
+    fn slice08_runtime_bundle_export_prunes_orphans_and_roundtrips_cleanly() {
+        let mut doc = fixtures::coral_puppet_fixture().unwrap();
+        // Add an unreferenced orphan texture and mesh to verify runtime export prunes them
+        doc.add_texture(TextureAsset::new(TextureId(99), 2, 2, vec![255; 16]).unwrap())
+            .unwrap();
+        doc.add_mesh(
+            MeshRestData::new(
+                MeshId(99),
+                vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0]],
+                vec![[0.0, 1.0], [1.0, 1.0], [1.0, 0.0]],
+                vec![0, 1, 2],
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+        let stats = doc.runtime_export_stats();
+        assert_eq!(stats.part_count, 6);
+        assert_eq!(stats.texture_count, 6);
+        assert_eq!(stats.mesh_count, 6);
+        assert_eq!(stats.pruned_textures, 1);
+        assert_eq!(stats.pruned_meshes, 1);
+        assert_eq!(stats.parameter_1d_count, 3);
+        assert_eq!(stats.parameter_2d_count, 1);
+        assert_eq!(stats.physics_rig_count, 1);
+        assert_eq!(stats.clip_count, 1);
+
+        let bundle_json = doc.to_runtime_bundle_json().unwrap();
+        let parsed: HayatRuntimeBundleV1 = serde_json::from_str(&bundle_json).unwrap();
+        assert_eq!(parsed.magic, HAYAT_RUNTIME_MAGIC);
+        assert_eq!(parsed.format_version, HAYAT_RUNTIME_VERSION);
+        assert_eq!(parsed.textures.len(), 6);
+        assert_eq!(parsed.meshes.len(), 6);
+
+        let mut loaded = CoreDocument::from_runtime_bundle_json(&bundle_json).unwrap();
+        assert_eq!(loaded.runtime_export_stats().pruned_textures, 0);
+        assert_eq!(loaded.runtime_export_stats().pruned_meshes, 0);
+        assert_eq!(
+            loaded.evaluate_draw_list().unwrap(),
+            doc.evaluate_draw_list().unwrap()
+        );
+        // Playable timeline & spring physics survive runtime bundle round-trip
+        loaded.step_simulation(0.05, true).unwrap();
+        assert!(loaded.timeline_snapshot().unwrap().current_time > 0.04);
+
+        // Wrong magic is rejected cleanly
+        let bad_magic = bundle_json.replace(HAYAT_RUNTIME_MAGIC, "WRONG_MAGIC");
+        assert!(CoreDocument::from_runtime_bundle_json(&bad_magic).is_err());
+    }
+
+    #[test]
+    fn slice09_clipping_masks_and_blend_modes_commands_undo_and_roundtrip() {
+        // 1. Conformance fixture emits visible items + hidden mask_only_items
+        let mut doc = fixtures::clipping_mask_and_blend_fixture().expect("slice09 fixture valid");
+        let dl = doc.evaluate_draw_list().unwrap();
+        assert_eq!(dl.items.len(), 7); // Node 4 is hidden!
+        assert_eq!(dl.mask_only_items.len(), 1);
+        assert_eq!(dl.mask_only_items[0].node_id, NodeId(4));
+
+        let clipped = dl.items.iter().find(|i| i.node_id == NodeId(3)).unwrap();
+        assert_eq!(clipped.mask_mode, MaskMode::Mask);
+        assert_eq!(clipped.mask_source_ids, vec![NodeId(2)]);
+        let cutout = dl.items.iter().find(|i| i.node_id == NodeId(5)).unwrap();
+        assert_eq!(cutout.mask_mode, MaskMode::DodgeMask);
+        assert_eq!(cutout.mask_source_ids, vec![NodeId(4)]);
+        assert_eq!(
+            dl.items.iter().find(|i| i.node_id == NodeId(6)).unwrap().blend_mode,
+            BlendMode::Multiply
+        );
+        assert_eq!(
+            dl.items.iter().find(|i| i.node_id == NodeId(7)).unwrap().blend_mode,
+            BlendMode::Screen
+        );
+        assert_eq!(
+            dl.items.iter().find(|i| i.node_id == NodeId(8)).unwrap().blend_mode,
+            BlendMode::Additive
+        );
+
+        // 2. Canonical commands update blend mode & masking atomically and support Undo/Redo
+        let project_id = doc.project_id().to_string();
+        let rev0 = doc.document_revision();
+        doc.apply_command(CommandEnvelope {
+            version: COMMAND_SCHEMA_VERSION,
+            command_id: "s09-blend-1".to_string(),
+            project_id: project_id.clone(),
+            base_revision: rev0,
+            actor: CommandActor::human("Human"),
+            payload: CommandPayload::SetNodeBlendMode {
+                node_id: NodeId(3),
+                blend_mode: BlendMode::Screen,
+            },
+        })
+        .unwrap();
+        assert_eq!(doc.node(NodeId(3)).unwrap().blend_mode, BlendMode::Screen);
+
+        doc.apply_command(CommandEnvelope {
+            version: COMMAND_SCHEMA_VERSION,
+            command_id: "s09-mask-1".to_string(),
+            project_id: project_id.clone(),
+            base_revision: doc.document_revision(),
+            actor: CommandActor::mcp_agent("MCP Agent"),
+            payload: CommandPayload::SetNodeMasking {
+                node_id: NodeId(3),
+                mask_mode: MaskMode::DodgeMask,
+                mask_threshold: 0.35,
+                mask_source_ids: vec![NodeId(2), NodeId(4), NodeId(2)], // duplicate deduplicated
+            },
+        })
+        .unwrap();
+        let node3 = doc.node(NodeId(3)).unwrap();
+        assert_eq!(node3.mask_mode, MaskMode::DodgeMask);
+        assert!((node3.mask_threshold - 0.35).abs() <= 1e-5);
+        assert_eq!(node3.mask_source_ids, vec![NodeId(2), NodeId(4)]);
+
+        // 3. Self-masking, unknown mask source, and out-of-range threshold are rejected atomically
+        let rev_before_bad = doc.document_revision();
+        let self_err = doc
+            .apply_command(CommandEnvelope {
+                version: COMMAND_SCHEMA_VERSION,
+                command_id: "s09-bad-self".to_string(),
+                project_id: project_id.clone(),
+                base_revision: rev_before_bad,
+                actor: CommandActor::human("Human"),
+                payload: CommandPayload::SetNodeMasking {
+                    node_id: NodeId(3),
+                    mask_mode: MaskMode::Mask,
+                    mask_threshold: 0.5,
+                    mask_source_ids: vec![NodeId(3)],
+                },
+            })
+            .unwrap_err();
+        assert_eq!(self_err.code, CommandErrorCode::ValidationError);
+
+        let unknown_err = doc
+            .apply_command(CommandEnvelope {
+                version: COMMAND_SCHEMA_VERSION,
+                command_id: "s09-bad-unknown".to_string(),
+                project_id: project_id.clone(),
+                base_revision: rev_before_bad,
+                actor: CommandActor::human("Human"),
+                payload: CommandPayload::SetNodeMasking {
+                    node_id: NodeId(3),
+                    mask_mode: MaskMode::Mask,
+                    mask_threshold: 0.5,
+                    mask_source_ids: vec![NodeId(999)],
+                },
+            })
+            .unwrap_err();
+        assert_eq!(unknown_err.code, CommandErrorCode::UnknownTarget);
+
+        let thresh_err = doc
+            .apply_command(CommandEnvelope {
+                version: COMMAND_SCHEMA_VERSION,
+                command_id: "s09-bad-thresh".to_string(),
+                project_id: project_id.clone(),
+                base_revision: rev_before_bad,
+                actor: CommandActor::human("Human"),
+                payload: CommandPayload::SetNodeMasking {
+                    node_id: NodeId(3),
+                    mask_mode: MaskMode::Mask,
+                    mask_threshold: 1.5,
+                    mask_source_ids: vec![NodeId(2)],
+                },
+            })
+            .unwrap_err();
+        assert_eq!(thresh_err.code, CommandErrorCode::ValidationError);
+        assert_eq!(doc.document_revision(), rev_before_bad);
+
+        // 4. Native .hayat v1 and HAYAT2D_RUNTIME v1 round-trips preserve mask & blend modes
+        let hayat_json = doc.to_hayat_json().unwrap();
+        let loaded_hayat = CoreDocument::from_hayat_json(&hayat_json).unwrap();
+        assert_eq!(
+            loaded_hayat.evaluate_draw_list().unwrap(),
+            doc.evaluate_draw_list().unwrap()
+        );
+
+        let runtime_json = doc.to_runtime_bundle_json().unwrap();
+        let loaded_runtime = CoreDocument::from_runtime_bundle_json(&runtime_json).unwrap();
+        assert_eq!(
+            loaded_runtime.evaluate_draw_list().unwrap(),
+            doc.evaluate_draw_list().unwrap()
+        );
+
+        // 5. Undo reverts masking & blend mode cleanly
+        doc.apply_command(CommandEnvelope {
+            version: COMMAND_SCHEMA_VERSION,
+            command_id: "s09-undo-1".to_string(),
+            project_id: project_id.clone(),
+            base_revision: doc.document_revision(),
+            actor: CommandActor::human("Human"),
+            payload: CommandPayload::Undo,
+        })
+        .unwrap();
+        assert_eq!(doc.node(NodeId(3)).unwrap().mask_mode, MaskMode::Mask);
+        assert_eq!(doc.node(NodeId(3)).unwrap().mask_source_ids, vec![NodeId(2)]);
+
+        // 6. Coral Puppet default Eyes clipping to Head
+        let coral = fixtures::coral_puppet_fixture().unwrap();
+        let eyes = coral.node(NodeId(6)).unwrap();
+        assert_eq!(eyes.mask_mode, MaskMode::Mask);
+        assert_eq!(eyes.mask_source_ids, vec![NodeId(4)]);
+    }
+
+    #[test]
+    fn slice10_warp_deformer_cages_multi_part_warp_undo_and_roundtrip() {
+        let mut doc = fixtures::coral_puppet_fixture().expect("coral-puppet valid");
+        let project_id = doc.project_id().to_string();
+
+        // 1. Coral Puppet includes 1 default 3x3 Head & Hair Warp Cage wrapping Head(4), Hair(5), Eyes(6)
+        let warps = doc.warp_deformer_snapshots();
+        assert_eq!(warps.len(), 1);
+        assert_eq!(warps[0].deformer_id, 1);
+        assert_eq!(warps[0].cols, 3);
+        assert_eq!(warps[0].rows, 3);
+        assert_eq!(warps[0].evaluated_points_world.len(), 9);
+        assert_eq!(warps[0].target_node_ids, vec![4, 5, 6]);
+
+        let neutral_dl = doc.evaluate_draw_list().unwrap();
+        let part_positions = |dl: &DrawList, nid: NodeId| -> Vec<f32> {
+            dl.items
+                .iter()
+                .find(|i| i.node_id == nid)
+                .unwrap()
+                .positions
+                .clone()
+        };
+        let head_before = part_positions(&neutral_dl, NodeId(4));
+        let hair_before = part_positions(&neutral_dl, NodeId(5));
+        let eyes_before = part_positions(&neutral_dl, NodeId(6));
+        let torso_before = part_positions(&neutral_dl, NodeId(1));
+
+        // 2. Picking top-center handle (index 7) at its exact world position succeeds
+        let h7_world = warps[0].evaluated_points_world[7];
+        assert_eq!(
+            doc.pick_warp_handle_at_world(WarpDeformerId(1), h7_world, 0.08)
+                .unwrap(),
+            Some(7)
+        );
+
+        // 3. Transient preview deforms Head, Hair, and Eyes without bumping revision, leaves Torso untouched
+        let rev0 = doc.document_revision();
+        let dragged_target = [h7_world[0] + 0.35, h7_world[1] + 0.22];
+        doc.set_warp_handle_preview(WarpDeformerId(1), 7, dragged_target)
+            .unwrap();
+        assert_eq!(doc.document_revision(), rev0);
+        let preview_dl = doc.evaluate_draw_list().unwrap();
+        let max_delta = |a: &[f32], b: &[f32]| -> f32 {
+            a.chunks_exact(2)
+                .zip(b.chunks_exact(2))
+                .map(|(p, q)| (p[0] - q[0]).hypot(p[1] - q[1]))
+                .fold(0.0f32, f32::max)
+        };
+        assert!(max_delta(&head_before, &part_positions(&preview_dl, NodeId(4))) > 0.12);
+        assert!(max_delta(&hair_before, &part_positions(&preview_dl, NodeId(5))) > 0.20);
+        assert!(max_delta(&torso_before, &part_positions(&preview_dl, NodeId(1))) <= 1e-6);
+
+        // Center handle (#4, row 1 col 1) sits directly across the face and strongly warps Head, Hair, and Eyes
+        let h4_world = warps[0].evaluated_points_world[4];
+        doc.set_warp_handle_preview(WarpDeformerId(1), 4, [h4_world[0] + 0.28, h4_world[1] + 0.12])
+            .unwrap();
+        let center_preview_dl = doc.evaluate_draw_list().unwrap();
+        assert!(max_delta(&head_before, &part_positions(&center_preview_dl, NodeId(4))) > 0.15);
+        assert!(max_delta(&hair_before, &part_positions(&center_preview_dl, NodeId(5))) > 0.15);
+        assert!(max_delta(&eyes_before, &part_positions(&center_preview_dl, NodeId(6))) > 0.18);
+        assert!(max_delta(&torso_before, &part_positions(&center_preview_dl, NodeId(1))) <= 1e-6);
+        doc.set_warp_handle_preview(WarpDeformerId(1), 7, dragged_target)
+            .unwrap();
+
+        // 4. Commit handle warp via canonical command + verify .hayat & HAYAT2D_RUNTIME round-trips
+        doc.apply_command(CommandEnvelope {
+            version: COMMAND_SCHEMA_VERSION,
+            command_id: "s10-warp-drag".to_string(),
+            project_id: project_id.clone(),
+            base_revision: rev0,
+            actor: CommandActor::human("Human"),
+            payload: CommandPayload::SetWarpDeformerHandles {
+                deformer_id: WarpDeformerId(1),
+                edits: vec![WarpHandleEdit {
+                    handle_index: 7,
+                    world_position: dragged_target,
+                }],
+            },
+        })
+        .unwrap();
+        assert_eq!(doc.document_revision(), rev0 + 1);
+        let committed_dl = doc.evaluate_draw_list().unwrap();
+        assert_eq!(committed_dl, preview_dl);
+
+        let hayat_json = doc.to_hayat_json().unwrap();
+        let loaded_hayat = CoreDocument::from_hayat_json(&hayat_json).unwrap();
+        assert_eq!(loaded_hayat.warp_deformer_snapshots(), doc.warp_deformer_snapshots());
+        assert_eq!(loaded_hayat.evaluate_draw_list().unwrap(), committed_dl);
+
+        let runtime_json = doc.to_runtime_bundle_json().unwrap();
+        let loaded_runtime = CoreDocument::from_runtime_bundle_json(&runtime_json).unwrap();
+        assert_eq!(loaded_runtime.runtime_export_stats().warp_deformer_count, 1);
+        assert_eq!(loaded_runtime.evaluate_draw_list().unwrap(), committed_dl);
+
+        // 5. Parent hierarchy inheritance: moving Torso (Node 1) moves the cage & warped parts coherently
+        let moved_rev = doc.document_revision();
+        doc.apply_command(CommandEnvelope {
+            version: COMMAND_SCHEMA_VERSION,
+            command_id: "s10-move-torso".to_string(),
+            project_id: project_id.clone(),
+            base_revision: moved_rev,
+            actor: CommandActor::mcp_agent("MCP Agent"),
+            payload: CommandPayload::SetNodeTransform {
+                node_id: NodeId(1),
+                transform: Transform2D::new([0.4, -0.34], 0.0, [1.0, 1.0]),
+            },
+        })
+        .unwrap();
+        let shifted_h7 = doc.warp_deformer_snapshot(WarpDeformerId(1)).unwrap().evaluated_points_world[7];
+        assert_vec2_close(shifted_h7, [dragged_target[0] + 0.4, dragged_target[1]]);
+
+        // 6. Reset warp deformer + Undo/Redo + invalid handle index atomic rejection
+        doc.apply_command(CommandEnvelope {
+            version: COMMAND_SCHEMA_VERSION,
+            command_id: "s10-reset".to_string(),
+            project_id: project_id.clone(),
+            base_revision: doc.document_revision(),
+            actor: CommandActor::human("Human"),
+            payload: CommandPayload::ResetWarpDeformer {
+                deformer_id: WarpDeformerId(1),
+            },
+        })
+        .unwrap();
+        let reset_snap = doc.warp_deformer_snapshot(WarpDeformerId(1)).unwrap();
+        assert!(reset_snap.base_offsets.iter().all(|o| *o == [0.0, 0.0]));
+
+        // Invalid handle index rejected atomically
+        let rev_before_err = doc.document_revision();
+        let bad = doc
+            .apply_command(CommandEnvelope {
+                version: COMMAND_SCHEMA_VERSION,
+                command_id: "s10-bad-handle".to_string(),
+                project_id: project_id.clone(),
+                base_revision: rev_before_err,
+                actor: CommandActor::mcp_agent("MCP Agent"),
+                payload: CommandPayload::SetWarpDeformerHandles {
+                    deformer_id: WarpDeformerId(1),
+                    edits: vec![WarpHandleEdit {
+                        handle_index: 99,
+                        world_position: [0.0, 0.0],
+                    }],
+                },
+            })
+            .unwrap_err();
+        assert_eq!(bad.code, CommandErrorCode::ValidationError);
+        assert_eq!(doc.document_revision(), rev_before_err);
+
+        // Create & delete secondary cage
+        doc.apply_command(CommandEnvelope {
+            version: COMMAND_SCHEMA_VERSION,
+            command_id: "s10-create-2".to_string(),
+            project_id: project_id.clone(),
+            base_revision: doc.document_revision(),
+            actor: CommandActor::human("Human"),
+            payload: CommandPayload::CreateWarpDeformer {
+                name: "Torso Cage".to_string(),
+                parent_node_id: None,
+                target_node_ids: vec![NodeId(1)],
+                cols: 2,
+                rows: 2,
+                bounds: None,
+            },
+        })
+        .unwrap();
+        assert_eq!(doc.warp_deformer_snapshots().len(), 2);
+
+        doc.apply_command(CommandEnvelope {
+            version: COMMAND_SCHEMA_VERSION,
+            command_id: "s10-delete-2".to_string(),
+            project_id,
+            base_revision: doc.document_revision(),
+            actor: CommandActor::human("Human"),
+            payload: CommandPayload::DeleteWarpDeformer {
+                deformer_id: WarpDeformerId(2),
+            },
+        })
+        .unwrap();
+        assert_eq!(doc.warp_deformer_snapshots().len(), 1);
     }
 }

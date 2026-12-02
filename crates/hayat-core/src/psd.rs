@@ -624,6 +624,10 @@ pub fn import_psd_document(
             linear_tint: [1.0, 1.0, 1.0],
             opacity,
             visible,
+            blend_mode: crate::draw_list::BlendMode::Normal,
+            mask_mode: crate::draw_list::MaskMode::None,
+            mask_threshold: crate::draw_list::DEFAULT_MASK_THRESHOLD,
+            mask_source_ids: Vec::new(),
         })?;
         imported_parts += 1;
     }

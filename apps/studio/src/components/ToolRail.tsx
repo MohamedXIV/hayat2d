@@ -4,6 +4,7 @@ import React from 'react';
 import {
   Crosshair,
   Grid2x2,
+  Grid3x3,
   Hand,
   Maximize2,
   MousePointer2,
@@ -54,6 +55,12 @@ export function ToolRail({
       label: 'Sculpt Vertices',
       shortcut: 'S',
       icon: <PenTool className="h-4 w-4" aria-hidden="true" />,
+    },
+    {
+      id: 'warp',
+      label: 'Warp Deformer Cage',
+      shortcut: 'W',
+      icon: <Grid3x3 className="h-4 w-4" aria-hidden="true" />,
     },
     {
       id: 'pan',

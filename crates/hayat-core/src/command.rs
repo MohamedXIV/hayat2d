@@ -1,7 +1,9 @@
-use crate::ids::{ClipId, NodeId, Param2DId, ParamId, PhysicsRigId, TextureId};
+use crate::draw_list::{BlendMode, MaskMode, DEFAULT_MASK_THRESHOLD};
+use crate::ids::{ClipId, NodeId, Param2DId, ParamId, PhysicsRigId, TextureId, WarpDeformerId};
 use crate::math::Transform2D;
 use crate::param::ParameterSnapshot;
 use crate::timeline::TimelineEasing;
+use crate::warp::WarpHandleEdit;
 use serde::{Deserialize, Serialize};
 
 pub const COMMAND_SCHEMA_VERSION: u32 = 1;
@@ -154,8 +156,49 @@ pub enum CommandPayload {
         track_id: String,
         time: f32,
     },
+    SetNodeBlendMode {
+        node_id: NodeId,
+        blend_mode: BlendMode,
+    },
+    SetNodeMasking {
+        node_id: NodeId,
+        mask_mode: MaskMode,
+        #[serde(default = "default_mask_threshold_cmd")]
+        mask_threshold: f32,
+        #[serde(default)]
+        mask_source_ids: Vec<NodeId>,
+    },
+    CreateWarpDeformer {
+        name: String,
+        #[serde(default)]
+        parent_node_id: Option<NodeId>,
+        target_node_ids: Vec<NodeId>,
+        cols: u32,
+        rows: u32,
+        #[serde(default)]
+        bounds: Option<[f32; 4]>,
+    },
+    SetWarpDeformerHandles {
+        deformer_id: WarpDeformerId,
+        edits: Vec<WarpHandleEdit>,
+    },
+    SetWarpDeformerConfig {
+        deformer_id: WarpDeformerId,
+        enabled: bool,
+        target_node_ids: Vec<NodeId>,
+    },
+    ResetWarpDeformer {
+        deformer_id: WarpDeformerId,
+    },
+    DeleteWarpDeformer {
+        deformer_id: WarpDeformerId,
+    },
     Undo,
     Redo,
+}
+
+fn default_mask_threshold_cmd() -> f32 {
+    DEFAULT_MASK_THRESHOLD
 }
 
 fn default_alpha_threshold() -> u8 {
@@ -188,6 +231,13 @@ impl CommandPayload {
             Self::SetPhysicsRigConfig { .. } => "set_physics_rig_config",
             Self::UpsertTimelineKeyframe { .. } => "upsert_timeline_keyframe",
             Self::DeleteTimelineKeyframe { .. } => "delete_timeline_keyframe",
+            Self::SetNodeBlendMode { .. } => "set_node_blend_mode",
+            Self::SetNodeMasking { .. } => "set_node_masking",
+            Self::CreateWarpDeformer { .. } => "create_warp_deformer",
+            Self::SetWarpDeformerHandles { .. } => "set_warp_deformer_handles",
+            Self::SetWarpDeformerConfig { .. } => "set_warp_deformer_config",
+            Self::ResetWarpDeformer { .. } => "reset_warp_deformer",
+            Self::DeleteWarpDeformer { .. } => "delete_warp_deformer",
             Self::Undo => "undo",
             Self::Redo => "redo",
         }

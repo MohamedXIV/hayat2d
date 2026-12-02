@@ -18,13 +18,17 @@ import {
   VertexData,
 } from '@babylonjs/core';
 import type {
+  BlendMode,
   DrawItemSnapshot,
   DrawListSnapshot,
+  MaskMode,
   TextureSnapshot,
 } from '@hayat2d/sdk';
 import {
+  convertLinearPremulBufferToTopLeftStraightSrgb,
   convertStraightSrgbToLinearPremulFloat32,
   convertStraightSrgbToLinearPremulHalfFloat,
+  getLinearPremulBlendFactors,
   unpremultiplyLinearToStraightSrgbU8,
 } from './colorPipeline';
 
@@ -50,6 +54,17 @@ export interface OverlayOptions {
   activeVertexColorHex?: string;
 }
 
+export interface WarpCageOverlayOptions {
+  cols: number;
+  rows: number;
+  pointsWorld: [number, number][];
+  activeHandleIndex?: number | null;
+  lineColorHex?: string;
+  handleColorHex?: string;
+  activeHandleColorHex?: string;
+  opacity?: number;
+}
+
 export interface RendererDiagnostics {
   webGLVersion: number;
   rendererString: string;
@@ -63,6 +78,8 @@ export interface RendererDiagnostics {
   extTextureFloatLinear: boolean;
   uvOrientation: 'top-left-invertY-false';
   blendEquation: 'ONE, ONE_MINUS_SRC_ALPHA (linear premultiplied)';
+  supportedBlendModes: readonly BlendMode[];
+  stencilMasking: boolean;
   presentationEncoding: 'single-pass-iec61966-srgb';
 }
 
@@ -92,6 +109,20 @@ void main(void) {
   // Linear tint scales RGB; linear coverage opacity scales both premultiplied RGB and alpha.
   vec4 texPremul = texture2D(uTexture, vUV);
   gl_FragColor = vec4(texPremul.rgb * uLinearTint * uOpacity, texPremul.a * uOpacity);
+}
+`;
+
+const MASK_WRITE_FRAGMENT_SHADER = `
+precision highp float;
+varying vec2 vUV;
+uniform sampler2D uTexture;
+uniform float uMaskThreshold;
+void main(void) {
+  vec4 texPremul = texture2D(uTexture, vUV);
+  if (texPremul.a < uMaskThreshold) {
+    discard;
+  }
+  gl_FragColor = vec4(1.0);
 }
 `;
 
@@ -188,6 +219,8 @@ function ensureShadersRegistered(): void {
   if (shadersRegistered) return;
   Effect.ShadersStore['hayatArtworkVertexShader'] = ARTWORK_VERTEX_SHADER;
   Effect.ShadersStore['hayatArtworkFragmentShader'] = ARTWORK_FRAGMENT_SHADER;
+  Effect.ShadersStore['hayatMaskWriteVertexShader'] = ARTWORK_VERTEX_SHADER;
+  Effect.ShadersStore['hayatMaskWriteFragmentShader'] = MASK_WRITE_FRAGMENT_SHADER;
   Effect.ShadersStore['hayatPresentVertexShader'] = PRESENT_VERTEX_SHADER;
   Effect.ShadersStore['hayatPresentFragmentShader'] = PRESENT_FRAGMENT_SHADER;
   Effect.ShadersStore['hayatOverlayVertexShader'] = OVERLAY_VERTEX_SHADER;
@@ -237,6 +270,11 @@ export class BabylonDrawListRenderer {
   private readonly textures = new Map<number, RawTexture>();
   private readonly artworkEntries: {
     nodeId: number;
+    textureId: number;
+    blendMode: BlendMode;
+    maskMode: MaskMode;
+    maskThreshold: number;
+    maskSourceIds: number[];
     vertexCount: number;
     indexCount: number;
     indices: Uint32Array;
@@ -244,10 +282,61 @@ export class BabylonDrawListRenderer {
     material: ShaderMaterial;
     positions3d: Float32Array;
   }[] = [];
-  private overlayMeshes: Mesh[] = [];
+  private readonly maskOnlyEntries: {
+    nodeId: number;
+    textureId: number;
+    vertexCount: number;
+    indexCount: number;
+    indices: Uint32Array;
+    mesh: Mesh;
+    positions3d: Float32Array;
+  }[] = [];
+  private readonly maskSourceLookup = new Map<number, { mesh: Mesh; textureId: number }>();
+  private readonly maskWriteMaterial: ShaderMaterial;
+  private pendingGlStateApplier: (() => void) | null = null;
+  private wireframeSlot: {
+    mesh: Mesh;
+    positions: Float32Array;
+    vertexCount: number;
+    indexCount: number;
+  } | null = null;
+  private verticesSlot: {
+    mesh: Mesh;
+    positions: Float32Array;
+    vertexCount: number;
+    indexCount: number;
+  } | null = null;
+  private activeVertexSlot: {
+    mesh: Mesh;
+    positions: Float32Array;
+    vertexCount: number;
+    indexCount: number;
+  } | null = null;
+  private warpCageLinesSlot: {
+    mesh: Mesh;
+    positions: Float32Array;
+    vertexCount: number;
+    indexCount: number;
+  } | null = null;
+  private warpCageHandlesSlot: {
+    mesh: Mesh;
+    positions: Float32Array;
+    vertexCount: number;
+    indexCount: number;
+  } | null = null;
+  private activeWarpHandleSlot: {
+    mesh: Mesh;
+    positions: Float32Array;
+    vertexCount: number;
+    indexCount: number;
+  } | null = null;
+  private overlaySlotAllocations = 0;
   private readonly wireframeOverlayMat: ShaderMaterial;
   private readonly vertexOverlayMat: ShaderMaterial;
   private readonly activeVertexOverlayMat: ShaderMaterial;
+  private readonly warpLineOverlayMat: ShaderMaterial;
+  private readonly warpHandleOverlayMat: ShaderMaterial;
+  private readonly activeWarpHandleOverlayMat: ShaderMaterial;
 
   private readonly useFloat32Texture: boolean;
   private readonly fboTextureType: number;
@@ -261,6 +350,7 @@ export class BabylonDrawListRenderer {
     wireframeColorHex: '#38D9D2',
     vertexColorHex: '#FFD166',
   };
+  private warpCageOverlay: WarpCageOverlayOptions | null = null;
   private viewHalfHeight = 1.65;
   private viewCenterX = 0;
   private viewCenterY = 0;
@@ -281,7 +371,7 @@ export class BabylonDrawListRenderer {
         premultipliedAlpha: true,
         preserveDrawingBuffer: true,
         antialias: false,
-        stencil: false,
+        stencil: true,
         depth: false,
       },
       false
@@ -332,6 +422,8 @@ export class BabylonDrawListRenderer {
       extTextureFloatLinear,
       uvOrientation: 'top-left-invertY-false',
       blendEquation: 'ONE, ONE_MINUS_SRC_ALPHA (linear premultiplied)',
+      supportedBlendModes: ['normal', 'multiply', 'screen', 'additive'],
+      stencilMasking: true,
       presentationEncoding: 'single-pass-iec61966-srgb',
     };
 
@@ -455,6 +547,78 @@ export class BabylonDrawListRenderer {
     this.activeVertexOverlayMat.alphaMode = Constants.ALPHA_PREMULTIPLIED_PORTERDUFF;
     this.activeVertexOverlayMat.onCompiled = () => this.requestRender();
 
+    // Persistent pre-compiled Warp Deformer cage overlay ShaderMaterials (Slice 10)
+    this.warpLineOverlayMat = new ShaderMaterial(
+      'hayat-warp-line-overlay-mat',
+      this.scene,
+      { vertex: 'hayatOverlay', fragment: 'hayatOverlay' },
+      {
+        attributes: ['position'],
+        uniforms: ['worldViewProjection', 'uColor', 'uOpacity'],
+        needAlphaBlending: true,
+      }
+    );
+    this.warpLineOverlayMat.backFaceCulling = false;
+    this.warpLineOverlayMat.disableDepthWrite = true;
+    this.warpLineOverlayMat.depthFunction = Constants.ALWAYS;
+    this.warpLineOverlayMat.alphaMode = Constants.ALPHA_PREMULTIPLIED_PORTERDUFF;
+    this.warpLineOverlayMat.fillMode = Constants.MATERIAL_LineListDrawMode;
+    this.warpLineOverlayMat.onCompiled = () => this.requestRender();
+
+    this.warpHandleOverlayMat = new ShaderMaterial(
+      'hayat-warp-handle-overlay-mat',
+      this.scene,
+      { vertex: 'hayatOverlay', fragment: 'hayatOverlay' },
+      {
+        attributes: ['position'],
+        uniforms: ['worldViewProjection', 'uColor', 'uOpacity'],
+        needAlphaBlending: true,
+      }
+    );
+    this.warpHandleOverlayMat.backFaceCulling = false;
+    this.warpHandleOverlayMat.disableDepthWrite = true;
+    this.warpHandleOverlayMat.depthFunction = Constants.ALWAYS;
+    this.warpHandleOverlayMat.alphaMode = Constants.ALPHA_PREMULTIPLIED_PORTERDUFF;
+    this.warpHandleOverlayMat.onCompiled = () => this.requestRender();
+
+    this.activeWarpHandleOverlayMat = new ShaderMaterial(
+      'hayat-active-warp-handle-overlay-mat',
+      this.scene,
+      { vertex: 'hayatOverlay', fragment: 'hayatOverlay' },
+      {
+        attributes: ['position'],
+        uniforms: ['worldViewProjection', 'uColor', 'uOpacity'],
+        needAlphaBlending: true,
+      }
+    );
+    this.activeWarpHandleOverlayMat.backFaceCulling = false;
+    this.activeWarpHandleOverlayMat.disableDepthWrite = true;
+    this.activeWarpHandleOverlayMat.depthFunction = Constants.ALWAYS;
+    this.activeWarpHandleOverlayMat.alphaMode = Constants.ALPHA_PREMULTIPLIED_PORTERDUFF;
+    this.activeWarpHandleOverlayMat.onCompiled = () => this.requestRender();
+
+    // Persistent stencil mask-write ShaderMaterial (alpha threshold discard, no color output)
+    this.maskWriteMaterial = new ShaderMaterial(
+      'hayat-mask-write-mat',
+      this.scene,
+      { vertex: 'hayatMaskWrite', fragment: 'hayatMaskWrite' },
+      {
+        attributes: ['position', 'uv'],
+        uniforms: ['worldViewProjection', 'uMaskThreshold'],
+        samplers: ['uTexture'],
+        needAlphaBlending: false,
+      }
+    );
+    this.maskWriteMaterial.backFaceCulling = false;
+    this.maskWriteMaterial.disableDepthWrite = true;
+    this.maskWriteMaterial.depthFunction = Constants.ALWAYS;
+    this.maskWriteMaterial.onCompiled = () => this.requestRender();
+    this.maskWriteMaterial.onBind = () => {
+      if (this.pendingGlStateApplier) {
+        this.pendingGlStateApplier();
+      }
+    };
+
     this.updateOrthoFrustum();
   }
 
@@ -468,19 +632,150 @@ export class BabylonDrawListRenderer {
       this.fboTextureType,
       false,
       Texture.NEAREST_SAMPLINGMODE,
-      false,
-      false
+      true,
+      true
     );
     rtt.activeCamera = this.artworkCamera;
     rtt.clearColor = new Color4(0, 0, 0, 0);
     rtt.renderList = [];
     rtt.wrapU = Texture.CLAMP_ADDRESSMODE;
     rtt.wrapV = Texture.CLAMP_ADDRESSMODE;
+    rtt.customRenderFunction = () => {
+      this.renderArtworkPassToLinearTarget();
+    };
     return rtt;
+  }
+
+  /**
+   * Renders all visible artwork DrawItems in strict Rust/WASM DrawList back-to-front order
+   * into the linear floating-point FBO, executing per-item WebGL2 stencil passes (Mask /
+   * DodgeMask from visible or hidden mask-only sources) and exact linear-space premultiplied
+   * blend factors (Normal, Multiply, Screen, Additive).
+   */
+  private renderArtworkPassToLinearTarget(): void {
+    const gl = this.engine._gl as WebGL2RenderingContext;
+    const applyBlendMode = (blendMode: BlendMode): void => {
+      const f = getLinearPremulBlendFactors(blendMode);
+      gl.enable(gl.BLEND);
+      gl.blendEquationSeparate(gl.FUNC_ADD, gl.FUNC_ADD);
+      gl.blendFuncSeparate(f.srcRgb, f.dstRgb, f.srcAlpha, f.dstAlpha);
+    };
+
+    for (const entry of this.artworkEntries) {
+      const subMesh = entry.mesh.subMeshes?.[0];
+      if (!subMesh) continue;
+
+      const resolvedSources: { mesh: Mesh; textureId: number }[] = [];
+      if (entry.maskMode !== 'none' && entry.maskSourceIds.length > 0) {
+        for (const sourceId of entry.maskSourceIds) {
+          const source = this.maskSourceLookup.get(sourceId);
+          if (source && this.textures.has(source.textureId)) {
+            resolvedSources.push(source);
+          }
+        }
+      }
+
+      const maskingActive = resolvedSources.length > 0;
+      if (maskingActive) {
+        gl.enable(gl.STENCIL_TEST);
+        gl.stencilMask(0xff);
+        gl.clearStencil(0);
+        gl.clear(gl.STENCIL_BUFFER_BIT);
+
+        let allMasksReady = true;
+        for (const source of resolvedSources) {
+          const srcSubMesh = source.mesh.subMeshes?.[0];
+          const srcTex = this.textures.get(source.textureId);
+          if (!srcSubMesh || !srcTex) continue;
+
+          const prevMat = source.mesh.material;
+          source.mesh.material = this.maskWriteMaterial;
+          this.maskWriteMaterial.setTexture('uTexture', srcTex);
+          this.maskWriteMaterial.setFloat('uMaskThreshold', entry.maskThreshold);
+          this.scene.resetCachedMaterial();
+
+          if (!this.maskWriteMaterial.isReady(source.mesh, false)) {
+            allMasksReady = false;
+            source.mesh.material = prevMat;
+            continue;
+          }
+
+          this.pendingGlStateApplier = () => {
+            gl.enable(gl.STENCIL_TEST);
+            gl.disable(gl.BLEND);
+            gl.colorMask(false, false, false, false);
+            gl.stencilMask(0xff);
+            gl.stencilFunc(gl.ALWAYS, 1, 0xff);
+            gl.stencilOp(gl.KEEP, gl.KEEP, gl.REPLACE);
+          };
+          source.mesh.render(srcSubMesh, false);
+          this.pendingGlStateApplier = null;
+          source.mesh.material = prevMat;
+        }
+
+        if (!allMasksReady) {
+          gl.colorMask(true, true, true, true);
+          gl.disable(gl.STENCIL_TEST);
+          gl.stencilMask(0xff);
+          continue;
+        }
+
+        const passRef = entry.maskMode === 'mask' ? 1 : 0;
+        this.pendingGlStateApplier = () => {
+          gl.colorMask(true, true, true, true);
+          gl.enable(gl.STENCIL_TEST);
+          gl.stencilMask(0x00);
+          gl.stencilFunc(gl.EQUAL, passRef, 0xff);
+          gl.stencilOp(gl.KEEP, gl.KEEP, gl.KEEP);
+          applyBlendMode(entry.blendMode);
+        };
+        this.scene.resetCachedMaterial();
+        entry.mesh.render(subMesh, false);
+        this.pendingGlStateApplier = null;
+
+        gl.disable(gl.STENCIL_TEST);
+        gl.stencilMask(0xff);
+      } else {
+        this.pendingGlStateApplier = () => {
+          gl.colorMask(true, true, true, true);
+          gl.disable(gl.STENCIL_TEST);
+          applyBlendMode(entry.blendMode);
+        };
+        this.scene.resetCachedMaterial();
+        entry.mesh.render(subMesh, false);
+        this.pendingGlStateApplier = null;
+      }
+    }
+
+    // Restore canonical GL state and invalidate Babylon's state cache so presentation & overlays
+    // never inherit custom blend factors or stencil state.
+    gl.colorMask(true, true, true, true);
+    gl.disable(gl.STENCIL_TEST);
+    gl.stencilMask(0xff);
+    gl.blendEquationSeparate(gl.FUNC_ADD, gl.FUNC_ADD);
+    this.engine.wipeCaches(true);
   }
 
   getDiagnostics(): RendererDiagnostics {
     return { ...this.diagnostics };
+  }
+
+  getOverlaySlotStats(): {
+    allocations: number;
+    wireframeVisible: boolean;
+    verticesVisible: boolean;
+    activeVertexVisible: boolean;
+    warpCageVisible: boolean;
+    warpHandlesVisible: boolean;
+  } {
+    return {
+      allocations: this.overlaySlotAllocations,
+      wireframeVisible: Boolean(this.wireframeSlot?.mesh.isVisible),
+      verticesVisible: Boolean(this.verticesSlot?.mesh.isVisible),
+      activeVertexVisible: Boolean(this.activeVertexSlot?.mesh.isVisible),
+      warpCageVisible: Boolean(this.warpCageLinesSlot?.mesh.isVisible),
+      warpHandlesVisible: Boolean(this.warpCageHandlesSlot?.mesh.isVisible),
+    };
   }
 
   getViewHalfHeight(): number {
@@ -490,10 +785,15 @@ export class BabylonDrawListRenderer {
   setViewHalfHeight(halfHeight: number): void {
     this.viewHalfHeight = Math.max(0.25, Math.min(20, halfHeight));
     this.updateOrthoFrustum();
+    let allocatedOverlay = false;
     if (this.lastDrawList) {
-      this.rebuildOverlayMeshes(this.lastDrawList);
+      allocatedOverlay = this.rebuildOverlayMeshes(this.lastDrawList);
     }
+    allocatedOverlay = this.rebuildWarpCageMeshes() || allocatedOverlay;
     this.renderFrame();
+    if (allocatedOverlay) {
+      this.scheduleRenderWhenReady();
+    }
   }
 
   getViewCenter(): { x: number; y: number } {
@@ -521,10 +821,15 @@ export class BabylonDrawListRenderer {
     this.viewCenterX = 0;
     this.viewCenterY = 0;
     this.updateOrthoFrustum();
+    let allocatedOverlay = false;
     if (this.lastDrawList) {
-      this.rebuildOverlayMeshes(this.lastDrawList);
+      allocatedOverlay = this.rebuildOverlayMeshes(this.lastDrawList);
     }
+    allocatedOverlay = this.rebuildWarpCageMeshes() || allocatedOverlay;
     this.renderFrame();
+    if (allocatedOverlay) {
+      this.scheduleRenderWhenReady();
+    }
   }
 
   setBackdrop(backdrop: ViewportBackdrop): void {
@@ -535,10 +840,23 @@ export class BabylonDrawListRenderer {
 
   setOverlayOptions(next: Partial<OverlayOptions>): void {
     this.overlay = { ...this.overlay, ...next };
+    let allocatedOverlay = false;
     if (this.lastDrawList) {
-      this.rebuildOverlayMeshes(this.lastDrawList);
+      allocatedOverlay = this.rebuildOverlayMeshes(this.lastDrawList);
     }
     this.renderFrame();
+    if (allocatedOverlay) {
+      this.scheduleRenderWhenReady();
+    }
+  }
+
+  setWarpCageOverlay(cage: WarpCageOverlayOptions | null): void {
+    this.warpCageOverlay = cage;
+    const allocatedOverlay = this.rebuildWarpCageMeshes();
+    this.renderFrame();
+    if (allocatedOverlay) {
+      this.scheduleRenderWhenReady();
+    }
   }
 
   resize(): void {
@@ -625,6 +943,7 @@ export class BabylonDrawListRenderer {
    */
   applyDrawList(drawList: DrawListSnapshot): void {
     this.lastDrawList = drawList;
+    const maskOnlyItems = drawList.maskOnlyItems ?? [];
 
     const canReuse =
       this.artworkEntries.length === drawList.items.length &&
@@ -665,6 +984,12 @@ export class BabylonDrawListRenderer {
         entry.mesh.refreshBoundingInfo();
         entry.mesh.alphaIndex = idx;
 
+        entry.textureId = item.textureId;
+        entry.blendMode = item.blendMode ?? 'normal';
+        entry.maskMode = item.maskMode ?? 'none';
+        entry.maskThreshold = item.maskThreshold ?? 0.5;
+        entry.maskSourceIds = [...(item.maskSourceIds ?? [])];
+
         entry.material.setTexture('uTexture', tex);
         entry.material.setColor3(
           'uLinearTint',
@@ -673,9 +998,13 @@ export class BabylonDrawListRenderer {
         entry.material.setFloat('uOpacity', item.opacity);
       }
 
-      this.rebuildOverlayMeshes(drawList);
+      const rebuiltMaskOnly = this.syncMaskOnlyMeshes(maskOnlyItems);
+      this.rebuildMaskSourceLookup();
+      const allocatedOverlay = this.rebuildOverlayMeshes(drawList);
       this.renderFrame();
-      this.scheduleRenderWhenReady();
+      if (allocatedOverlay || rebuiltMaskOnly) {
+        this.scheduleRenderWhenReady();
+      }
       return;
     }
 
@@ -713,6 +1042,11 @@ export class BabylonDrawListRenderer {
       );
       mat.setFloat('uOpacity', item.opacity);
       mat.onCompiled = () => this.requestRender();
+      mat.onBind = () => {
+        if (this.pendingGlStateApplier) {
+          this.pendingGlStateApplier();
+        }
+      };
 
       mesh.material = mat;
       mesh.layerMask = ARTWORK_LAYER_MASK;
@@ -721,6 +1055,11 @@ export class BabylonDrawListRenderer {
 
       this.artworkEntries.push({
         nodeId: item.nodeId,
+        textureId: item.textureId,
+        blendMode: item.blendMode ?? 'normal',
+        maskMode: item.maskMode ?? 'none',
+        maskThreshold: item.maskThreshold ?? 0.5,
+        maskSourceIds: [...(item.maskSourceIds ?? [])],
         vertexCount: item.vertexCount,
         indexCount: item.indexCount,
         indices: new Uint32Array(item.indices),
@@ -731,10 +1070,83 @@ export class BabylonDrawListRenderer {
       rttList.push(mesh);
     });
 
+    this.syncMaskOnlyMeshes(maskOnlyItems);
+    this.rebuildMaskSourceLookup();
     this.linearTarget.renderList = rttList;
     this.rebuildOverlayMeshes(drawList);
     this.renderFrame();
     this.scheduleRenderWhenReady();
+  }
+
+  private syncMaskOnlyMeshes(items: DrawItemSnapshot[]): boolean {
+    const canReuse =
+      this.maskOnlyEntries.length === items.length &&
+      items.every((item, idx) => {
+        const entry = this.maskOnlyEntries[idx];
+        if (
+          entry.nodeId !== item.nodeId ||
+          entry.vertexCount !== item.vertexCount ||
+          entry.indexCount !== item.indexCount
+        ) {
+          return false;
+        }
+        for (let k = 0; k < item.indexCount; k++) {
+          if (entry.indices[k] !== item.indices[k]) return false;
+        }
+        return true;
+      });
+
+    if (canReuse) {
+      for (let idx = 0; idx < items.length; idx++) {
+        const item = items[idx];
+        const entry = this.maskOnlyEntries[idx];
+        const pos3d = entry.positions3d;
+        for (let v = 0; v < item.vertexCount; v++) {
+          pos3d[v * 3] = item.positions[v * 2];
+          pos3d[v * 3 + 1] = item.positions[v * 2 + 1];
+          pos3d[v * 3 + 2] = 0;
+        }
+        entry.mesh.updateVerticesData(VertexBuffer.PositionKind, pos3d, false, false);
+        entry.mesh.updateVerticesData(VertexBuffer.UVKind, item.uvs, false, false);
+        entry.mesh.refreshBoundingInfo();
+        entry.textureId = item.textureId;
+      }
+      return false;
+    }
+
+    this.clearMaskOnlyMeshes();
+    items.forEach((item, idx) => {
+      const { mesh, positions3d } = this.createMeshFromDrawItem(item, 10000 + idx);
+      mesh.material = this.maskWriteMaterial;
+      mesh.layerMask = ARTWORK_LAYER_MASK;
+      mesh.alwaysSelectAsActiveMesh = false;
+      this.maskOnlyEntries.push({
+        nodeId: item.nodeId,
+        textureId: item.textureId,
+        vertexCount: item.vertexCount,
+        indexCount: item.indexCount,
+        indices: new Uint32Array(item.indices),
+        mesh,
+        positions3d,
+      });
+    });
+    return items.length > 0;
+  }
+
+  private rebuildMaskSourceLookup(): void {
+    this.maskSourceLookup.clear();
+    for (const entry of this.artworkEntries) {
+      this.maskSourceLookup.set(entry.nodeId, {
+        mesh: entry.mesh,
+        textureId: entry.textureId,
+      });
+    }
+    for (const entry of this.maskOnlyEntries) {
+      this.maskSourceLookup.set(entry.nodeId, {
+        mesh: entry.mesh,
+        textureId: entry.textureId,
+      });
+    }
   }
 
   private requestRender(): void {
@@ -778,14 +1190,64 @@ export class BabylonDrawListRenderer {
     return { mesh, positions3d };
   }
 
-  private rebuildOverlayMeshes(drawList: DrawListSnapshot): void {
-    for (const m of this.overlayMeshes) m.dispose();
-    this.overlayMeshes = [];
+  private createOverlaySlot(
+    name: string,
+    positions: Float32Array,
+    indices: Uint32Array,
+    material: ShaderMaterial
+  ): {
+    mesh: Mesh;
+    positions: Float32Array;
+    vertexCount: number;
+    indexCount: number;
+  } {
+    const mesh = new Mesh(name, this.scene);
+    const vd = new VertexData();
+    vd.positions = positions;
+    vd.indices = indices;
+    vd.applyToMesh(mesh, true);
+    mesh.material = material;
+    mesh.layerMask = PRESENT_LAYER_MASK;
+    mesh.renderingGroupId = 1;
+    mesh.alwaysSelectAsActiveMesh = true;
+    mesh.isVisible = true;
+    this.overlaySlotAllocations += 1;
+    return {
+      mesh,
+      positions,
+      vertexCount: positions.length / 3,
+      indexCount: indices.length,
+    };
+  }
 
+  private hideOverlaySlot(
+    slot: {
+      mesh: Mesh;
+      positions: Float32Array;
+      vertexCount: number;
+      indexCount: number;
+    } | null
+  ): void {
+    if (slot) {
+      slot.mesh.isVisible = false;
+    }
+  }
+
+  /**
+   * Updates persistent GPU overlay mesh slots in-place via `updateVerticesData` so dragging
+   * parameter sliders, sculpting vertices, or zooming never disposes/recreates Babylon meshes
+   * or causes single-frame shader readiness flicker. Returns true only when a slot mesh had to
+   * be newly allocated (e.g. first enable or topology count change).
+   */
+  private rebuildOverlayMeshes(drawList: DrawListSnapshot): boolean {
     if (!this.overlay.showWireframe && !this.overlay.showVertices) {
-      return;
+      this.hideOverlaySlot(this.wireframeSlot);
+      this.hideOverlaySlot(this.verticesSlot);
+      this.hideOverlaySlot(this.activeVertexSlot);
+      return false;
     }
 
+    let allocatedAny = false;
     const [wr, wg, wb] = hexToRgbTuple(this.overlay.wireframeColorHex);
     const [vr, vg, vb] = hexToRgbTuple(this.overlay.vertexColorHex);
     const overlayItems =
@@ -793,124 +1255,419 @@ export class BabylonDrawListRenderer {
         ? drawList.items.filter((item) => item.nodeId === this.overlay.selectedNodeId)
         : drawList.items;
 
+    // 1. Wireframe overlay slot
     if (this.overlay.showWireframe) {
-      const wirePositions: number[] = [];
-      const wireIndices: number[] = [];
-      let nextIdx = 0;
+      let totalTriangles = 0;
       for (const item of overlayItems) {
-        for (let t = 0; t + 2 < item.indices.length; t += 3) {
-          const i0 = item.indices[t];
-          const i1 = item.indices[t + 1];
-          const i2 = item.indices[t + 2];
-          const x0 = item.positions[i0 * 2];
-          const y0 = item.positions[i0 * 2 + 1];
-          const x1 = item.positions[i1 * 2];
-          const y1 = item.positions[i1 * 2 + 1];
-          const x2 = item.positions[i2 * 2];
-          const y2 = item.positions[i2 * 2 + 1];
-
-          wirePositions.push(x0, y0, 0.1, x1, y1, 0.1, x2, y2, 0.1);
-          wireIndices.push(
-            nextIdx, nextIdx + 1,
-            nextIdx + 1, nextIdx + 2,
-            nextIdx + 2, nextIdx
-          );
-          nextIdx += 3;
-        }
+        totalTriangles += Math.floor(item.indices.length / 3);
       }
-      if (wireIndices.length > 0) {
+      const vertexCount = totalTriangles * 3;
+      const indexCount = totalTriangles * 6;
+
+      if (indexCount > 0) {
         this.wireframeOverlayMat.setColor3('uColor', new Color3(wr, wg, wb));
         this.wireframeOverlayMat.setFloat('uOpacity', this.overlay.opacity);
 
-        const wireMesh = new Mesh('hayat-wireframe-overlay', this.scene);
-        const vd = new VertexData();
-        vd.positions = wirePositions;
-        vd.indices = wireIndices;
-        vd.applyToMesh(wireMesh);
-        wireMesh.material = this.wireframeOverlayMat;
-        wireMesh.layerMask = PRESENT_LAYER_MASK;
-        wireMesh.renderingGroupId = 1;
-        wireMesh.alwaysSelectAsActiveMesh = true;
-        this.overlayMeshes.push(wireMesh);
+        const canReuse =
+          this.wireframeSlot !== null &&
+          this.wireframeSlot.vertexCount === vertexCount &&
+          this.wireframeSlot.indexCount === indexCount;
+
+        const positions = canReuse
+          ? this.wireframeSlot!.positions
+          : new Float32Array(vertexCount * 3);
+
+        let pOffset = 0;
+        for (const item of overlayItems) {
+          for (let t = 0; t + 2 < item.indices.length; t += 3) {
+            const i0 = item.indices[t];
+            const i1 = item.indices[t + 1];
+            const i2 = item.indices[t + 2];
+            positions[pOffset++] = item.positions[i0 * 2];
+            positions[pOffset++] = item.positions[i0 * 2 + 1];
+            positions[pOffset++] = 0.1;
+            positions[pOffset++] = item.positions[i1 * 2];
+            positions[pOffset++] = item.positions[i1 * 2 + 1];
+            positions[pOffset++] = 0.1;
+            positions[pOffset++] = item.positions[i2 * 2];
+            positions[pOffset++] = item.positions[i2 * 2 + 1];
+            positions[pOffset++] = 0.1;
+          }
+        }
+
+        if (canReuse) {
+          this.wireframeSlot!.mesh.updateVerticesData(
+            VertexBuffer.PositionKind,
+            positions,
+            false,
+            false
+          );
+          this.wireframeSlot!.mesh.isVisible = true;
+        } else {
+          if (this.wireframeSlot) {
+            this.wireframeSlot.mesh.dispose();
+          }
+          const indices = new Uint32Array(indexCount);
+          let iOffset = 0;
+          for (let tri = 0; tri < totalTriangles; tri++) {
+            const base = tri * 3;
+            indices[iOffset++] = base;
+            indices[iOffset++] = base + 1;
+            indices[iOffset++] = base + 1;
+            indices[iOffset++] = base + 2;
+            indices[iOffset++] = base + 2;
+            indices[iOffset++] = base;
+          }
+          this.wireframeSlot = this.createOverlaySlot(
+            'hayat-wireframe-overlay',
+            positions,
+            indices,
+            this.wireframeOverlayMat
+          );
+          allocatedAny = true;
+        }
+      } else {
+        this.hideOverlaySlot(this.wireframeSlot);
       }
+    } else {
+      this.hideOverlaySlot(this.wireframeSlot);
     }
 
+    // 2. Vertices & Active Vertex overlay slots
+    // Always include ALL vertex handles in `verticesSlot` so hovering/dragging an active vertex
+    // never changes `verticesSlot` vertex count or triggers reallocation; `activeVertexSlot`
+    // draws directly on top at z = 0.25 with a larger coral highlight quad.
     if (this.overlay.showVertices) {
-      const vtxPositions: number[] = [];
-      const vtxIndices: number[] = [];
-      const activePositions: number[] = [];
-      const activeIndices: number[] = [];
-      let baseVtx = 0;
-      let baseActive = 0;
+      let totalVerts = 0;
+      for (const item of overlayItems) {
+        totalVerts += item.vertexCount;
+      }
+
       const handleSize = this.viewHalfHeight * 0.011;
       const activeHandleSize = this.viewHalfHeight * 0.02;
       const activeIdx = this.overlay.activeVertexIndex ?? null;
 
-      for (const item of overlayItems) {
-        for (let v = 0; v < item.vertexCount; v++) {
-          const vx = item.positions[v * 2];
-          const vy = item.positions[v * 2 + 1];
-          if (activeIdx !== null && v === activeIdx) {
-            activePositions.push(
-              vx - activeHandleSize, vy - activeHandleSize, 0.25,
-              vx + activeHandleSize, vy - activeHandleSize, 0.25,
-              vx + activeHandleSize, vy + activeHandleSize, 0.25,
-              vx - activeHandleSize, vy + activeHandleSize, 0.25
-            );
-            activeIndices.push(
-              baseActive, baseActive + 1, baseActive + 2,
-              baseActive, baseActive + 2, baseActive + 3
-            );
-            baseActive += 4;
-          } else {
-            vtxPositions.push(
-              vx - handleSize, vy - handleSize, 0.2,
-              vx + handleSize, vy - handleSize, 0.2,
-              vx + handleSize, vy + handleSize, 0.2,
-              vx - handleSize, vy + handleSize, 0.2
-            );
-            vtxIndices.push(
-              baseVtx, baseVtx + 1, baseVtx + 2,
-              baseVtx, baseVtx + 2, baseVtx + 3
-            );
-            baseVtx += 4;
-          }
-        }
-      }
-
-      if (vtxIndices.length > 0) {
+      if (totalVerts > 0) {
         this.vertexOverlayMat.setColor3('uColor', new Color3(vr, vg, vb));
         this.vertexOverlayMat.setFloat('uOpacity', this.overlay.opacity);
 
-        const markersMesh = new Mesh('hayat-vertices-overlay', this.scene);
-        const vd = new VertexData();
-        vd.positions = vtxPositions;
-        vd.indices = vtxIndices;
-        vd.applyToMesh(markersMesh);
-        markersMesh.material = this.vertexOverlayMat;
-        markersMesh.layerMask = PRESENT_LAYER_MASK;
-        markersMesh.renderingGroupId = 1;
-        markersMesh.alwaysSelectAsActiveMesh = true;
-        this.overlayMeshes.push(markersMesh);
-      }
+        const quadVertCount = totalVerts * 4;
+        const quadIndexCount = totalVerts * 6;
+        const canReuseVerts =
+          this.verticesSlot !== null &&
+          this.verticesSlot.vertexCount === quadVertCount &&
+          this.verticesSlot.indexCount === quadIndexCount;
 
-      if (activeIndices.length > 0) {
-        const [ar, ag, ab] = hexToRgbTuple(this.overlay.activeVertexColorHex ?? '#FF6B78');
-        this.activeVertexOverlayMat.setColor3('uColor', new Color3(ar, ag, ab));
-        this.activeVertexOverlayMat.setFloat('uOpacity', 1.0);
+        const vtxPositions = canReuseVerts
+          ? this.verticesSlot!.positions
+          : new Float32Array(quadVertCount * 3);
 
-        const activeMesh = new Mesh('hayat-active-vertex-overlay', this.scene);
-        const vd = new VertexData();
-        vd.positions = activePositions;
-        vd.indices = activeIndices;
-        vd.applyToMesh(activeMesh);
-        activeMesh.material = this.activeVertexOverlayMat;
-        activeMesh.layerMask = PRESENT_LAYER_MASK;
-        activeMesh.renderingGroupId = 1;
-        activeMesh.alwaysSelectAsActiveMesh = true;
-        this.overlayMeshes.push(activeMesh);
+        let vOffset = 0;
+        let activeCoords: [number, number] | null = null;
+        for (const item of overlayItems) {
+          for (let v = 0; v < item.vertexCount; v++) {
+            const vx = item.positions[v * 2];
+            const vy = item.positions[v * 2 + 1];
+            if (activeIdx !== null && v === activeIdx && activeCoords === null) {
+              activeCoords = [vx, vy];
+            }
+            vtxPositions[vOffset++] = vx - handleSize;
+            vtxPositions[vOffset++] = vy - handleSize;
+            vtxPositions[vOffset++] = 0.2;
+            vtxPositions[vOffset++] = vx + handleSize;
+            vtxPositions[vOffset++] = vy - handleSize;
+            vtxPositions[vOffset++] = 0.2;
+            vtxPositions[vOffset++] = vx + handleSize;
+            vtxPositions[vOffset++] = vy + handleSize;
+            vtxPositions[vOffset++] = 0.2;
+            vtxPositions[vOffset++] = vx - handleSize;
+            vtxPositions[vOffset++] = vy + handleSize;
+            vtxPositions[vOffset++] = 0.2;
+          }
+        }
+
+        if (canReuseVerts) {
+          this.verticesSlot!.mesh.updateVerticesData(
+            VertexBuffer.PositionKind,
+            vtxPositions,
+            false,
+            false
+          );
+          this.verticesSlot!.mesh.isVisible = true;
+        } else {
+          if (this.verticesSlot) {
+            this.verticesSlot.mesh.dispose();
+          }
+          const vtxIndices = new Uint32Array(quadIndexCount);
+          let iOffset = 0;
+          for (let q = 0; q < totalVerts; q++) {
+            const base = q * 4;
+            vtxIndices[iOffset++] = base;
+            vtxIndices[iOffset++] = base + 1;
+            vtxIndices[iOffset++] = base + 2;
+            vtxIndices[iOffset++] = base;
+            vtxIndices[iOffset++] = base + 2;
+            vtxIndices[iOffset++] = base + 3;
+          }
+          this.verticesSlot = this.createOverlaySlot(
+            'hayat-vertices-overlay',
+            vtxPositions,
+            vtxIndices,
+            this.vertexOverlayMat
+          );
+          allocatedAny = true;
+        }
+
+        if (activeCoords !== null) {
+          const [ax, ay] = activeCoords;
+          const [ar, ag, ab] = hexToRgbTuple(this.overlay.activeVertexColorHex ?? '#FF6B78');
+          this.activeVertexOverlayMat.setColor3('uColor', new Color3(ar, ag, ab));
+          this.activeVertexOverlayMat.setFloat('uOpacity', 1.0);
+
+          const canReuseActive = this.activeVertexSlot !== null;
+          const activePositions = canReuseActive
+            ? this.activeVertexSlot!.positions
+            : new Float32Array(12);
+
+          activePositions[0] = ax - activeHandleSize;
+          activePositions[1] = ay - activeHandleSize;
+          activePositions[2] = 0.25;
+          activePositions[3] = ax + activeHandleSize;
+          activePositions[4] = ay - activeHandleSize;
+          activePositions[5] = 0.25;
+          activePositions[6] = ax + activeHandleSize;
+          activePositions[7] = ay + activeHandleSize;
+          activePositions[8] = 0.25;
+          activePositions[9] = ax - activeHandleSize;
+          activePositions[10] = ay + activeHandleSize;
+          activePositions[11] = 0.25;
+
+          if (canReuseActive) {
+            this.activeVertexSlot!.mesh.updateVerticesData(
+              VertexBuffer.PositionKind,
+              activePositions,
+              false,
+              false
+            );
+            this.activeVertexSlot!.mesh.isVisible = true;
+          } else {
+            const activeIndices = new Uint32Array([0, 1, 2, 0, 2, 3]);
+            this.activeVertexSlot = this.createOverlaySlot(
+              'hayat-active-vertex-overlay',
+              activePositions,
+              activeIndices,
+              this.activeVertexOverlayMat
+            );
+            allocatedAny = true;
+          }
+        } else {
+          this.hideOverlaySlot(this.activeVertexSlot);
+        }
+      } else {
+        this.hideOverlaySlot(this.verticesSlot);
+        this.hideOverlaySlot(this.activeVertexSlot);
       }
+    } else {
+      this.hideOverlaySlot(this.verticesSlot);
+      this.hideOverlaySlot(this.activeVertexSlot);
     }
+
+    return allocatedAny;
+  }
+
+  private rebuildWarpCageMeshes(): boolean {
+    const cage = this.warpCageOverlay;
+    if (
+      !cage ||
+      cage.cols < 2 ||
+      cage.rows < 2 ||
+      cage.pointsWorld.length !== cage.cols * cage.rows
+    ) {
+      this.hideOverlaySlot(this.warpCageLinesSlot);
+      this.hideOverlaySlot(this.warpCageHandlesSlot);
+      this.hideOverlaySlot(this.activeWarpHandleSlot);
+      return false;
+    }
+
+    let allocatedAny = false;
+    const { cols, rows, pointsWorld } = cage;
+    const opacity = cage.opacity ?? 0.92;
+    const [lr, lg, lb] = hexToRgbTuple(cage.lineColorHex ?? '#9B72F2');
+    const [hr, hg, hb] = hexToRgbTuple(cage.handleColorHex ?? '#C4A5FF');
+    const [ar, ag, ab] = hexToRgbTuple(cage.activeHandleColorHex ?? '#FF6B78');
+
+    // 1. Warp lattice grid lines (z = 0.30)
+    const vertexCount = cols * rows;
+    const segmentCount = rows * (cols - 1) + (rows - 1) * cols;
+    const lineIndexCount = segmentCount * 2;
+    this.warpLineOverlayMat.setColor3('uColor', new Color3(lr, lg, lb));
+    this.warpLineOverlayMat.setFloat('uOpacity', opacity);
+
+    const canReuseLines =
+      this.warpCageLinesSlot !== null &&
+      this.warpCageLinesSlot.vertexCount === vertexCount &&
+      this.warpCageLinesSlot.indexCount === lineIndexCount;
+    const linePositions = canReuseLines
+      ? this.warpCageLinesSlot!.positions
+      : new Float32Array(vertexCount * 3);
+
+    for (let i = 0; i < vertexCount; i++) {
+      const [px, py] = pointsWorld[i];
+      linePositions[i * 3] = px;
+      linePositions[i * 3 + 1] = py;
+      linePositions[i * 3 + 2] = 0.3;
+    }
+
+    if (canReuseLines) {
+      this.warpCageLinesSlot!.mesh.updateVerticesData(
+        VertexBuffer.PositionKind,
+        linePositions,
+        false,
+        false
+      );
+      this.warpCageLinesSlot!.mesh.isVisible = true;
+    } else {
+      if (this.warpCageLinesSlot) {
+        this.warpCageLinesSlot.mesh.dispose();
+      }
+      const lineIndices = new Uint32Array(lineIndexCount);
+      let idx = 0;
+      for (let r = 0; r < rows; r++) {
+        for (let c = 0; c < cols - 1; c++) {
+          const i0 = r * cols + c;
+          lineIndices[idx++] = i0;
+          lineIndices[idx++] = i0 + 1;
+        }
+      }
+      for (let r = 0; r < rows - 1; r++) {
+        for (let c = 0; c < cols; c++) {
+          const i0 = r * cols + c;
+          lineIndices[idx++] = i0;
+          lineIndices[idx++] = i0 + cols;
+        }
+      }
+      this.warpCageLinesSlot = this.createOverlaySlot(
+        'hayat-warp-cage-lines-overlay',
+        linePositions,
+        lineIndices,
+        this.warpLineOverlayMat
+      );
+      allocatedAny = true;
+    }
+
+    // 2. Warp control point handles (z = 0.34)
+    const handleSize = this.viewHalfHeight * 0.017;
+    const activeHandleSize = this.viewHalfHeight * 0.026;
+    const quadVertCount = vertexCount * 4;
+    const quadIndexCount = vertexCount * 6;
+    this.warpHandleOverlayMat.setColor3('uColor', new Color3(hr, hg, hb));
+    this.warpHandleOverlayMat.setFloat('uOpacity', 0.95);
+
+    const canReuseHandles =
+      this.warpCageHandlesSlot !== null &&
+      this.warpCageHandlesSlot.vertexCount === quadVertCount &&
+      this.warpCageHandlesSlot.indexCount === quadIndexCount;
+    const handlePositions = canReuseHandles
+      ? this.warpCageHandlesSlot!.positions
+      : new Float32Array(quadVertCount * 3);
+
+    let hOffset = 0;
+    for (let i = 0; i < vertexCount; i++) {
+      const [hx, hy] = pointsWorld[i];
+      handlePositions[hOffset++] = hx - handleSize;
+      handlePositions[hOffset++] = hy - handleSize;
+      handlePositions[hOffset++] = 0.34;
+      handlePositions[hOffset++] = hx + handleSize;
+      handlePositions[hOffset++] = hy - handleSize;
+      handlePositions[hOffset++] = 0.34;
+      handlePositions[hOffset++] = hx + handleSize;
+      handlePositions[hOffset++] = hy + handleSize;
+      handlePositions[hOffset++] = 0.34;
+      handlePositions[hOffset++] = hx - handleSize;
+      handlePositions[hOffset++] = hy + handleSize;
+      handlePositions[hOffset++] = 0.34;
+    }
+
+    if (canReuseHandles) {
+      this.warpCageHandlesSlot!.mesh.updateVerticesData(
+        VertexBuffer.PositionKind,
+        handlePositions,
+        false,
+        false
+      );
+      this.warpCageHandlesSlot!.mesh.isVisible = true;
+    } else {
+      if (this.warpCageHandlesSlot) {
+        this.warpCageHandlesSlot.mesh.dispose();
+      }
+      const handleIndices = new Uint32Array(quadIndexCount);
+      let hi = 0;
+      for (let q = 0; q < vertexCount; q++) {
+        const base = q * 4;
+        handleIndices[hi++] = base;
+        handleIndices[hi++] = base + 1;
+        handleIndices[hi++] = base + 2;
+        handleIndices[hi++] = base;
+        handleIndices[hi++] = base + 2;
+        handleIndices[hi++] = base + 3;
+      }
+      this.warpCageHandlesSlot = this.createOverlaySlot(
+        'hayat-warp-cage-handles-overlay',
+        handlePositions,
+        handleIndices,
+        this.warpHandleOverlayMat
+      );
+      allocatedAny = true;
+    }
+
+    // 3. Active hovered/dragged warp handle highlight (z = 0.38)
+    const activeIdx = cage.activeHandleIndex ?? null;
+    if (activeIdx !== null && activeIdx >= 0 && activeIdx < vertexCount) {
+      const [ax, ay] = pointsWorld[activeIdx];
+      this.activeWarpHandleOverlayMat.setColor3('uColor', new Color3(ar, ag, ab));
+      this.activeWarpHandleOverlayMat.setFloat('uOpacity', 1.0);
+
+      const canReuseActive = this.activeWarpHandleSlot !== null;
+      const activePositions = canReuseActive
+        ? this.activeWarpHandleSlot!.positions
+        : new Float32Array(12);
+
+      activePositions[0] = ax - activeHandleSize;
+      activePositions[1] = ay - activeHandleSize;
+      activePositions[2] = 0.38;
+      activePositions[3] = ax + activeHandleSize;
+      activePositions[4] = ay - activeHandleSize;
+      activePositions[5] = 0.38;
+      activePositions[6] = ax + activeHandleSize;
+      activePositions[7] = ay + activeHandleSize;
+      activePositions[8] = 0.38;
+      activePositions[9] = ax - activeHandleSize;
+      activePositions[10] = ay + activeHandleSize;
+      activePositions[11] = 0.38;
+
+      if (canReuseActive) {
+        this.activeWarpHandleSlot!.mesh.updateVerticesData(
+          VertexBuffer.PositionKind,
+          activePositions,
+          false,
+          false
+        );
+        this.activeWarpHandleSlot!.mesh.isVisible = true;
+      } else {
+        const activeIndices = new Uint32Array([0, 1, 2, 0, 2, 3]);
+        this.activeWarpHandleSlot = this.createOverlaySlot(
+          'hayat-active-warp-handle-overlay',
+          activePositions,
+          activeIndices,
+          this.activeWarpHandleOverlayMat
+        );
+        allocatedAny = true;
+      }
+    } else {
+      this.hideOverlaySlot(this.activeWarpHandleSlot);
+    }
+
+    return allocatedAny;
   }
 
   renderFrame(): void {
@@ -1038,12 +1795,70 @@ export class BabylonDrawListRenderer {
     };
   }
 
+  /**
+   * Captures the entire offscreen linear-premultiplied artwork FBO (free of editor overlays
+   * and checkerboard backdrops) as a canonical top-left straight-alpha 8-bit sRGB RGBA buffer
+   * ready for halo-free transparent PNG and sprite sheet export.
+   */
+  captureLinearRgbaFrame(): {
+    width: number;
+    height: number;
+    straightSrgbRgba: Uint8ClampedArray;
+  } {
+    this.renderFrame();
+    const gl = this.engine._gl as WebGL2RenderingContext;
+    const size = this.linearTarget.getSize();
+    const width = Math.max(1, size.width);
+    const height = Math.max(1, size.height);
+
+    const rtWrapper = this.linearTarget.renderTarget as unknown as {
+      _framebuffer?: WebGLFramebuffer | null;
+    } | null;
+    const fb = rtWrapper?._framebuffer ?? null;
+
+    const isFloat =
+      this.fboTextureType === Constants.TEXTURETYPE_FLOAT ||
+      this.fboTextureType === Constants.TEXTURETYPE_HALF_FLOAT;
+
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
+    let rawBuf: Float32Array | Uint8Array;
+    if (isFloat) {
+      const floatBuf = new Float32Array(width * height * 4);
+      gl.readPixels(0, 0, width, height, gl.RGBA, gl.FLOAT, floatBuf);
+      rawBuf = floatBuf;
+    } else {
+      const byteBuf = new Uint8Array(width * height * 4);
+      gl.readPixels(0, 0, width, height, gl.RGBA, gl.UNSIGNED_BYTE, byteBuf);
+      rawBuf = byteBuf;
+    }
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+
+    return {
+      width,
+      height,
+      straightSrgbRgba: convertLinearPremulBufferToTopLeftStraightSrgb(
+        rawBuf,
+        width,
+        height,
+        isFloat
+      ),
+    };
+  }
+
   private clearArtworkMeshes(): void {
     for (const entry of this.artworkEntries) {
       entry.mesh.dispose();
       entry.material.dispose();
     }
     this.artworkEntries.length = 0;
+    this.maskSourceLookup.clear();
+  }
+
+  private clearMaskOnlyMeshes(): void {
+    for (const entry of this.maskOnlyEntries) {
+      entry.mesh.dispose();
+    }
+    this.maskOnlyEntries.length = 0;
   }
 
   dispose(): void {
@@ -1054,10 +1869,26 @@ export class BabylonDrawListRenderer {
       this.rafId = null;
     }
     this.clearArtworkMeshes();
-    for (const m of this.overlayMeshes) m.dispose();
+    this.clearMaskOnlyMeshes();
+    this.maskWriteMaterial.dispose();
+    this.wireframeSlot?.mesh.dispose();
+    this.wireframeSlot = null;
+    this.verticesSlot?.mesh.dispose();
+    this.verticesSlot = null;
+    this.activeVertexSlot?.mesh.dispose();
+    this.activeVertexSlot = null;
+    this.warpCageLinesSlot?.mesh.dispose();
+    this.warpCageLinesSlot = null;
+    this.warpCageHandlesSlot?.mesh.dispose();
+    this.warpCageHandlesSlot = null;
+    this.activeWarpHandleSlot?.mesh.dispose();
+    this.activeWarpHandleSlot = null;
     this.wireframeOverlayMat.dispose();
     this.vertexOverlayMat.dispose();
     this.activeVertexOverlayMat.dispose();
+    this.warpLineOverlayMat.dispose();
+    this.warpHandleOverlayMat.dispose();
+    this.activeWarpHandleOverlayMat.dispose();
     this.clearTextures();
     this.presentQuad.dispose();
     this.presentMaterial.dispose();

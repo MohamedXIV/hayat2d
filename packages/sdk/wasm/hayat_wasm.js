@@ -496,6 +496,15 @@ export class HayatWasmEngine {
         }
     }
     /**
+     * Clears any active transient Warp Deformer handle preview and re-evaluates the DrawList.
+     */
+    clear_warp_preview() {
+        const ret = wasm.hayatwasmengine_clear_warp_preview(this.__wbg_ptr);
+        if (ret[1]) {
+            throw takeFromExternrefTable0(ret[0]);
+        }
+    }
+    /**
      * Copied Float32Array of canonical top-left UVs [u0, v0, u1, v1, ...].
      * @param {number} index
      * @returns {Float32Array}
@@ -602,6 +611,28 @@ export class HayatWasmEngine {
         }
     }
     /**
+     * Returns JSON array of WarpDeformerSnapshot entries for all hierarchical warp cages.
+     * @returns {string}
+     */
+    warp_deformers_json() {
+        let deferred2_0;
+        let deferred2_1;
+        try {
+            const ret = wasm.hayatwasmengine_warp_deformers_json(this.__wbg_ptr);
+            var ptr1 = ret[0];
+            var len1 = ret[1];
+            if (ret[3]) {
+                ptr1 = 0; len1 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred2_0 = ptr1;
+            deferred2_1 = len1;
+            return getStringFromWasm0(ptr1, len1);
+        } finally {
+            wasm.__wbindgen_free(deferred2_0, deferred2_1, 1);
+        }
+    }
+    /**
      * Clears any active transient vertex drag preview and re-evaluates the DrawList.
      */
     clear_sculpt_preview() {
@@ -609,6 +640,14 @@ export class HayatWasmEngine {
         if (ret[1]) {
             throw takeFromExternrefTable0(ret[0]);
         }
+    }
+    /**
+     * Number of hidden mask-only source items referenced by active clipping masks.
+     * @returns {number}
+     */
+    mask_only_item_count() {
+        const ret = wasm.hayatwasmengine_mask_only_item_count(this.__wbg_ptr);
+        return ret >>> 0;
     }
     /**
      * Picks the closest evaluated mesh vertex on `node_id` within `max_world_dist` of `(world_x, world_y)`.
@@ -674,6 +713,20 @@ export class HayatWasmEngine {
         }
     }
     /**
+     * Copied Float32Array of canonical top-left UVs for hidden mask-only source item.
+     * @param {number} index
+     * @returns {Float32Array}
+     */
+    copy_mask_only_item_uvs(index) {
+        const ret = wasm.hayatwasmengine_copy_mask_only_item_uvs(this.__wbg_ptr, index);
+        if (ret[3]) {
+            throw takeFromExternrefTable0(ret[2]);
+        }
+        var v1 = getArrayF32FromWasm0(ret[0], ret[1]).slice();
+        wasm.__wbindgen_free(ret[0], ret[1] * 4, 4);
+        return v1;
+    }
+    /**
      * Returns JSON PsdImportReport if this engine was imported from a PSD file, else null.
      * @returns {string | undefined}
      */
@@ -709,6 +762,48 @@ export class HayatWasmEngine {
             return getStringFromWasm0(ptr1, len1);
         } finally {
             wasm.__wbindgen_free(deferred2_0, deferred2_1, 1);
+        }
+    }
+    /**
+     * Sets a transient spring physics rig config preview (for live slider dragging) without
+     * mutating persisted document_revision.
+     * @param {number} rig_id
+     * @param {boolean} enabled
+     * @param {number} stiffness
+     * @param {number} damping
+     * @param {number} input_gain
+     * @param {number} velocity_gain
+     * @returns {string}
+     */
+    set_physics_rig_preview(rig_id, enabled, stiffness, damping, input_gain, velocity_gain) {
+        let deferred2_0;
+        let deferred2_1;
+        try {
+            const ret = wasm.hayatwasmengine_set_physics_rig_preview(this.__wbg_ptr, rig_id, enabled, stiffness, damping, input_gain, velocity_gain);
+            var ptr1 = ret[0];
+            var len1 = ret[1];
+            if (ret[3]) {
+                ptr1 = 0; len1 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred2_0 = ptr1;
+            deferred2_1 = len1;
+            return getStringFromWasm0(ptr1, len1);
+        } finally {
+            wasm.__wbindgen_free(deferred2_0, deferred2_1, 1);
+        }
+    }
+    /**
+     * Sets a live world-space drag preview for a single Warp Deformer handle without bumping revision.
+     * @param {number} deformer_id
+     * @param {number} handle_index
+     * @param {number} world_x
+     * @param {number} world_y
+     */
+    set_warp_handle_preview(deformer_id, handle_index, world_x, world_y) {
+        const ret = wasm.hayatwasmengine_set_warp_handle_preview(this.__wbg_ptr, deformer_id, handle_index, world_x, world_y);
+        if (ret[1]) {
+            throw takeFromExternrefTable0(ret[0]);
         }
     }
     /**
@@ -772,6 +867,54 @@ export class HayatWasmEngine {
         return v1;
     }
     /**
+     * Constructs a playable engine handle from a validated `HAYAT2D_RUNTIME` v1 JSON bundle.
+     * @param {string} bundle_json
+     * @returns {HayatWasmEngine}
+     */
+    static from_runtime_bundle_json(bundle_json) {
+        const ptr0 = passStringToWasm0(bundle_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.hayatwasmengine_from_runtime_bundle_json(ptr0, len0);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return HayatWasmEngine.__wrap(ret[0]);
+    }
+    /**
+     * JSON metadata for hidden mask-only source item at `index`.
+     * @param {number} index
+     * @returns {string}
+     */
+    mask_only_item_meta_json(index) {
+        let deferred2_0;
+        let deferred2_1;
+        try {
+            const ret = wasm.hayatwasmengine_mask_only_item_meta_json(this.__wbg_ptr, index);
+            var ptr1 = ret[0];
+            var len1 = ret[1];
+            if (ret[3]) {
+                ptr1 = 0; len1 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred2_0 = ptr1;
+            deferred2_1 = len1;
+            return getStringFromWasm0(ptr1, len1);
+        } finally {
+            wasm.__wbindgen_free(deferred2_0, deferred2_1, 1);
+        }
+    }
+    /**
+     * Sets a transient runtime opacity preview in [0.0, 1.0] without bumping document_revision.
+     * @param {number} node_id
+     * @param {number} opacity
+     */
+    set_node_opacity_preview(node_id, opacity) {
+        const ret = wasm.hayatwasmengine_set_node_opacity_preview(this.__wbg_ptr, node_id, opacity);
+        if (ret[1]) {
+            throw takeFromExternrefTable0(ret[0]);
+        }
+    }
+    /**
      * Sets a transient runtime preview (x, y) for a 2D parameter and re-evaluates the DrawList.
      * @param {number} param_id
      * @param {number} x
@@ -797,6 +940,16 @@ export class HayatWasmEngine {
         }
     }
     /**
+     * Clears a transient spring physics rig config preview and re-evaluates the DrawList.
+     * @param {number} rig_id
+     */
+    clear_physics_rig_preview(rig_id) {
+        const ret = wasm.hayatwasmengine_clear_physics_rig_preview(this.__wbg_ptr, rig_id);
+        if (ret[1]) {
+            throw takeFromExternrefTable0(ret[0]);
+        }
+    }
+    /**
      * Discards the transient preview for a 1D parameter, reverting to its persisted default.
      * @param {number} param_id
      * @returns {string}
@@ -806,6 +959,43 @@ export class HayatWasmEngine {
         let deferred2_1;
         try {
             const ret = wasm.hayatwasmengine_discard_parameter_preview(this.__wbg_ptr, param_id);
+            var ptr1 = ret[0];
+            var len1 = ret[1];
+            if (ret[3]) {
+                ptr1 = 0; len1 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred2_0 = ptr1;
+            deferred2_1 = len1;
+            return getStringFromWasm0(ptr1, len1);
+        } finally {
+            wasm.__wbindgen_free(deferred2_0, deferred2_1, 1);
+        }
+    }
+    /**
+     * Picks the closest evaluated Warp Deformer handle within `max_world_dist` of `(world_x, world_y)`.
+     * @param {number} deformer_id
+     * @param {number} world_x
+     * @param {number} world_y
+     * @param {number} max_world_dist
+     * @returns {number | undefined}
+     */
+    pick_warp_handle_at_world(deformer_id, world_x, world_y, max_world_dist) {
+        const ret = wasm.hayatwasmengine_pick_warp_handle_at_world(this.__wbg_ptr, deformer_id, world_x, world_y, max_world_dist);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return ret[0] === 0x100000001 ? undefined : ret[0];
+    }
+    /**
+     * Returns JSON RuntimeExportStats for the active rig.
+     * @returns {string}
+     */
+    runtime_export_stats_json() {
+        let deferred2_0;
+        let deferred2_1;
+        try {
+            const ret = wasm.hayatwasmengine_runtime_export_stats_json(this.__wbg_ptr);
             var ptr1 = ret[0];
             var len1 = ret[1];
             if (ret[3]) {
@@ -833,6 +1023,38 @@ export class HayatWasmEngine {
         }
     }
     /**
+     * Clears a transient opacity preview for `node_id` and re-evaluates the DrawList.
+     * @param {number} node_id
+     */
+    clear_node_opacity_preview(node_id) {
+        const ret = wasm.hayatwasmengine_clear_node_opacity_preview(this.__wbg_ptr, node_id);
+        if (ret[1]) {
+            throw takeFromExternrefTable0(ret[0]);
+        }
+    }
+    /**
+     * Packages the active rig into a minimal, pruned `HAYAT2D_RUNTIME` v1 JSON bundle for web players.
+     * @returns {string}
+     */
+    export_runtime_bundle_json() {
+        let deferred2_0;
+        let deferred2_1;
+        try {
+            const ret = wasm.hayatwasmengine_export_runtime_bundle_json(this.__wbg_ptr);
+            var ptr1 = ret[0];
+            var len1 = ret[1];
+            if (ret[3]) {
+                ptr1 = 0; len1 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred2_0 = ptr1;
+            deferred2_1 = len1;
+            return getStringFromWasm0(ptr1, len1);
+        } finally {
+            wasm.__wbindgen_free(deferred2_0, deferred2_1, 1);
+        }
+    }
+    /**
      * Copied Float32Array of column-major 4x4 world matrix.
      * @param {number} index
      * @returns {Float32Array}
@@ -843,6 +1065,20 @@ export class HayatWasmEngine {
             throw takeFromExternrefTable0(ret[2]);
         }
         var v1 = getArrayF32FromWasm0(ret[0], ret[1]).slice();
+        wasm.__wbindgen_free(ret[0], ret[1] * 4, 4);
+        return v1;
+    }
+    /**
+     * Copied Uint32Array of authored triangle indices for hidden mask-only source item.
+     * @param {number} index
+     * @returns {Uint32Array}
+     */
+    copy_mask_only_item_indices(index) {
+        const ret = wasm.hayatwasmengine_copy_mask_only_item_indices(this.__wbg_ptr, index);
+        if (ret[3]) {
+            throw takeFromExternrefTable0(ret[2]);
+        }
+        var v1 = getArrayU32FromWasm0(ret[0], ret[1]).slice();
         wasm.__wbindgen_free(ret[0], ret[1] * 4, 4);
         return v1;
     }
@@ -906,6 +1142,20 @@ export class HayatWasmEngine {
         }
     }
     /**
+     * Copied Float32Array of evaluated canonical XY positions for hidden mask-only source item.
+     * @param {number} index
+     * @returns {Float32Array}
+     */
+    copy_mask_only_item_positions(index) {
+        const ret = wasm.hayatwasmengine_copy_mask_only_item_positions(this.__wbg_ptr, index);
+        if (ret[3]) {
+            throw takeFromExternrefTable0(ret[2]);
+        }
+        var v1 = getArrayF32FromWasm0(ret[0], ret[1]).slice();
+        wasm.__wbindgen_free(ret[0], ret[1] * 4, 4);
+        return v1;
+    }
+    /**
      * Applies an atomic, undoable `ImportPartLayer` command with binary RGBA bytes and Rust
      * alpha-contour auto-meshing so Studio can add PNG/WebP artwork layers without JSON bloat.
      * @param {string} command_id
@@ -950,6 +1200,20 @@ export class HayatWasmEngine {
         } finally {
             wasm.__wbindgen_free(deferred6_0, deferred6_1, 1);
         }
+    }
+    /**
+     * Copied Float32Array of column-major 4x4 world matrix for hidden mask-only source item.
+     * @param {number} index
+     * @returns {Float32Array}
+     */
+    copy_mask_only_item_world_matrix(index) {
+        const ret = wasm.hayatwasmengine_copy_mask_only_item_world_matrix(this.__wbg_ptr, index);
+        if (ret[3]) {
+            throw takeFromExternrefTable0(ret[2]);
+        }
+        var v1 = getArrayF32FromWasm0(ret[0], ret[1]).slice();
+        wasm.__wbindgen_free(ret[0], ret[1] * 4, 4);
+        return v1;
     }
     /**
      * Constructs an engine handle preloaded with one of the canonical Slice 01–04 fixtures.

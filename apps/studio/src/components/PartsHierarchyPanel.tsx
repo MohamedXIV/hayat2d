@@ -2,6 +2,7 @@
 
 import React, { useMemo, useRef, useState } from 'react';
 import {
+  Blend,
   ChevronDown,
   ChevronRight,
   Eye,
@@ -9,6 +10,7 @@ import {
   FolderTree,
   Hexagon,
   ImagePlus,
+  Scissors,
 } from 'lucide-react';
 import type { SceneNodeSummary } from '@hayat2d/sdk';
 
@@ -232,6 +234,54 @@ export function PartsHierarchyPanel({
                   </div>
 
                   <div className="flex shrink-0 items-center gap-1">
+                    {node.maskMode !== 'none' && node.maskSourceIds.length > 0 && (
+                      <span
+                        data-testid={`part-mask-badge-${node.nodeId}`}
+                        title={
+                          node.maskMode === 'mask'
+                            ? `Clipped to ${node.maskSourceIds.length} mask source(s)`
+                            : `Cutout (dodge) by ${node.maskSourceIds.length} mask source(s)`
+                        }
+                        className="inline-flex items-center gap-0.5 rounded border px-1 py-px font-mono text-[9px] font-semibold"
+                        style={{
+                          backgroundColor:
+                            node.maskMode === 'mask'
+                              ? 'color-mix(in srgb, var(--accent-lagoon) 14%, transparent)'
+                              : 'color-mix(in srgb, var(--accent-orchid) 14%, transparent)',
+                          borderColor:
+                            node.maskMode === 'mask'
+                              ? 'var(--accent-lagoon)'
+                              : 'var(--accent-orchid)',
+                          color:
+                            node.maskMode === 'mask'
+                              ? 'var(--accent-lagoon)'
+                              : 'var(--accent-orchid)',
+                        }}
+                      >
+                        <Scissors className="h-2.5 w-2.5" aria-hidden="true" />
+                        {node.maskMode === 'mask' ? 'CLIP' : 'CUT'}
+                      </span>
+                    )}
+                    {node.blendMode !== 'normal' && (
+                      <span
+                        data-testid={`part-blend-badge-${node.nodeId}`}
+                        title={`Blend mode: ${node.blendMode}`}
+                        className="inline-flex items-center gap-0.5 rounded border px-1 py-px font-mono text-[9px] font-semibold"
+                        style={{
+                          backgroundColor:
+                            'color-mix(in srgb, var(--accent-sunlight) 14%, transparent)',
+                          borderColor: 'var(--accent-sunlight)',
+                          color: 'var(--accent-sunlight)',
+                        }}
+                      >
+                        <Blend className="h-2.5 w-2.5" aria-hidden="true" />
+                        {node.blendMode === 'multiply'
+                          ? 'MUL'
+                          : node.blendMode === 'screen'
+                            ? 'SCR'
+                            : 'ADD'}
+                      </span>
+                    )}
                     <span
                       className="tabular-nums font-mono text-[10px] text-[var(--fg-muted)]"
                       title={`Draw order ${node.drawOrder} (${node.vertexCount}v)`}

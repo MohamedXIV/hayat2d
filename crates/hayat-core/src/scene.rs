@@ -3,9 +3,14 @@ use crate::command::{
     CommandPayload, CommandRejection, HistoryStateSnapshot, VertexSculptEdit,
     COMMAND_SCHEMA_VERSION, DEFAULT_MAX_UNDO_DEPTH, MAX_IDEMPOTENCY_CACHE_ENTRIES,
 };
-use crate::draw_list::{CoordinateConventions, DrawItem, DrawList};
+use crate::draw_list::{
+    BlendMode, CoordinateConventions, DrawItem, DrawList, MaskMode, DEFAULT_MASK_THRESHOLD,
+    MAX_MASK_THRESHOLD, MIN_MASK_THRESHOLD,
+};
 use crate::error::CoreError;
-use crate::ids::{ClipId, MeshId, NodeId, Param2DId, ParamId, PhysicsRigId, TextureId};
+use crate::ids::{
+    ClipId, MeshId, NodeId, Param2DId, ParamId, PhysicsRigId, TextureId, WarpDeformerId,
+};
 use crate::math::{
     compose_world_matrix, signed_triangle_area_2d, transform_point_2d, Transform2D,
 };
@@ -20,6 +25,7 @@ use crate::physics::{
 use crate::timeline::{
     AnimationClip, TimelineEasing, TimelineSnapshot, TimelineTarget, TimelineTrackSnapshot,
 };
+use crate::warp::{WarpDeformer, WarpDeformerSnapshot, WarpHandleEdit};
 use glam::Mat4;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet, VecDeque};
@@ -30,6 +36,10 @@ pub const MAX_TEXTURE_DIMENSION: u32 = 4096;
 
 fn default_true() -> bool {
     true
+}
+
+fn default_mask_threshold() -> f32 {
+    DEFAULT_MASK_THRESHOLD
 }
 
 /// Source texture asset preserved in straight (unassociated) 8-bit sRGB RGBA.
@@ -100,6 +110,14 @@ pub struct SceneNode {
     pub opacity: f32,
     #[serde(default = "default_true")]
     pub visible: bool,
+    #[serde(default)]
+    pub blend_mode: BlendMode,
+    #[serde(default)]
+    pub mask_mode: MaskMode,
+    #[serde(default = "default_mask_threshold")]
+    pub mask_threshold: f32,
+    #[serde(default)]
+    pub mask_source_ids: Vec<NodeId>,
 }
 
 impl SceneNode {
@@ -119,6 +137,18 @@ impl SceneNode {
             if !c.is_finite() || c < 0.0 {
                 return Err(CoreError::InvalidTint { node_id: self.id });
             }
+        }
+        if !self.mask_threshold.is_finite()
+            || self.mask_threshold < MIN_MASK_THRESHOLD
+            || self.mask_threshold > MAX_MASK_THRESHOLD
+        {
+            return Err(CoreError::InvalidMaskThreshold {
+                node_id: self.id,
+                threshold: self.mask_threshold,
+            });
+        }
+        if self.mask_source_ids.contains(&self.id) {
+            return Err(CoreError::SelfMasking { node_id: self.id });
         }
         Ok(())
     }
@@ -142,6 +172,10 @@ pub struct SceneNodeSummary {
     pub effective_visible: bool,
     pub vertex_count: usize,
     pub triangle_count: usize,
+    pub blend_mode: BlendMode,
+    pub mask_mode: MaskMode,
+    pub mask_threshold: f32,
+    pub mask_source_ids: Vec<u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -153,6 +187,7 @@ struct PersistedSnapshot {
     parameters_2d: BTreeMap<Param2DId, Parameter2D>,
     physics_rigs: BTreeMap<PhysicsRigId, SpringPhysicsRig>,
     animation_clips: BTreeMap<ClipId, AnimationClip>,
+    warp_deformers: BTreeMap<WarpDeformerId, WarpDeformer>,
 }
 
 #[derive(Debug, Clone)]
@@ -160,6 +195,15 @@ struct UndoRecord {
     entry: CommandHistoryEntry,
     before: PersistedSnapshot,
     after: PersistedSnapshot,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct PhysicsRigPreview {
+    enabled: bool,
+    stiffness: f32,
+    damping: f32,
+    input_gain: f32,
+    velocity_gain: f32,
 }
 
 /// Canonical Hayat2D document owning stable resources, scene nodes, persisted 1D & 2D
@@ -177,12 +221,16 @@ pub struct CoreDocument {
     physics_states: BTreeMap<PhysicsRigId, SpringRuntimeState>,
     physics_enabled: bool,
     animation_clips: BTreeMap<ClipId, AnimationClip>,
+    warp_deformers: BTreeMap<WarpDeformerId, WarpDeformer>,
     active_clip_id: Option<ClipId>,
     timeline_time: f32,
     timeline_active: bool,
     preview_parameters: BTreeMap<ParamId, f32>,
     preview_parameters_2d: BTreeMap<Param2DId, [f32; 2]>,
+    preview_node_opacities: BTreeMap<NodeId, f32>,
+    preview_physics_configs: BTreeMap<PhysicsRigId, PhysicsRigPreview>,
     sculpt_preview: Option<(NodeId, usize, [f32; 2])>,
+    warp_preview: Option<(WarpDeformerId, usize, [f32; 2])>,
     document_revision: u32,
     max_undo_depth: usize,
     undo_stack: VecDeque<UndoRecord>,
@@ -205,12 +253,16 @@ impl Default for CoreDocument {
             physics_states: BTreeMap::new(),
             physics_enabled: true,
             animation_clips: BTreeMap::new(),
+            warp_deformers: BTreeMap::new(),
             active_clip_id: None,
             timeline_time: 0.0,
             timeline_active: false,
             preview_parameters: BTreeMap::new(),
             preview_parameters_2d: BTreeMap::new(),
+            preview_node_opacities: BTreeMap::new(),
+            preview_physics_configs: BTreeMap::new(),
             sculpt_preview: None,
+            warp_preview: None,
             document_revision: 1,
             max_undo_depth: DEFAULT_MAX_UNDO_DEPTH,
             undo_stack: VecDeque::new(),
@@ -415,6 +467,10 @@ impl CoreDocument {
             linear_tint: [1.0, 1.0, 1.0],
             opacity,
             visible,
+            blend_mode: BlendMode::Normal,
+            mask_mode: MaskMode::None,
+            mask_threshold: DEFAULT_MASK_THRESHOLD,
+            mask_source_ids: Vec::new(),
         })?;
         Ok((next_nid, auto.stats))
     }
@@ -441,6 +497,377 @@ impl CoreDocument {
 
     pub fn animation_clips_iter(&self) -> impl Iterator<Item = &AnimationClip> {
         self.animation_clips.values()
+    }
+
+    pub fn warp_deformers_iter(&self) -> impl Iterator<Item = &WarpDeformer> {
+        self.warp_deformers.values()
+    }
+
+    pub fn warp_deformer(&self, id: WarpDeformerId) -> Option<&WarpDeformer> {
+        self.warp_deformers.get(&id)
+    }
+
+    fn next_warp_deformer_id(&self) -> WarpDeformerId {
+        WarpDeformerId(
+            self.warp_deformers
+                .keys()
+                .map(|id| id.0)
+                .max()
+                .unwrap_or(0)
+                .saturating_add(1),
+        )
+    }
+
+    pub fn add_warp_deformer(&mut self, mut deformer: WarpDeformer) -> Result<(), CoreError> {
+        deformer.name = deformer.name.trim().to_string();
+        deformer.validate()?;
+        if self.warp_deformers.contains_key(&deformer.id) {
+            return Err(CoreError::DuplicateId {
+                kind: "warp_deformer",
+                id: deformer.id.0,
+            });
+        }
+        if let Some(pid) = deformer.parent_node_id {
+            if !self.nodes.contains_key(&pid) {
+                return Err(CoreError::UnknownNode { node_id: pid });
+            }
+        }
+        let mut deduped = Vec::with_capacity(deformer.target_node_ids.len());
+        for tid in deformer.target_node_ids {
+            if !self.nodes.contains_key(&tid) {
+                return Err(CoreError::UnknownNode { node_id: tid });
+            }
+            if !deduped.contains(&tid) {
+                deduped.push(tid);
+            }
+        }
+        deformer.target_node_ids = deduped;
+        self.warp_deformers.insert(deformer.id, deformer);
+        Ok(())
+    }
+
+    fn compute_warp_parent_world_matrix(
+        &self,
+        parent_node_id: Option<NodeId>,
+    ) -> Result<Mat4, CoreError> {
+        match parent_node_id {
+            Some(pid) => self.compute_world_matrix(pid),
+            None => Ok(Mat4::IDENTITY),
+        }
+    }
+
+    fn evaluated_warp_control_points_local(
+        &self,
+        deformer: &WarpDeformer,
+        parent_world_inv: Mat4,
+    ) -> Vec<[f32; 2]> {
+        let mut ctrl = deformer.evaluated_control_points_local();
+        if let Some((preview_id, preview_idx, world_override)) = self.warp_preview {
+            if preview_id == deformer.id && preview_idx < ctrl.len() {
+                ctrl[preview_idx] = transform_point_2d(parent_world_inv, world_override);
+            }
+        }
+        ctrl
+    }
+
+    pub fn warp_deformer_snapshot(
+        &self,
+        deformer_id: WarpDeformerId,
+    ) -> Result<WarpDeformerSnapshot, CoreError> {
+        let deformer = self
+            .warp_deformers
+            .get(&deformer_id)
+            .ok_or(CoreError::UnknownWarpDeformer { deformer_id })?;
+        let parent_world = self.compute_warp_parent_world_matrix(deformer.parent_node_id)?;
+        let parent_inv = if parent_world.determinant().abs() > 1e-8 {
+            parent_world.inverse()
+        } else {
+            Mat4::IDENTITY
+        };
+        let rest_local = deformer.rest_control_points();
+        let eval_local = self.evaluated_warp_control_points_local(deformer, parent_inv);
+        let rest_points_world = rest_local
+            .iter()
+            .map(|&p| transform_point_2d(parent_world, p))
+            .collect();
+        let evaluated_points_world = eval_local
+            .iter()
+            .map(|&p| transform_point_2d(parent_world, p))
+            .collect();
+        Ok(WarpDeformerSnapshot {
+            deformer_id: deformer.id.0,
+            name: deformer.name.clone(),
+            parent_node_id: deformer.parent_node_id.map(|id| id.0),
+            target_node_ids: deformer.target_node_ids.iter().map(|id| id.0).collect(),
+            cols: deformer.cols,
+            rows: deformer.rows,
+            bounds: deformer.bounds,
+            enabled: deformer.enabled,
+            rest_points_world,
+            evaluated_points_world,
+            base_offsets: deformer.base_offsets.clone(),
+        })
+    }
+
+    pub fn warp_deformer_snapshots(&self) -> Vec<WarpDeformerSnapshot> {
+        self.warp_deformers
+            .keys()
+            .filter_map(|&id| self.warp_deformer_snapshot(id).ok())
+            .collect()
+    }
+
+    pub fn set_warp_handle_preview(
+        &mut self,
+        deformer_id: WarpDeformerId,
+        handle_index: usize,
+        world_position: [f32; 2],
+    ) -> Result<(), CoreError> {
+        if !world_position[0].is_finite() || !world_position[1].is_finite() {
+            return Err(CoreError::NonFiniteValue {
+                field: "warp_preview.world_position",
+            });
+        }
+        let deformer = self
+            .warp_deformers
+            .get(&deformer_id)
+            .ok_or(CoreError::UnknownWarpDeformer { deformer_id })?;
+        let count = deformer.handle_count();
+        if handle_index >= count {
+            return Err(CoreError::WarpHandleIndexOutOfBounds {
+                deformer_id,
+                handle_index,
+                handle_count: count,
+            });
+        }
+        self.warp_preview = Some((deformer_id, handle_index, world_position));
+        Ok(())
+    }
+
+    pub fn clear_warp_preview(&mut self) {
+        self.warp_preview = None;
+    }
+
+    pub fn pick_warp_handle_at_world(
+        &self,
+        deformer_id: WarpDeformerId,
+        world_pos: [f32; 2],
+        max_world_dist: f32,
+    ) -> Result<Option<usize>, CoreError> {
+        if !world_pos[0].is_finite() || !world_pos[1].is_finite() || !max_world_dist.is_finite() {
+            return Err(CoreError::NonFiniteValue {
+                field: "pick_warp_handle.world_pos",
+            });
+        }
+        let snap = self.warp_deformer_snapshot(deformer_id)?;
+        let mut best_idx: Option<usize> = None;
+        let mut best_dist_sq = max_world_dist.max(0.0) * max_world_dist.max(0.0);
+        for (idx, pt) in snap.evaluated_points_world.iter().enumerate() {
+            let dx = pt[0] - world_pos[0];
+            let dy = pt[1] - world_pos[1];
+            let d2 = dx * dx + dy * dy;
+            if d2 <= best_dist_sq {
+                best_dist_sq = d2;
+                best_idx = Some(idx);
+            }
+        }
+        Ok(best_idx)
+    }
+
+    pub fn create_warp_deformer(
+        &mut self,
+        name: String,
+        parent_node_id: Option<NodeId>,
+        target_node_ids: Vec<NodeId>,
+        cols: u32,
+        rows: u32,
+        bounds: Option<[f32; 4]>,
+    ) -> Result<WarpDeformerSnapshot, CoreError> {
+        let deformer_id = self.next_warp_deformer_id();
+        if let Some(pid) = parent_node_id {
+            if !self.nodes.contains_key(&pid) {
+                return Err(CoreError::UnknownNode { node_id: pid });
+            }
+        }
+        let mut deduped = Vec::with_capacity(target_node_ids.len());
+        for tid in target_node_ids {
+            if !self.nodes.contains_key(&tid) {
+                return Err(CoreError::UnknownNode { node_id: tid });
+            }
+            if !deduped.contains(&tid) {
+                deduped.push(tid);
+            }
+        }
+
+        let resolved_bounds = match bounds {
+            Some(b) => b,
+            None => {
+                let parent_world = self.compute_warp_parent_world_matrix(parent_node_id)?;
+                if parent_world.determinant().abs() <= 1e-8 {
+                    return Err(CoreError::InvalidWarpDeformer {
+                        deformer_id,
+                        message: "parent world matrix is singular".to_string(),
+                    });
+                }
+                let parent_inv = parent_world.inverse();
+                let mut min_x = f32::INFINITY;
+                let mut min_y = f32::INFINITY;
+                let mut max_x = f32::NEG_INFINITY;
+                let mut max_y = f32::NEG_INFINITY;
+                for &tid in &deduped {
+                    let node = self
+                        .nodes
+                        .get(&tid)
+                        .ok_or(CoreError::UnknownNode { node_id: tid })?;
+                    let mesh = self
+                        .meshes
+                        .get(&node.mesh_id)
+                        .ok_or(CoreError::UnknownMesh {
+                            mesh_id: node.mesh_id,
+                        })?;
+                    let node_world = self.compute_world_matrix(tid)?;
+                    for &pos in &mesh.positions {
+                        let w = transform_point_2d(node_world, pos);
+                        let p = transform_point_2d(parent_inv, w);
+                        min_x = min_x.min(p[0]);
+                        min_y = min_y.min(p[1]);
+                        max_x = max_x.max(p[0]);
+                        max_y = max_y.max(p[1]);
+                    }
+                }
+                if !min_x.is_finite() || !max_x.is_finite() {
+                    [-0.6, -0.6, 0.6, 0.6]
+                } else {
+                    let pad_x = ((max_x - min_x) * 0.12).max(0.06);
+                    let pad_y = ((max_y - min_y) * 0.12).max(0.06);
+                    [min_x - pad_x, min_y - pad_y, max_x + pad_x, max_y + pad_y]
+                }
+            }
+        };
+
+        let deformer = WarpDeformer::new(
+            deformer_id,
+            name.trim(),
+            parent_node_id,
+            deduped,
+            cols,
+            rows,
+            resolved_bounds,
+        )?;
+        self.add_warp_deformer(deformer)?;
+        self.warp_deformer_snapshot(deformer_id)
+    }
+
+    pub fn set_warp_deformer_handles(
+        &mut self,
+        deformer_id: WarpDeformerId,
+        edits: &[WarpHandleEdit],
+    ) -> Result<WarpDeformerSnapshot, CoreError> {
+        if edits.is_empty() {
+            return Err(CoreError::InvalidWarpDeformer {
+                deformer_id,
+                message: "set_warp_deformer_handles requires at least one handle edit".to_string(),
+            });
+        }
+        let deformer = self
+            .warp_deformers
+            .get(&deformer_id)
+            .ok_or(CoreError::UnknownWarpDeformer { deformer_id })?
+            .clone();
+        let handle_count = deformer.handle_count();
+        for edit in edits {
+            if !edit.world_position[0].is_finite() || !edit.world_position[1].is_finite() {
+                return Err(CoreError::NonFiniteValue {
+                    field: "warp.world_position",
+                });
+            }
+            if edit.handle_index >= handle_count {
+                return Err(CoreError::WarpHandleIndexOutOfBounds {
+                    deformer_id,
+                    handle_index: edit.handle_index,
+                    handle_count,
+                });
+            }
+        }
+        let parent_world = self.compute_warp_parent_world_matrix(deformer.parent_node_id)?;
+        if parent_world.determinant().abs() <= 1e-8 {
+            return Err(CoreError::InvalidWarpDeformer {
+                deformer_id,
+                message: "parent world matrix is singular".to_string(),
+            });
+        }
+        let parent_inv = parent_world.inverse();
+        let rest_local = deformer.rest_control_points();
+
+        let deformer_mut = self
+            .warp_deformers
+            .get_mut(&deformer_id)
+            .ok_or(CoreError::UnknownWarpDeformer { deformer_id })?;
+        for edit in edits {
+            let local_target = transform_point_2d(parent_inv, edit.world_position);
+            let rest = rest_local[edit.handle_index];
+            deformer_mut.base_offsets[edit.handle_index] =
+                [local_target[0] - rest[0], local_target[1] - rest[1]];
+        }
+        self.warp_preview = None;
+        self.warp_deformer_snapshot(deformer_id)
+    }
+
+    pub fn set_warp_deformer_config(
+        &mut self,
+        deformer_id: WarpDeformerId,
+        enabled: bool,
+        target_node_ids: Vec<NodeId>,
+    ) -> Result<WarpDeformerSnapshot, CoreError> {
+        if !self.warp_deformers.contains_key(&deformer_id) {
+            return Err(CoreError::UnknownWarpDeformer { deformer_id });
+        }
+        let mut deduped = Vec::with_capacity(target_node_ids.len());
+        for tid in target_node_ids {
+            if !self.nodes.contains_key(&tid) {
+                return Err(CoreError::UnknownNode { node_id: tid });
+            }
+            if !deduped.contains(&tid) {
+                deduped.push(tid);
+            }
+        }
+        let deformer_mut = self
+            .warp_deformers
+            .get_mut(&deformer_id)
+            .ok_or(CoreError::UnknownWarpDeformer { deformer_id })?;
+        deformer_mut.enabled = enabled;
+        deformer_mut.target_node_ids = deduped;
+        self.warp_deformer_snapshot(deformer_id)
+    }
+
+    pub fn reset_warp_deformer(
+        &mut self,
+        deformer_id: WarpDeformerId,
+    ) -> Result<WarpDeformerSnapshot, CoreError> {
+        let deformer_mut = self
+            .warp_deformers
+            .get_mut(&deformer_id)
+            .ok_or(CoreError::UnknownWarpDeformer { deformer_id })?;
+        for off in &mut deformer_mut.base_offsets {
+            *off = [0.0, 0.0];
+        }
+        if matches!(self.warp_preview, Some((id, _, _)) if id == deformer_id) {
+            self.warp_preview = None;
+        }
+        self.warp_deformer_snapshot(deformer_id)
+    }
+
+    pub fn delete_warp_deformer(
+        &mut self,
+        deformer_id: WarpDeformerId,
+    ) -> Result<String, CoreError> {
+        let removed = self
+            .warp_deformers
+            .remove(&deformer_id)
+            .ok_or(CoreError::UnknownWarpDeformer { deformer_id })?;
+        if matches!(self.warp_preview, Some((id, _, _)) if id == deformer_id) {
+            self.warp_preview = None;
+        }
+        Ok(removed.name)
     }
 
     pub fn add_texture(&mut self, texture: TextureAsset) -> Result<(), CoreError> {
@@ -726,14 +1153,29 @@ impl CoreDocument {
         }
     }
 
+    fn effective_physics_rig(&self, rig_id: PhysicsRigId) -> Option<SpringPhysicsRig> {
+        let mut rig = self.physics_rigs.get(&rig_id)?.clone();
+        if let Some(preview) = self.preview_physics_configs.get(&rig_id) {
+            rig.enabled = preview.enabled;
+            rig.stiffness = preview.stiffness;
+            rig.damping = preview.damping;
+            rig.input_gain = preview.input_gain;
+            rig.velocity_gain = preview.velocity_gain;
+        }
+        Some(rig)
+    }
+
     fn physics_offset_for_param(&self, param_id: ParamId) -> f32 {
         if !self.physics_enabled {
             return 0.0;
         }
         let mut offset = 0.0f32;
-        for (rig_id, rig) in &self.physics_rigs {
+        for &rig_id in self.physics_rigs.keys() {
+            let Some(rig) = self.effective_physics_rig(rig_id) else {
+                continue;
+            };
             if rig.enabled && rig.target_param_id == param_id {
-                if let Some(state) = self.physics_states.get(rig_id) {
+                if let Some(state) = self.physics_states.get(&rig_id) {
                     offset += state.position;
                 }
             }
@@ -751,8 +1193,8 @@ impl CoreDocument {
     pub fn reset_physics(&mut self) {
         let rigs: Vec<(PhysicsRigId, SpringPhysicsRig)> = self
             .physics_rigs
-            .iter()
-            .map(|(&id, rig)| (id, rig.clone()))
+            .keys()
+            .filter_map(|&id| self.effective_physics_rig(id).map(|rig| (id, rig)))
             .collect();
         for (id, rig) in rigs {
             let driver_val = self.sample_driver_value(&rig.driver);
@@ -765,15 +1207,18 @@ impl CoreDocument {
         if !self.physics_enabled {
             return true;
         }
-        for (rig_id, rig) in &self.physics_rigs {
+        for &rig_id in self.physics_rigs.keys() {
+            let Some(rig) = self.effective_physics_rig(rig_id) else {
+                continue;
+            };
             if !rig.enabled {
                 continue;
             }
             let driver_val = self.sample_driver_value(&rig.driver);
-            let Some(state) = self.physics_states.get(rig_id) else {
+            let Some(state) = self.physics_states.get(&rig_id) else {
                 return false;
             };
-            if !state.is_settled(rig, driver_val) {
+            if !state.is_settled(&rig, driver_val) {
                 return false;
             }
         }
@@ -808,7 +1253,9 @@ impl CoreDocument {
         }
         let rig_ids: Vec<PhysicsRigId> = self.physics_rigs.keys().copied().collect();
         for rig_id in rig_ids {
-            let rig = self.physics_rigs[&rig_id].clone();
+            let Some(rig) = self.effective_physics_rig(rig_id) else {
+                continue;
+            };
             let driver_val = self.sample_driver_value(&rig.driver);
             let state = self
                 .physics_states
@@ -870,6 +1317,7 @@ impl CoreDocument {
         updated.input_gain = input_gain;
         updated.velocity_gain = velocity_gain;
         updated.validate()?;
+        self.preview_physics_configs.remove(&rig_id);
         self.physics_rigs.insert(rig_id, updated.clone());
         if !enabled {
             let driver_val = self.sample_driver_value(&updated.driver);
@@ -877,6 +1325,51 @@ impl CoreDocument {
                 .insert(rig_id, SpringRuntimeState::settled_at(&updated, driver_val));
         }
         self.physics_rig_snapshot(rig_id)
+    }
+
+    /// Sets a transient runtime preview for a spring physics rig while dragging inspector sliders.
+    /// Does not mutate persisted rig config or bump `document_revision`.
+    pub fn set_physics_rig_preview(
+        &mut self,
+        rig_id: PhysicsRigId,
+        enabled: bool,
+        stiffness: f32,
+        damping: f32,
+        input_gain: f32,
+        velocity_gain: f32,
+    ) -> Result<PhysicsRigSnapshot, CoreError> {
+        let mut candidate = self
+            .physics_rigs
+            .get(&rig_id)
+            .ok_or(CoreError::UnknownPhysicsRig { rig_id })?
+            .clone();
+        candidate.enabled = enabled;
+        candidate.stiffness = stiffness;
+        candidate.damping = damping;
+        candidate.input_gain = input_gain;
+        candidate.velocity_gain = velocity_gain;
+        candidate.validate()?;
+        self.preview_physics_configs.insert(
+            rig_id,
+            PhysicsRigPreview {
+                enabled,
+                stiffness,
+                damping,
+                input_gain,
+                velocity_gain,
+            },
+        );
+        if !enabled {
+            let driver_val = self.sample_driver_value(&candidate.driver);
+            self.physics_states
+                .insert(rig_id, SpringRuntimeState::settled_at(&candidate, driver_val));
+        }
+        self.physics_rig_snapshot(rig_id)
+    }
+
+    /// Clears a transient spring physics rig preview, reverting evaluation to persisted config.
+    pub fn clear_physics_rig_preview(&mut self, rig_id: PhysicsRigId) {
+        self.preview_physics_configs.remove(&rig_id);
     }
 
     pub fn upsert_timeline_keyframe(
@@ -958,8 +1451,7 @@ impl CoreDocument {
 
     pub fn physics_rig_snapshot(&self, rig_id: PhysicsRigId) -> Result<PhysicsRigSnapshot, CoreError> {
         let rig = self
-            .physics_rigs
-            .get(&rig_id)
+            .effective_physics_rig(rig_id)
             .ok_or(CoreError::UnknownPhysicsRig { rig_id })?;
         let target_param_name = self
             .parameters
@@ -971,7 +1463,7 @@ impl CoreDocument {
             .physics_states
             .get(&rig_id)
             .copied()
-            .unwrap_or_else(|| SpringRuntimeState::settled_at(rig, driver_value));
+            .unwrap_or_else(|| SpringRuntimeState::settled_at(&rig, driver_value));
         let effective_output = if self.physics_enabled && rig.enabled {
             state.position
         } else {
@@ -996,7 +1488,7 @@ impl CoreDocument {
                 0.0
             },
             driver_value,
-            is_settled: !self.physics_enabled || state.is_settled(rig, driver_value),
+            is_settled: !self.physics_enabled || state.is_settled(&rig, driver_value),
         })
     }
 
@@ -1078,7 +1570,30 @@ impl CoreDocument {
             .get_mut(&node_id)
             .ok_or(CoreError::UnknownNode { node_id })?;
         node.opacity = opacity;
+        self.preview_node_opacities.remove(&node_id);
         Ok(())
+    }
+
+    /// Sets a transient runtime opacity preview for `node_id` while dragging inspector sliders.
+    /// Does not mutate persisted node opacity or bump `document_revision`.
+    pub fn set_node_opacity_preview(
+        &mut self,
+        node_id: NodeId,
+        opacity: f32,
+    ) -> Result<(), CoreError> {
+        if !opacity.is_finite() || opacity < 0.0 || opacity > 1.0 {
+            return Err(CoreError::InvalidOpacity { node_id, opacity });
+        }
+        if !self.nodes.contains_key(&node_id) {
+            return Err(CoreError::UnknownNode { node_id });
+        }
+        self.preview_node_opacities.insert(node_id, opacity);
+        Ok(())
+    }
+
+    /// Clears a transient opacity preview for `node_id`, restoring persisted node opacity.
+    pub fn clear_node_opacity_preview(&mut self, node_id: NodeId) {
+        self.preview_node_opacities.remove(&node_id);
     }
 
     pub fn set_node_visibility(&mut self, node_id: NodeId, visible: bool) -> Result<(), CoreError> {
@@ -1113,6 +1628,60 @@ impl CoreDocument {
             .get_mut(&node_id)
             .ok_or(CoreError::UnknownNode { node_id })?;
         node.name = trimmed.to_string();
+        Ok(())
+    }
+
+    pub fn set_node_blend_mode(
+        &mut self,
+        node_id: NodeId,
+        blend_mode: BlendMode,
+    ) -> Result<(), CoreError> {
+        let node = self
+            .nodes
+            .get_mut(&node_id)
+            .ok_or(CoreError::UnknownNode { node_id })?;
+        node.blend_mode = blend_mode;
+        Ok(())
+    }
+
+    pub fn set_node_masking(
+        &mut self,
+        node_id: NodeId,
+        mask_mode: MaskMode,
+        mask_threshold: f32,
+        mask_source_ids: Vec<NodeId>,
+    ) -> Result<(), CoreError> {
+        if !self.nodes.contains_key(&node_id) {
+            return Err(CoreError::UnknownNode { node_id });
+        }
+        if !mask_threshold.is_finite()
+            || mask_threshold < MIN_MASK_THRESHOLD
+            || mask_threshold > MAX_MASK_THRESHOLD
+        {
+            return Err(CoreError::InvalidMaskThreshold {
+                node_id,
+                threshold: mask_threshold,
+            });
+        }
+        let mut deduped = Vec::with_capacity(mask_source_ids.len());
+        for src_id in mask_source_ids {
+            if src_id == node_id {
+                return Err(CoreError::SelfMasking { node_id });
+            }
+            if !self.nodes.contains_key(&src_id) {
+                return Err(CoreError::UnknownNode { node_id: src_id });
+            }
+            if !deduped.contains(&src_id) {
+                deduped.push(src_id);
+            }
+        }
+        let node = self
+            .nodes
+            .get_mut(&node_id)
+            .ok_or(CoreError::UnknownNode { node_id })?;
+        node.mask_mode = mask_mode;
+        node.mask_threshold = mask_threshold;
+        node.mask_source_ids = deduped;
         Ok(())
     }
 
@@ -1729,115 +2298,176 @@ impl CoreDocument {
                 .nodes
                 .get(&id)
                 .ok_or(CoreError::UnknownNode { node_id: id })?;
-            opacity *= node.opacity;
+            let node_opacity = self
+                .preview_node_opacities
+                .get(&id)
+                .copied()
+                .unwrap_or(node.opacity);
+            opacity *= node_opacity;
             current = node.parent_id;
         }
         Ok(opacity.clamp(0.0, 1.0))
     }
 
+    fn evaluate_node_draw_item(
+        &self,
+        node: &SceneNode,
+        effective_opacity: f32,
+    ) -> Result<DrawItem, CoreError> {
+        let mesh = self
+            .meshes
+            .get(&node.mesh_id)
+            .ok_or(CoreError::UnknownMesh {
+                mesh_id: node.mesh_id,
+            })?;
+        if !self.textures.contains_key(&node.texture_id) {
+            return Err(CoreError::UnknownTexture {
+                texture_id: node.texture_id,
+            });
+        }
+
+        // Compose additive local-space vertex deltas from all bound 1D (incl. physics) and 2D parameters.
+        let mut local_positions = mesh.positions.clone();
+        for param in self.parameters.values().filter(|p| p.node_id == node.id) {
+            let effective = self.effective_parameter_value(param.id)?;
+            let (_, deltas) = param.evaluate_deltas(effective)?;
+            for (pos, delta) in local_positions.iter_mut().zip(deltas.iter()) {
+                pos[0] += delta[0];
+                pos[1] += delta[1];
+            }
+        }
+        if !self.parameters_2d.is_empty() {
+            let mut deltas_2d = vec![[0.0f32, 0.0f32]; local_positions.len()];
+            for param2d in self.parameters_2d.values() {
+                let [ex, ey] = self.effective_parameter_2d_value(param2d.id)?;
+                param2d.accumulate_mesh_deltas_for_node(node.id, ex, ey, &mut deltas_2d)?;
+            }
+            for (pos, delta) in local_positions.iter_mut().zip(deltas_2d.iter()) {
+                pos[0] += delta[0];
+                pos[1] += delta[1];
+            }
+        }
+
+        let world = self.compute_world_matrix(node.id)?;
+
+        let mut evaluated_points: Vec<[f32; 2]> = Vec::with_capacity(local_positions.len());
+        let mut flat_uvs: Vec<f32> = Vec::with_capacity(mesh.uvs.len() * 2);
+
+        for (v_idx, (pos, uv)) in local_positions.iter().zip(mesh.uvs.iter()).enumerate() {
+            let p = match self.sculpt_preview {
+                Some((preview_nid, preview_idx, world_override))
+                    if preview_nid == node.id && preview_idx == v_idx =>
+                {
+                    world_override
+                }
+                _ => transform_point_2d(world, *pos),
+            };
+            evaluated_points.push(p);
+            flat_uvs.push(uv[0]);
+            flat_uvs.push(uv[1]);
+        }
+
+        // Apply enabled hierarchical Warp Deformer cages targeting this node in deterministic ID order.
+        for deformer in self.warp_deformers.values() {
+            if !deformer.enabled || !deformer.target_node_ids.contains(&node.id) {
+                continue;
+            }
+            let parent_world = self.compute_warp_parent_world_matrix(deformer.parent_node_id)?;
+            if parent_world.determinant().abs() <= 1e-8 {
+                continue;
+            }
+            let parent_inv = parent_world.inverse();
+            let ctrl_pts = self.evaluated_warp_control_points_local(deformer, parent_inv);
+            for pt in &mut evaluated_points {
+                let local_p = transform_point_2d(parent_inv, *pt);
+                let warped_local = deformer.warp_point(local_p, &ctrl_pts);
+                *pt = transform_point_2d(parent_world, warped_local);
+            }
+        }
+
+        let mut flat_positions: Vec<f32> = Vec::with_capacity(evaluated_points.len() * 2);
+        for p in &evaluated_points {
+            flat_positions.push(p[0]);
+            flat_positions.push(p[1]);
+        }
+
+        let evaluated_signed_area: f32 = mesh
+            .indices
+            .chunks_exact(3)
+            .map(|tri| {
+                signed_triangle_area_2d(
+                    evaluated_points[tri[0] as usize],
+                    evaluated_points[tri[1] as usize],
+                    evaluated_points[tri[2] as usize],
+                )
+            })
+            .sum();
+
+        Ok(DrawItem {
+            node_id: node.id,
+            node_name: node.name.clone(),
+            mesh_id: node.mesh_id,
+            texture_id: node.texture_id,
+            draw_order: node.draw_order,
+            positions: flat_positions,
+            uvs: flat_uvs,
+            indices: mesh.indices.clone(),
+            world_matrix: world.to_cols_array(),
+            linear_tint: node.linear_tint,
+            opacity: effective_opacity,
+            rest_signed_area: mesh.signed_rest_area(),
+            evaluated_signed_area,
+            blend_mode: node.blend_mode,
+            mask_mode: node.mask_mode,
+            mask_threshold: node.mask_threshold,
+            mask_source_ids: node.mask_source_ids.clone(),
+        })
+    }
+
     /// Evaluates the document (including additive 1D parameter deformation in local rest space
     /// followed by canonical `T × R × S` world transforms and hierarchical visibility/opacity)
-    /// into a deterministic back-to-front DrawList.
+    /// into a deterministic back-to-front DrawList, plus evaluated geometry for any hidden
+    /// nodes referenced as active clipping mask sources.
     pub fn evaluate_draw_list(&self) -> Result<DrawList, CoreError> {
         let mut ordered_nodes: Vec<&SceneNode> = self.nodes.values().collect();
         ordered_nodes.sort_by_key(|n| (n.draw_order, n.id));
 
         let mut items = Vec::with_capacity(ordered_nodes.len());
+        let mut visible_ids: HashSet<NodeId> = HashSet::with_capacity(ordered_nodes.len());
 
         for node in ordered_nodes {
             if !self.compute_effective_visibility(node.id)? {
                 continue;
             }
             let effective_opacity = self.compute_effective_opacity(node.id)?;
+            visible_ids.insert(node.id);
+            items.push(self.evaluate_node_draw_item(node, effective_opacity)?);
+        }
 
-            let mesh = self
-                .meshes
-                .get(&node.mesh_id)
-                .ok_or(CoreError::UnknownMesh {
-                    mesh_id: node.mesh_id,
-                })?;
-            if !self.textures.contains_key(&node.texture_id) {
-                return Err(CoreError::UnknownTexture {
-                    texture_id: node.texture_id,
-                });
+        let mut needed_hidden_masks: Vec<NodeId> = Vec::new();
+        for item in &items {
+            if item.mask_mode == MaskMode::None {
+                continue;
             }
-
-            // Compose additive local-space vertex deltas from all bound 1D (incl. physics) and 2D parameters.
-            let mut local_positions = mesh.positions.clone();
-            for param in self.parameters.values().filter(|p| p.node_id == node.id) {
-                let effective = self.effective_parameter_value(param.id)?;
-                let (_, deltas) = param.evaluate_deltas(effective)?;
-                for (pos, delta) in local_positions.iter_mut().zip(deltas.iter()) {
-                    pos[0] += delta[0];
-                    pos[1] += delta[1];
+            for &src_id in &item.mask_source_ids {
+                if !visible_ids.contains(&src_id) && !needed_hidden_masks.contains(&src_id) {
+                    needed_hidden_masks.push(src_id);
                 }
             }
-            if !self.parameters_2d.is_empty() {
-                let mut deltas_2d = vec![[0.0f32, 0.0f32]; local_positions.len()];
-                for param2d in self.parameters_2d.values() {
-                    let [ex, ey] = self.effective_parameter_2d_value(param2d.id)?;
-                    param2d.accumulate_mesh_deltas_for_node(node.id, ex, ey, &mut deltas_2d)?;
-                }
-                for (pos, delta) in local_positions.iter_mut().zip(deltas_2d.iter()) {
-                    pos[0] += delta[0];
-                    pos[1] += delta[1];
-                }
+        }
+        needed_hidden_masks.sort();
+
+        let mut mask_only_items = Vec::with_capacity(needed_hidden_masks.len());
+        for src_id in needed_hidden_masks {
+            if let Some(node) = self.nodes.get(&src_id) {
+                mask_only_items.push(self.evaluate_node_draw_item(node, 1.0)?);
             }
-
-            let world = self.compute_world_matrix(node.id)?;
-
-            let mut evaluated_points: Vec<[f32; 2]> = Vec::with_capacity(local_positions.len());
-            let mut flat_positions: Vec<f32> = Vec::with_capacity(local_positions.len() * 2);
-            let mut flat_uvs: Vec<f32> = Vec::with_capacity(mesh.uvs.len() * 2);
-
-            for (v_idx, (pos, uv)) in local_positions.iter().zip(mesh.uvs.iter()).enumerate() {
-                let p = match self.sculpt_preview {
-                    Some((preview_nid, preview_idx, world_override))
-                        if preview_nid == node.id && preview_idx == v_idx =>
-                    {
-                        world_override
-                    }
-                    _ => transform_point_2d(world, *pos),
-                };
-                evaluated_points.push(p);
-                flat_positions.push(p[0]);
-                flat_positions.push(p[1]);
-                flat_uvs.push(uv[0]);
-                flat_uvs.push(uv[1]);
-            }
-
-            let evaluated_signed_area: f32 = mesh
-                .indices
-                .chunks_exact(3)
-                .map(|tri| {
-                    signed_triangle_area_2d(
-                        evaluated_points[tri[0] as usize],
-                        evaluated_points[tri[1] as usize],
-                        evaluated_points[tri[2] as usize],
-                    )
-                })
-                .sum();
-
-            items.push(DrawItem {
-                node_id: node.id,
-                node_name: node.name.clone(),
-                mesh_id: node.mesh_id,
-                texture_id: node.texture_id,
-                draw_order: node.draw_order,
-                positions: flat_positions,
-                uvs: flat_uvs,
-                indices: mesh.indices.clone(),
-                world_matrix: world.to_cols_array(),
-                linear_tint: node.linear_tint,
-                opacity: effective_opacity,
-                rest_signed_area: mesh.signed_rest_area(),
-                evaluated_signed_area,
-            });
         }
 
         Ok(DrawList {
             conventions: CoordinateConventions::default(),
             items,
+            mask_only_items,
         })
     }
 
@@ -1880,6 +2510,10 @@ impl CoreDocument {
                     effective_visible,
                     vertex_count,
                     triangle_count,
+                    blend_mode: node.blend_mode,
+                    mask_mode: node.mask_mode,
+                    mask_threshold: node.mask_threshold,
+                    mask_source_ids: node.mask_source_ids.iter().map(|id| id.0).collect(),
                 }
             })
             .collect()
@@ -1908,6 +2542,7 @@ impl CoreDocument {
             parameters_2d: self.parameters_2d.clone(),
             physics_rigs: self.physics_rigs.clone(),
             animation_clips: self.animation_clips.clone(),
+            warp_deformers: self.warp_deformers.clone(),
         }
     }
 
@@ -1919,6 +2554,7 @@ impl CoreDocument {
         self.parameters_2d = snapshot.parameters_2d.clone();
         self.physics_rigs = snapshot.physics_rigs.clone();
         self.animation_clips = snapshot.animation_clips.clone();
+        self.warp_deformers = snapshot.warp_deformers.clone();
         if let Some(cid) = self.active_clip_id {
             if !self.animation_clips.contains_key(&cid) {
                 self.active_clip_id = self.animation_clips.keys().next().copied();
@@ -1928,7 +2564,10 @@ impl CoreDocument {
         }
         self.preview_parameters.clear();
         self.preview_parameters_2d.clear();
+        self.preview_node_opacities.clear();
+        self.preview_physics_configs.clear();
         self.sculpt_preview = None;
+        self.warp_preview = None;
         self.reset_physics();
     }
 
@@ -1952,7 +2591,8 @@ impl CoreDocument {
             | CoreError::UnknownParameter { .. }
             | CoreError::UnknownParameter2D { .. }
             | CoreError::UnknownPhysicsRig { .. }
-            | CoreError::UnknownClip { .. } => CommandErrorCode::UnknownTarget,
+            | CoreError::UnknownClip { .. }
+            | CoreError::UnknownWarpDeformer { .. } => CommandErrorCode::UnknownTarget,
             _ => CommandErrorCode::ValidationError,
         };
         CommandRejection::new(code, err.to_string())
@@ -2091,6 +2731,7 @@ impl CoreDocument {
                 let before_previews = self.preview_parameters.clone();
                 let before_previews_2d = self.preview_parameters_2d.clone();
                 let before_sculpt = self.sculpt_preview;
+                let before_warp_preview = self.warp_preview;
                 let before_rev = self.document_revision;
 
                 let summary_res: Result<String, CoreError> = match mutating_payload {
@@ -2394,6 +3035,120 @@ impl CoreDocument {
                             self.document_revision = self.document_revision.saturating_add(1);
                             format!("Delete keyframe {track_id} @ {time:.2}s")
                         }),
+                    CommandPayload::SetNodeBlendMode {
+                        node_id,
+                        blend_mode,
+                    } => {
+                        let name = self
+                            .nodes
+                            .get(&node_id)
+                            .map(|n| n.name.clone())
+                            .unwrap_or_else(|| format!("Node#{}", node_id.0));
+                        self.set_node_blend_mode(node_id, blend_mode).map(|_| {
+                            self.document_revision = self.document_revision.saturating_add(1);
+                            let label = match blend_mode {
+                                BlendMode::Normal => "Normal",
+                                BlendMode::Multiply => "Multiply",
+                                BlendMode::Screen => "Screen",
+                                BlendMode::Additive => "Additive",
+                            };
+                            format!("Set {name} blend mode to {label}")
+                        })
+                    }
+                    CommandPayload::SetNodeMasking {
+                        node_id,
+                        mask_mode,
+                        mask_threshold,
+                        mask_source_ids,
+                    } => {
+                        let name = self
+                            .nodes
+                            .get(&node_id)
+                            .map(|n| n.name.clone())
+                            .unwrap_or_else(|| format!("Node#{}", node_id.0));
+                        let source_count = mask_source_ids.len();
+                        self.set_node_masking(node_id, mask_mode, mask_threshold, mask_source_ids)
+                            .map(|_| {
+                                self.document_revision = self.document_revision.saturating_add(1);
+                                match mask_mode {
+                                    MaskMode::None => format!("Clear clipping mask on {name}"),
+                                    MaskMode::Mask => format!(
+                                        "Clip {name} to {source_count} mask source(s)"
+                                    ),
+                                    MaskMode::DodgeMask => format!(
+                                        "Cutout {name} with {source_count} mask source(s)"
+                                    ),
+                                }
+                            })
+                    }
+                    CommandPayload::CreateWarpDeformer {
+                        name,
+                        parent_node_id,
+                        target_node_ids,
+                        cols,
+                        rows,
+                        bounds,
+                    } => self
+                        .create_warp_deformer(name, parent_node_id, target_node_ids, cols, rows, bounds)
+                        .map(|snap| {
+                            self.document_revision = self.document_revision.saturating_add(1);
+                            format!(
+                                "Create warp cage '{}' ({}x{}, {} part(s))",
+                                snap.name,
+                                snap.cols,
+                                snap.rows,
+                                snap.target_node_ids.len()
+                            )
+                        }),
+                    CommandPayload::SetWarpDeformerHandles { deformer_id, edits } => {
+                        let name = self
+                            .warp_deformers
+                            .get(&deformer_id)
+                            .map(|w| w.name.clone())
+                            .unwrap_or_else(|| format!("Warp#{}", deformer_id.0));
+                        let edit_count = edits.len();
+                        self.set_warp_deformer_handles(deformer_id, &edits).map(|_| {
+                            self.document_revision = self.document_revision.saturating_add(1);
+                            format!("Warp {edit_count} handle(s) on {name}")
+                        })
+                    }
+                    CommandPayload::SetWarpDeformerConfig {
+                        deformer_id,
+                        enabled,
+                        target_node_ids,
+                    } => {
+                        let name = self
+                            .warp_deformers
+                            .get(&deformer_id)
+                            .map(|w| w.name.clone())
+                            .unwrap_or_else(|| format!("Warp#{}", deformer_id.0));
+                        self.set_warp_deformer_config(deformer_id, enabled, target_node_ids)
+                            .map(|snap| {
+                                self.document_revision = self.document_revision.saturating_add(1);
+                                format!(
+                                    "Update {name} ({}, {} part(s))",
+                                    if snap.enabled { "on" } else { "off" },
+                                    snap.target_node_ids.len()
+                                )
+                            })
+                    }
+                    CommandPayload::ResetWarpDeformer { deformer_id } => {
+                        let name = self
+                            .warp_deformers
+                            .get(&deformer_id)
+                            .map(|w| w.name.clone())
+                            .unwrap_or_else(|| format!("Warp#{}", deformer_id.0));
+                        self.reset_warp_deformer(deformer_id).map(|_| {
+                            self.document_revision = self.document_revision.saturating_add(1);
+                            format!("Reset warp cage {name}")
+                        })
+                    }
+                    CommandPayload::DeleteWarpDeformer { deformer_id } => {
+                        self.delete_warp_deformer(deformer_id).map(|name| {
+                            self.document_revision = self.document_revision.saturating_add(1);
+                            format!("Delete warp cage {name}")
+                        })
+                    }
                     CommandPayload::Undo | CommandPayload::Redo => unreachable!(),
                 };
 
@@ -2408,9 +3163,11 @@ impl CoreDocument {
                         self.parameters_2d = before.parameters_2d;
                         self.physics_rigs = before.physics_rigs;
                         self.animation_clips = before.animation_clips;
+                        self.warp_deformers = before.warp_deformers;
                         self.preview_parameters = before_previews;
                         self.preview_parameters_2d = before_previews_2d;
                         self.sculpt_preview = before_sculpt;
+                        self.warp_preview = before_warp_preview;
                         self.document_revision = before_rev;
                         return Err(Self::map_core_error(core_err));
                     }

@@ -1,7 +1,7 @@
 use hayat_core::{
-    build_sample_psd_bytes, fixtures, CommandApplyResult, CommandEnvelope, CommandRejection,
-    CoreDocument, DrawList, MeshId, MeshRestData, NodeId, Param2DId, ParamId, PsdImportReport,
-    TextureId, Transform2D,
+    build_sample_psd_bytes, fixtures, BlendMode, CommandApplyResult, CommandEnvelope,
+    CommandRejection, CoreDocument, DrawList, MaskMode, MeshId, MeshRestData, NodeId, Param2DId,
+    ParamId, PhysicsRigId, PsdImportReport, TextureId, Transform2D, WarpDeformerId,
 };
 use serde::Serialize;
 use wasm_bindgen::prelude::*;
@@ -19,6 +19,10 @@ struct DrawItemMeta {
     opacity: f32,
     rest_signed_area: f32,
     evaluated_signed_area: f32,
+    blend_mode: BlendMode,
+    mask_mode: MaskMode,
+    mask_threshold: f32,
+    mask_source_ids: Vec<u64>,
 }
 
 #[derive(Serialize)]
@@ -120,6 +124,32 @@ impl HayatWasmEngine {
             .map_err(|err| JsValue::from_str(&err.to_string()))
     }
 
+    /// Constructs a playable engine handle from a validated `HAYAT2D_RUNTIME` v1 JSON bundle.
+    pub fn from_runtime_bundle_json(bundle_json: &str) -> Result<HayatWasmEngine, JsValue> {
+        let document = CoreDocument::from_runtime_bundle_json(bundle_json)
+            .map_err(|err| JsValue::from_str(&err.to_string()))?;
+        let mut engine = HayatWasmEngine {
+            document,
+            last_draw_list: None,
+            last_import_report: None,
+        };
+        engine.evaluate()?;
+        Ok(engine)
+    }
+
+    /// Packages the active rig into a minimal, pruned `HAYAT2D_RUNTIME` v1 JSON bundle for web players.
+    pub fn export_runtime_bundle_json(&self) -> Result<String, JsValue> {
+        self.document
+            .to_runtime_bundle_json()
+            .map_err(|err| JsValue::from_str(&err.to_string()))
+    }
+
+    /// Returns JSON RuntimeExportStats for the active rig.
+    pub fn runtime_export_stats_json(&self) -> Result<String, JsValue> {
+        let stats = self.document.runtime_export_stats();
+        serde_json::to_string(&stats).map_err(|err| JsValue::from_str(&err.to_string()))
+    }
+
     /// Returns the stable project identifier owned by this document.
     pub fn project_id(&self) -> String {
         self.document.project_id().to_string()
@@ -156,6 +186,12 @@ impl HayatWasmEngine {
                 .map_err(|err| JsValue::from_str(&err.to_string())),
             None => Ok(None),
         }
+    }
+
+    /// Returns JSON array of WarpDeformerSnapshot entries for all hierarchical warp cages.
+    pub fn warp_deformers_json(&self) -> Result<String, JsValue> {
+        let snapshots = self.document.warp_deformer_snapshots();
+        serde_json::to_string(&snapshots).map_err(|err| JsValue::from_str(&err.to_string()))
     }
 
     /// Returns true when all enabled spring physics rigs are settled at equilibrium so callers can auto-sleep.
@@ -201,6 +237,39 @@ impl HayatWasmEngine {
     /// Resets transient spring physics state to equilibrium and re-evaluates the DrawList.
     pub fn reset_physics(&mut self) -> Result<(), JsValue> {
         self.document.reset_physics();
+        self.evaluate()
+    }
+
+    /// Sets a transient spring physics rig config preview (for live slider dragging) without
+    /// mutating persisted document_revision.
+    pub fn set_physics_rig_preview(
+        &mut self,
+        rig_id: u32,
+        enabled: bool,
+        stiffness: f32,
+        damping: f32,
+        input_gain: f32,
+        velocity_gain: f32,
+    ) -> Result<String, JsValue> {
+        let snap = self
+            .document
+            .set_physics_rig_preview(
+                PhysicsRigId(rig_id as u64),
+                enabled,
+                stiffness,
+                damping,
+                input_gain,
+                velocity_gain,
+            )
+            .map_err(|err| JsValue::from_str(&err.to_string()))?;
+        self.evaluate()?;
+        serde_json::to_string(&snap).map_err(|err| JsValue::from_str(&err.to_string()))
+    }
+
+    /// Clears a transient spring physics rig config preview and re-evaluates the DrawList.
+    pub fn clear_physics_rig_preview(&mut self, rig_id: u32) -> Result<(), JsValue> {
+        self.document
+            .clear_physics_rig_preview(PhysicsRigId(rig_id as u64));
         self.evaluate()
     }
 
@@ -440,6 +509,49 @@ impl HayatWasmEngine {
         self.evaluate()
     }
 
+    /// Picks the closest evaluated Warp Deformer handle within `max_world_dist` of `(world_x, world_y)`.
+    pub fn pick_warp_handle_at_world(
+        &self,
+        deformer_id: u32,
+        world_x: f32,
+        world_y: f32,
+        max_world_dist: f32,
+    ) -> Result<Option<u32>, JsValue> {
+        let picked = self
+            .document
+            .pick_warp_handle_at_world(
+                WarpDeformerId(deformer_id as u64),
+                [world_x, world_y],
+                max_world_dist,
+            )
+            .map_err(|err| JsValue::from_str(&err.to_string()))?;
+        Ok(picked.map(|idx| idx as u32))
+    }
+
+    /// Sets a live world-space drag preview for a single Warp Deformer handle without bumping revision.
+    pub fn set_warp_handle_preview(
+        &mut self,
+        deformer_id: u32,
+        handle_index: u32,
+        world_x: f32,
+        world_y: f32,
+    ) -> Result<(), JsValue> {
+        self.document
+            .set_warp_handle_preview(
+                WarpDeformerId(deformer_id as u64),
+                handle_index as usize,
+                [world_x, world_y],
+            )
+            .map_err(|err| JsValue::from_str(&err.to_string()))?;
+        self.evaluate()
+    }
+
+    /// Clears any active transient Warp Deformer handle preview and re-evaluates the DrawList.
+    pub fn clear_warp_preview(&mut self) -> Result<(), JsValue> {
+        self.document.clear_warp_preview();
+        self.evaluate()
+    }
+
     /// Validates a candidate custom mesh through hayat-core without JS math duplication.
     pub fn validate_mesh(
         &self,
@@ -487,6 +599,21 @@ impl HayatWasmEngine {
         self.evaluate()
     }
 
+    /// Sets a transient runtime opacity preview in [0.0, 1.0] without bumping document_revision.
+    pub fn set_node_opacity_preview(&mut self, node_id: u32, opacity: f32) -> Result<(), JsValue> {
+        self.document
+            .set_node_opacity_preview(NodeId(node_id as u64), opacity)
+            .map_err(|err| JsValue::from_str(&err.to_string()))?;
+        self.evaluate()
+    }
+
+    /// Clears a transient opacity preview for `node_id` and re-evaluates the DrawList.
+    pub fn clear_node_opacity_preview(&mut self, node_id: u32) -> Result<(), JsValue> {
+        self.document
+            .clear_node_opacity_preview(NodeId(node_id as u64));
+        self.evaluate()
+    }
+
     /// Evaluates the document into an immutable DrawList snapshot owned inside WASM.
     pub fn evaluate(&mut self) -> Result<(), JsValue> {
         let draw_list = self
@@ -518,20 +645,7 @@ impl HayatWasmEngine {
     /// JSON metadata for draw item at `index`. Geometry buffers are retrieved via typed-array copies.
     pub fn draw_item_meta_json(&self, index: usize) -> Result<String, JsValue> {
         let item = self.get_item(index)?;
-        let meta = DrawItemMeta {
-            node_id: item.node_id.0,
-            node_name: item.node_name.clone(),
-            mesh_id: item.mesh_id.0,
-            texture_id: item.texture_id.0,
-            draw_order: item.draw_order,
-            vertex_count: item.positions.len() / 2,
-            index_count: item.indices.len(),
-            linear_tint: item.linear_tint,
-            opacity: item.opacity,
-            rest_signed_area: item.rest_signed_area,
-            evaluated_signed_area: item.evaluated_signed_area,
-        };
-        serde_json::to_string(&meta).map_err(|err| JsValue::from_str(&err.to_string()))
+        Self::serialize_draw_item_meta(item)
     }
 
     /// Copied Float32Array of evaluated canonical XY positions [x0, y0, x1, y1, ...].
@@ -552,6 +666,40 @@ impl HayatWasmEngine {
     /// Copied Float32Array of column-major 4x4 world matrix.
     pub fn copy_draw_item_world_matrix(&self, index: usize) -> Result<Vec<f32>, JsValue> {
         Ok(self.get_item(index)?.world_matrix.to_vec())
+    }
+
+    /// Number of hidden mask-only source items referenced by active clipping masks.
+    pub fn mask_only_item_count(&self) -> usize {
+        self.last_draw_list
+            .as_ref()
+            .map(|dl| dl.mask_only_items.len())
+            .unwrap_or(0)
+    }
+
+    /// JSON metadata for hidden mask-only source item at `index`.
+    pub fn mask_only_item_meta_json(&self, index: usize) -> Result<String, JsValue> {
+        let item = self.get_mask_only_item(index)?;
+        Self::serialize_draw_item_meta(item)
+    }
+
+    /// Copied Float32Array of evaluated canonical XY positions for hidden mask-only source item.
+    pub fn copy_mask_only_item_positions(&self, index: usize) -> Result<Vec<f32>, JsValue> {
+        Ok(self.get_mask_only_item(index)?.positions.clone())
+    }
+
+    /// Copied Float32Array of canonical top-left UVs for hidden mask-only source item.
+    pub fn copy_mask_only_item_uvs(&self, index: usize) -> Result<Vec<f32>, JsValue> {
+        Ok(self.get_mask_only_item(index)?.uvs.clone())
+    }
+
+    /// Copied Uint32Array of authored triangle indices for hidden mask-only source item.
+    pub fn copy_mask_only_item_indices(&self, index: usize) -> Result<Vec<u32>, JsValue> {
+        Ok(self.get_mask_only_item(index)?.indices.clone())
+    }
+
+    /// Copied Float32Array of column-major 4x4 world matrix for hidden mask-only source item.
+    pub fn copy_mask_only_item_world_matrix(&self, index: usize) -> Result<Vec<f32>, JsValue> {
+        Ok(self.get_mask_only_item(index)?.world_matrix.to_vec())
     }
 
     /// Returns JSON texture dimensions and byte length for a TextureId.
@@ -578,6 +726,27 @@ impl HayatWasmEngine {
         Ok(tex.straight_srgb_rgba.clone())
     }
 
+    fn serialize_draw_item_meta(item: &hayat_core::DrawItem) -> Result<String, JsValue> {
+        let meta = DrawItemMeta {
+            node_id: item.node_id.0,
+            node_name: item.node_name.clone(),
+            mesh_id: item.mesh_id.0,
+            texture_id: item.texture_id.0,
+            draw_order: item.draw_order,
+            vertex_count: item.positions.len() / 2,
+            index_count: item.indices.len(),
+            linear_tint: item.linear_tint,
+            opacity: item.opacity,
+            rest_signed_area: item.rest_signed_area,
+            evaluated_signed_area: item.evaluated_signed_area,
+            blend_mode: item.blend_mode,
+            mask_mode: item.mask_mode,
+            mask_threshold: item.mask_threshold,
+            mask_source_ids: item.mask_source_ids.iter().map(|id| id.0).collect(),
+        };
+        serde_json::to_string(&meta).map_err(|err| JsValue::from_str(&err.to_string()))
+    }
+
     fn get_item(&self, index: usize) -> Result<&hayat_core::DrawItem, JsValue> {
         let dl = self
             .last_draw_list
@@ -586,5 +755,15 @@ impl HayatWasmEngine {
         dl.items
             .get(index)
             .ok_or_else(|| JsValue::from_str(&format!("draw item index {index} out of bounds")))
+    }
+
+    fn get_mask_only_item(&self, index: usize) -> Result<&hayat_core::DrawItem, JsValue> {
+        let dl = self
+            .last_draw_list
+            .as_ref()
+            .ok_or_else(|| JsValue::from_str("draw list not evaluated"))?;
+        dl.mask_only_items.get(index).ok_or_else(|| {
+            JsValue::from_str(&format!("mask-only item index {index} out of bounds"))
+        })
     }
 }

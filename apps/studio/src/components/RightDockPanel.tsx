@@ -4,34 +4,43 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Button, Chip, Separator, Tabs } from '@heroui/react';
 import {
   AlertTriangle,
+  Blend,
   Bot,
   Check,
   Copy,
   Diamond,
+  Grid3x3,
   History,
   ImageUp,
   Plug,
   PlugZap,
+  Plus,
   PowerOff,
   Redo2,
   RotateCcw,
   Scan,
+  Scissors,
   SlidersHorizontal,
+  Trash2,
   Undo2,
   User,
   Wind,
   X,
 } from 'lucide-react';
 import type {
+  BlendMode,
   CommandHistoryEntry,
   DrawItemSnapshot,
   HistoryStateSnapshot,
+  MaskMode,
   ParameterSnapshot,
   PhysicsRigSnapshot,
   SceneNodeSummary,
   Transform2DInput,
+  WarpDeformerSnapshot,
 } from '@hayat2d/sdk';
 import type {
+  ActiveTool,
   McpSessionClientState,
   RejectedCommandNotice,
   RightDockTab,
@@ -46,8 +55,17 @@ interface RightDockPanelProps {
   selectedParameter: ParameterSnapshot | null;
   onApplyNodeTransform: (nodeId: number, transform: Transform2DInput) => void;
   onSetNodeOpacity: (nodeId: number, opacity: number) => void;
+  onPreviewNodeOpacity: (nodeId: number, opacity: number) => void;
+  onClearNodeOpacityPreview: (nodeId: number) => void;
   onSetNodeDrawOrder: (nodeId: number, drawOrder: number) => void;
   onReparentNode: (nodeId: number, parentId: number | null) => void;
+  onSetNodeBlendMode: (nodeId: number, blendMode: BlendMode) => void;
+  onSetNodeMasking: (
+    nodeId: number,
+    maskMode: MaskMode,
+    maskSourceIds: number[],
+    maskThreshold: number
+  ) => void;
   onReplaceNodeTexture: (textureId: number, file: File) => void;
   onAutoMeshNode: (nodeId: number, density: number) => void;
   onSnapToKeyform: (paramId: number, keyValue: number) => void;
@@ -72,6 +90,35 @@ interface RightDockPanelProps {
     inputGain: number;
     velocityGain: number;
   }) => void;
+  onPreviewPhysicsRig: (config: {
+    rigId: number;
+    enabled: boolean;
+    stiffness: number;
+    damping: number;
+    inputGain: number;
+    velocityGain: number;
+  }) => void;
+  onClearPhysicsRigPreview: (rigId: number) => void;
+  activeTool: ActiveTool;
+  warpDeformers: WarpDeformerSnapshot[];
+  selectedWarpId: number | null;
+  onSelectWarp: (deformerId: number) => void;
+  onEditWarpCage: (deformerId: number) => void;
+  onCreateWarpDeformer: (
+    name: string,
+    parentNodeId: number | null,
+    targetNodeIds: number[],
+    cols: number,
+    rows: number
+  ) => void;
+  onUpdateWarpDeformerConfig: (config: {
+    deformerId: number;
+    name?: string;
+    enabled?: boolean;
+    targetNodeIds?: number[];
+  }) => void;
+  onResetWarpDeformer: (deformerId: number) => void;
+  onDeleteWarpDeformer: (deformerId: number) => void;
 }
 
 const RAD_TO_DEG = 180 / Math.PI;
@@ -128,6 +175,8 @@ function ActorBadge({ entry }: { entry: CommandHistoryEntry }) {
 function SpringPhysicsRigCard({
   rig,
   onUpdate,
+  onPreview,
+  onClearPreview,
 }: {
   rig: PhysicsRigSnapshot;
   onUpdate: (config: {
@@ -138,19 +187,62 @@ function SpringPhysicsRigCard({
     inputGain: number;
     velocityGain: number;
   }) => void;
+  onPreview: (config: {
+    rigId: number;
+    enabled: boolean;
+    stiffness: number;
+    damping: number;
+    inputGain: number;
+    velocityGain: number;
+  }) => void;
+  onClearPreview: (rigId: number) => void;
 }) {
   const [stiffness, setStiffness] = useState(rig.stiffness);
   const [damping, setDamping] = useState(rig.damping);
   const [inputGain, setInputGain] = useState(rig.inputGain);
   const [velocityGain, setVelocityGain] = useState(rig.velocityGain);
   const draggingRef = useRef(false);
+  const persistedBeforeDragRef = useRef<{
+    enabled: boolean;
+    stiffness: number;
+    damping: number;
+    inputGain: number;
+    velocityGain: number;
+  } | null>(null);
 
   useEffect(() => {
+    if (draggingRef.current) return;
     setStiffness(rig.stiffness);
     setDamping(rig.damping);
     setInputGain(rig.inputGain);
     setVelocityGain(rig.velocityGain);
   }, [rig.rigId, rig.stiffness, rig.damping, rig.inputGain, rig.velocityGain]);
+
+  const buildConfig = (overrides?: {
+    enabled?: boolean;
+    stiffness?: number;
+    damping?: number;
+    inputGain?: number;
+    velocityGain?: number;
+  }) => ({
+    rigId: rig.rigId,
+    enabled: overrides?.enabled ?? rig.enabled,
+    stiffness: overrides?.stiffness ?? stiffness,
+    damping: overrides?.damping ?? damping,
+    inputGain: overrides?.inputGain ?? inputGain,
+    velocityGain: overrides?.velocityGain ?? velocityGain,
+  });
+
+  const beginDrag = () => {
+    draggingRef.current = true;
+    persistedBeforeDragRef.current = {
+      enabled: rig.enabled,
+      stiffness: rig.stiffness,
+      damping: rig.damping,
+      inputGain: rig.inputGain,
+      velocityGain: rig.velocityGain,
+    };
+  };
 
   const commit = (overrides?: {
     enabled?: boolean;
@@ -159,21 +251,17 @@ function SpringPhysicsRigCard({
     inputGain?: number;
     velocityGain?: number;
   }) => {
-    const next = {
-      rigId: rig.rigId,
-      enabled: overrides?.enabled ?? rig.enabled,
-      stiffness: overrides?.stiffness ?? stiffness,
-      damping: overrides?.damping ?? damping,
-      inputGain: overrides?.inputGain ?? inputGain,
-      velocityGain: overrides?.velocityGain ?? velocityGain,
-    };
+    const next = buildConfig(overrides);
+    const baseline = persistedBeforeDragRef.current ?? rig;
+    persistedBeforeDragRef.current = null;
     if (
-      next.enabled === rig.enabled &&
-      Math.abs(next.stiffness - rig.stiffness) < 1e-4 &&
-      Math.abs(next.damping - rig.damping) < 1e-4 &&
-      Math.abs(next.inputGain - rig.inputGain) < 1e-4 &&
-      Math.abs(next.velocityGain - rig.velocityGain) < 1e-4
+      next.enabled === baseline.enabled &&
+      Math.abs(next.stiffness - baseline.stiffness) < 1e-4 &&
+      Math.abs(next.damping - baseline.damping) < 1e-4 &&
+      Math.abs(next.inputGain - baseline.inputGain) < 1e-4 &&
+      Math.abs(next.velocityGain - baseline.velocityGain) < 1e-4
     ) {
+      onClearPreview(rig.rigId);
       return;
     }
     onUpdate(next);
@@ -261,13 +349,15 @@ function SpringPhysicsRigCard({
             max={150}
             step={1}
             value={stiffness}
-            onPointerDown={() => {
-              draggingRef.current = true;
-            }}
+            onPointerDown={beginDrag}
             onChange={(e) => {
               const v = Number(e.target.value);
               setStiffness(v);
-              if (!draggingRef.current) commit({ stiffness: v });
+              if (draggingRef.current) {
+                onPreview(buildConfig({ stiffness: v }));
+              } else {
+                commit({ stiffness: v });
+              }
             }}
             onPointerUp={(e) => {
               draggingRef.current = false;
@@ -300,13 +390,15 @@ function SpringPhysicsRigCard({
             max={25}
             step={0.2}
             value={damping}
-            onPointerDown={() => {
-              draggingRef.current = true;
-            }}
+            onPointerDown={beginDrag}
             onChange={(e) => {
               const v = Number(e.target.value);
               setDamping(v);
-              if (!draggingRef.current) commit({ damping: v });
+              if (draggingRef.current) {
+                onPreview(buildConfig({ damping: v }));
+              } else {
+                commit({ damping: v });
+              }
             }}
             onPointerUp={(e) => {
               draggingRef.current = false;
@@ -342,13 +434,15 @@ function SpringPhysicsRigCard({
             max={1}
             step={0.02}
             value={inputGain}
-            onPointerDown={() => {
-              draggingRef.current = true;
-            }}
+            onPointerDown={beginDrag}
             onChange={(e) => {
               const v = Number(e.target.value);
               setInputGain(v);
-              if (!draggingRef.current) commit({ inputGain: v });
+              if (draggingRef.current) {
+                onPreview(buildConfig({ inputGain: v }));
+              } else {
+                commit({ inputGain: v });
+              }
             }}
             onPointerUp={(e) => {
               draggingRef.current = false;
@@ -384,13 +478,15 @@ function SpringPhysicsRigCard({
             max={1.5}
             step={0.02}
             value={velocityGain}
-            onPointerDown={() => {
-              draggingRef.current = true;
-            }}
+            onPointerDown={beginDrag}
             onChange={(e) => {
               const v = Number(e.target.value);
               setVelocityGain(v);
-              if (!draggingRef.current) commit({ velocityGain: v });
+              if (draggingRef.current) {
+                onPreview(buildConfig({ velocityGain: v }));
+              } else {
+                commit({ velocityGain: v });
+              }
             }}
             onPointerUp={(e) => {
               draggingRef.current = false;
@@ -419,8 +515,12 @@ export function RightDockPanel({
   selectedParameter,
   onApplyNodeTransform,
   onSetNodeOpacity,
+  onPreviewNodeOpacity,
+  onClearNodeOpacityPreview,
   onSetNodeDrawOrder,
   onReparentNode,
+  onSetNodeBlendMode,
+  onSetNodeMasking,
   onReplaceNodeTexture,
   onAutoMeshNode,
   onSnapToKeyform,
@@ -438,6 +538,17 @@ export function RightDockPanel({
   onTogglePhysicsEnabled,
   onResetPhysics,
   onUpdatePhysicsRig,
+  onPreviewPhysicsRig,
+  onClearPhysicsRigPreview,
+  activeTool,
+  warpDeformers,
+  selectedWarpId,
+  onSelectWarp,
+  onEditWarpCage,
+  onCreateWarpDeformer,
+  onUpdateWarpDeformerConfig,
+  onResetWarpDeformer,
+  onDeleteWarpDeformer,
 }: RightDockPanelProps) {
   const [txDraft, setTxDraft] = useState('0.00');
   const [tyDraft, setTyDraft] = useState('0.00');
@@ -446,8 +557,10 @@ export function RightDockPanel({
   const [syDraft, setSyDraft] = useState('1.00');
   const [drawOrderDraft, setDrawOrderDraft] = useState('0');
   const [opacityDraft, setOpacityDraft] = useState(100);
+  const [maskThresholdDraft, setMaskThresholdDraft] = useState(0.5);
   const [autoMeshDensity, setAutoMeshDensity] = useState(6);
   const opacityDraggingRef = useRef(false);
+  const maskThresholdDraggingRef = useRef(false);
   const textureInputRef = useRef<HTMLInputElement | null>(null);
   const [copiedField, setCopiedField] = useState<string | null>(null);
 
@@ -459,7 +572,12 @@ export function RightDockPanel({
     setSxDraft(selectedNode.transform.scale[0].toFixed(2));
     setSyDraft(selectedNode.transform.scale[1].toFixed(2));
     setDrawOrderDraft(String(selectedNode.drawOrder));
-    setOpacityDraft(Math.round(selectedNode.opacity * 100));
+    if (!opacityDraggingRef.current) {
+      setOpacityDraft(Math.round(selectedNode.opacity * 100));
+    }
+    if (!maskThresholdDraggingRef.current) {
+      setMaskThresholdDraft(selectedNode.maskThreshold);
+    }
   }, [
     selectedNode?.nodeId,
     selectedNode?.transform.translation[0],
@@ -469,12 +587,18 @@ export function RightDockPanel({
     selectedNode?.transform.scale[1],
     selectedNode?.drawOrder,
     selectedNode?.opacity,
+    selectedNode?.maskThreshold,
   ]);
 
   const validParentCandidates = useMemo(() => {
     if (!selectedNode) return [];
     const forbidden = collectDescendantIds(nodes, selectedNode.nodeId);
     return nodes.filter((n) => !forbidden.has(n.nodeId));
+  }, [nodes, selectedNode]);
+
+  const maskSourceCandidates = useMemo(() => {
+    if (!selectedNode) return [];
+    return nodes.filter((n) => n.nodeId !== selectedNode.nodeId);
   }, [nodes, selectedNode]);
 
   const handleCopy = async (label: string, text: string) => {
@@ -542,7 +666,10 @@ export function RightDockPanel({
   const commitOpacity = (percentValue: number) => {
     if (!selectedNode) return;
     const clamped = Math.max(0, Math.min(100, percentValue)) / 100;
-    if (Math.abs(clamped - selectedNode.opacity) < 0.005) return;
+    if (Math.abs(clamped - selectedNode.opacity) < 0.005) {
+      onClearNodeOpacityPreview(selectedNode.nodeId);
+      return;
+    }
     onSetNodeOpacity(selectedNode.nodeId, clamped);
   };
 
@@ -859,7 +986,10 @@ export function RightDockPanel({
                     onChange={(e) => {
                       const next = Number(e.target.value);
                       setOpacityDraft(next);
-                      if (!opacityDraggingRef.current) {
+                      const clamped = Math.max(0, Math.min(100, next)) / 100;
+                      if (opacityDraggingRef.current) {
+                        onPreviewNodeOpacity(selectedNode.nodeId, clamped);
+                      } else {
                         commitOpacity(next);
                       }
                     }}
@@ -876,6 +1006,239 @@ export function RightDockPanel({
                     className="h-1.5 w-full cursor-pointer accent-[var(--accent-primary)]"
                   />
                 </div>
+              </div>
+
+              <Separator />
+
+              {/* Clipping Masks & Linear Blend Mode (Slice 09) */}
+              <div className="space-y-2.5" data-testid="inspector-mask-section">
+                <div className="flex items-center justify-between">
+                  <h2 className="inline-flex items-center gap-1.5 font-display text-[11px] font-bold uppercase tracking-wider text-[var(--fg-secondary)]">
+                    <Blend className="h-3.5 w-3.5 text-[var(--accent-lagoon)]" aria-hidden="true" />
+                    Clipping & Blend
+                  </h2>
+                  {selectedNode.maskMode !== 'none' && (
+                    <span className="inline-flex items-center gap-1 font-mono text-[10px] text-[var(--accent-lagoon)]">
+                      <Scissors className="h-2.5 w-2.5" aria-hidden="true" />
+                      {selectedNode.maskMode === 'mask' ? 'Clip' : 'Cutout'} (
+                      {selectedNode.maskSourceIds.length})
+                    </span>
+                  )}
+                </div>
+
+                <div>
+                  <label
+                    htmlFor="inspector-blend-mode"
+                    className="mb-1 block text-[11px] font-medium text-[var(--fg-muted)]"
+                  >
+                    Blend Mode (Linear Space)
+                  </label>
+                  <select
+                    id="inspector-blend-mode"
+                    data-testid="inspector-blend-mode"
+                    value={selectedNode.blendMode}
+                    onChange={(e) => {
+                      const next = e.target.value as BlendMode;
+                      if (next !== selectedNode.blendMode) {
+                        onSetNodeBlendMode(selectedNode.nodeId, next);
+                      }
+                    }}
+                    className="h-7 w-full rounded border px-2 text-xs text-[var(--fg-primary)]"
+                    style={{
+                      backgroundColor: 'var(--field-background)',
+                      borderColor: 'var(--field-border)',
+                    }}
+                  >
+                    <option value="normal">Normal (Source-Over)</option>
+                    <option value="multiply">Multiply</option>
+                    <option value="screen">Screen</option>
+                    <option value="additive">Additive (Glow)</option>
+                  </select>
+                </div>
+
+                <div>
+                  <span className="mb-1 block text-[11px] font-medium text-[var(--fg-muted)]">
+                    Stencil Mask Mode
+                  </span>
+                  <div
+                    role="group"
+                    aria-label="Stencil mask mode"
+                    className="grid grid-cols-3 gap-1"
+                  >
+                    {(
+                      [
+                        { id: 'none', label: 'None' },
+                        { id: 'mask', label: 'Clip' },
+                        { id: 'dodge_mask', label: 'Cutout' },
+                      ] as const
+                    ).map((opt) => {
+                      const active = selectedNode.maskMode === opt.id;
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          data-testid={`inspector-mask-mode-${opt.id}`}
+                          aria-pressed={active}
+                          onClick={() => {
+                            if (selectedNode.maskMode === opt.id) return;
+                            onSetNodeMasking(
+                              selectedNode.nodeId,
+                              opt.id,
+                              selectedNode.maskSourceIds,
+                              selectedNode.maskThreshold
+                            );
+                          }}
+                          className="h-7 rounded border px-1.5 text-[11px] font-medium transition-colors"
+                          style={{
+                            backgroundColor: active
+                              ? 'color-mix(in srgb, var(--accent-lagoon) 18%, var(--dcc-bar))'
+                              : 'var(--dcc-bar)',
+                            borderColor: active ? 'var(--accent-lagoon)' : 'var(--dcc-border)',
+                            color: active ? 'var(--fg-primary)' : 'var(--fg-muted)',
+                          }}
+                        >
+                          {opt.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {selectedNode.maskMode !== 'none' && (
+                  <div
+                    className="space-y-2 rounded border p-2"
+                    style={{
+                      backgroundColor: 'var(--dcc-bar)',
+                      borderColor: 'var(--dcc-border)',
+                    }}
+                  >
+                    <div>
+                      <div className="mb-1 flex items-center justify-between text-[11px]">
+                        <span className="font-medium text-[var(--fg-secondary)]">Mask Sources</span>
+                        <span className="tabular-nums font-mono text-[10px] text-[var(--fg-muted)]">
+                          {selectedNode.maskSourceIds.length} active
+                        </span>
+                      </div>
+                      {maskSourceCandidates.length === 0 ? (
+                        <p className="text-[10px] text-[var(--fg-muted)]">
+                          Add another part to use as a stencil mask source.
+                        </p>
+                      ) : (
+                        <div className="dcc-scroll max-h-28 space-y-1 overflow-y-auto pr-0.5">
+                          {maskSourceCandidates.map((candidate) => {
+                            const checked = selectedNode.maskSourceIds.includes(candidate.nodeId);
+                            return (
+                              <label
+                                key={candidate.nodeId}
+                                className="flex cursor-pointer items-center justify-between gap-2 rounded px-1.5 py-0.5 text-[11px] transition-colors hover:bg-[var(--dcc-panel-hover)]"
+                              >
+                                <span className="flex min-w-0 items-center gap-1.5">
+                                  <input
+                                    type="checkbox"
+                                    data-testid={`inspector-mask-source-${candidate.nodeId}`}
+                                    checked={checked}
+                                    onChange={(e) => {
+                                      const nextIds = e.target.checked
+                                        ? [...selectedNode.maskSourceIds, candidate.nodeId]
+                                        : selectedNode.maskSourceIds.filter(
+                                            (id) => id !== candidate.nodeId
+                                          );
+                                      onSetNodeMasking(
+                                        selectedNode.nodeId,
+                                        selectedNode.maskMode,
+                                        nextIds,
+                                        selectedNode.maskThreshold
+                                      );
+                                    }}
+                                    className="h-3.5 w-3.5 cursor-pointer accent-[var(--accent-lagoon)]"
+                                  />
+                                  <span className="truncate text-[var(--fg-primary)]">
+                                    {candidate.name}
+                                  </span>
+                                </span>
+                                {!candidate.visible && (
+                                  <span className="shrink-0 font-mono text-[9px] text-[var(--fg-muted)]">
+                                    hidden
+                                  </span>
+                                )}
+                              </label>
+                            );
+                          })}
+                        </div>
+                      )}
+                      {selectedNode.maskSourceIds.length === 0 && (
+                        <p className="mt-1 text-[10px] text-[var(--semantic-warning)]">
+                          Select one or more source parts above to activate stencil clipping.
+                        </p>
+                      )}
+                    </div>
+
+                    <div>
+                      <div className="mb-0.5 flex items-center justify-between text-[10px]">
+                        <label
+                          htmlFor="inspector-mask-threshold"
+                          className="font-medium text-[var(--fg-muted)]"
+                        >
+                          Alpha Threshold
+                        </label>
+                        <span className="tabular-nums font-mono text-[var(--fg-primary)]">
+                          {maskThresholdDraft.toFixed(2)}
+                        </span>
+                      </div>
+                      <input
+                        id="inspector-mask-threshold"
+                        data-testid="inspector-mask-threshold"
+                        type="range"
+                        min={0.05}
+                        max={0.95}
+                        step={0.05}
+                        value={maskThresholdDraft}
+                        onPointerDown={() => {
+                          maskThresholdDraggingRef.current = true;
+                        }}
+                        onChange={(e) => {
+                          const v = Number(e.target.value);
+                          setMaskThresholdDraft(v);
+                          if (!maskThresholdDraggingRef.current) {
+                            onSetNodeMasking(
+                              selectedNode.nodeId,
+                              selectedNode.maskMode,
+                              selectedNode.maskSourceIds,
+                              v
+                            );
+                          }
+                        }}
+                        onPointerUp={(e) => {
+                          maskThresholdDraggingRef.current = false;
+                          const v = Number(e.currentTarget.value);
+                          if (Math.abs(v - selectedNode.maskThreshold) > 1e-4) {
+                            onSetNodeMasking(
+                              selectedNode.nodeId,
+                              selectedNode.maskMode,
+                              selectedNode.maskSourceIds,
+                              v
+                            );
+                          }
+                        }}
+                        onBlur={(e) => {
+                          if (maskThresholdDraggingRef.current) {
+                            maskThresholdDraggingRef.current = false;
+                            const v = Number(e.currentTarget.value);
+                            if (Math.abs(v - selectedNode.maskThreshold) > 1e-4) {
+                              onSetNodeMasking(
+                                selectedNode.nodeId,
+                                selectedNode.maskMode,
+                                selectedNode.maskSourceIds,
+                                v
+                              );
+                            }
+                          }
+                        }}
+                        className="h-1.5 w-full cursor-pointer accent-[var(--accent-lagoon)]"
+                      />
+                    </div>
+                  </div>
+                )}
               </div>
 
               <Separator />
@@ -1061,6 +1424,212 @@ export function RightDockPanel({
             </p>
           )}
 
+          {/* Warp Deformer Cages Section (Slice 10) */}
+          <div className="mt-3.5 space-y-2.5" data-testid="inspector-warp-section">
+            <Separator />
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="inline-flex items-center gap-1.5 font-display text-[11px] font-bold uppercase tracking-wider text-[var(--fg-secondary)]">
+                <Grid3x3 className="h-3.5 w-3.5 text-[var(--accent-orchid)]" aria-hidden="true" />
+                Warp Deformers
+              </h2>
+              <button
+                type="button"
+                data-testid="warp-create-btn"
+                disabled={nodes.length === 0}
+                onClick={() => {
+                  const baseNode = selectedNode ?? nodes[0];
+                  if (!baseNode) return;
+                  const subtree = Array.from(collectDescendantIds(nodes, baseNode.nodeId));
+                  const nextIndex = warpDeformers.length + 1;
+                  onCreateWarpDeformer(
+                    `${baseNode.name} Cage ${nextIndex}`,
+                    baseNode.parentId,
+                    subtree,
+                    3,
+                    3
+                  );
+                }}
+                className="inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[10px] font-semibold transition-colors hover:bg-[var(--dcc-panel-hover)] disabled:opacity-40"
+                style={{
+                  backgroundColor: 'color-mix(in srgb, var(--accent-orchid) 14%, var(--dcc-bar))',
+                  borderColor: 'var(--accent-orchid)',
+                  color: 'var(--fg-primary)',
+                }}
+              >
+                <Plus className="h-2.5 w-2.5" aria-hidden="true" />
+                New 3×3
+              </button>
+            </div>
+
+            {warpDeformers.length === 0 ? (
+              <p className="text-[11px] text-[var(--fg-muted)]">
+                No warp deformer cages yet. Create a 3×3 lattice cage around the selected part to bend multiple layers together.
+              </p>
+            ) : (
+              <div className="space-y-2">
+                {warpDeformers.map((deformer) => {
+                  const isSelected = selectedWarpId === deformer.deformerId;
+                  const isEditingThis = activeTool === 'warp' && isSelected;
+                  const parentNode =
+                    deformer.parentNodeId !== null
+                      ? nodes.find((n) => n.nodeId === deformer.parentNodeId) ?? null
+                      : null;
+                  return (
+                    <div
+                      key={deformer.deformerId}
+                      data-testid={`warp-deformer-card-${deformer.deformerId}`}
+                      className="space-y-2 rounded border p-2.5 transition-colors"
+                      style={{
+                        backgroundColor: 'var(--dcc-bar)',
+                        borderColor: isSelected ? 'var(--accent-orchid)' : 'var(--dcc-border)',
+                      }}
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <button
+                          type="button"
+                          onClick={() => onSelectWarp(deformer.deformerId)}
+                          className="min-w-0 flex-1 text-left"
+                        >
+                          <div className="truncate text-xs font-semibold text-[var(--fg-primary)]">
+                            {deformer.name}
+                          </div>
+                          <div className="tabular-nums truncate font-mono text-[10px] text-[var(--fg-muted)]">
+                            {deformer.cols}×{deformer.rows} grid · {deformer.targetNodeIds.length}{' '}
+                            {deformer.targetNodeIds.length === 1 ? 'part' : 'parts'}
+                            {parentNode ? ` · Parent: ${parentNode.name}` : ' · World'}
+                          </div>
+                        </button>
+                        <label className="inline-flex shrink-0 cursor-pointer items-center gap-1 text-[10px] font-medium text-[var(--fg-secondary)]">
+                          <input
+                            type="checkbox"
+                            data-testid={`warp-enabled-${deformer.deformerId}`}
+                            checked={deformer.enabled}
+                            onChange={(e) =>
+                              onUpdateWarpDeformerConfig({
+                                deformerId: deformer.deformerId,
+                                enabled: e.target.checked,
+                              })
+                            }
+                            className="h-3.5 w-3.5 cursor-pointer accent-[var(--accent-orchid)]"
+                          />
+                          Active
+                        </label>
+                      </div>
+
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          data-testid={`warp-edit-btn-${deformer.deformerId}`}
+                          aria-pressed={isEditingThis}
+                          onClick={() => onEditWarpCage(deformer.deformerId)}
+                          className="flex h-6 flex-1 items-center justify-center gap-1 rounded border px-2 text-[11px] font-medium transition-colors hover:bg-[var(--dcc-panel-hover)]"
+                          style={{
+                            backgroundColor: isEditingThis
+                              ? 'color-mix(in srgb, var(--accent-orchid) 22%, var(--dcc-panel))'
+                              : 'var(--dcc-panel)',
+                            borderColor: isEditingThis
+                              ? 'var(--accent-orchid)'
+                              : 'var(--dcc-border)',
+                            color: isEditingThis ? 'var(--fg-primary)' : 'var(--fg-secondary)',
+                          }}
+                        >
+                          <Grid3x3
+                            className="h-3 w-3 text-[var(--accent-orchid)]"
+                            aria-hidden="true"
+                          />
+                          {isEditingThis ? 'Editing Cage' : 'Edit Cage (W)'}
+                        </button>
+                        <button
+                          type="button"
+                          data-testid={`warp-reset-${deformer.deformerId}`}
+                          onClick={() => onResetWarpDeformer(deformer.deformerId)}
+                          aria-label={`Reset ${deformer.name}`}
+                          title="Reset all cage handle offsets"
+                          className="flex h-6 items-center gap-1 rounded border px-2 text-[11px] text-[var(--fg-muted)] transition-colors hover:bg-[var(--dcc-panel-hover)] hover:text-[var(--fg-primary)]"
+                          style={{
+                            backgroundColor: 'var(--dcc-panel)',
+                            borderColor: 'var(--dcc-border)',
+                          }}
+                        >
+                          <RotateCcw className="h-3 w-3" aria-hidden="true" />
+                          Reset
+                        </button>
+                        <button
+                          type="button"
+                          data-testid={`warp-delete-${deformer.deformerId}`}
+                          onClick={() => onDeleteWarpDeformer(deformer.deformerId)}
+                          aria-label={`Delete ${deformer.name}`}
+                          title="Delete warp deformer cage"
+                          className="flex h-6 w-6 items-center justify-center rounded border text-[var(--fg-muted)] transition-colors hover:bg-[var(--dcc-panel-hover)] hover:text-[var(--semantic-destructive)]"
+                          style={{
+                            backgroundColor: 'var(--dcc-panel)',
+                            borderColor: 'var(--dcc-border)',
+                          }}
+                        >
+                          <Trash2 className="h-3 w-3" aria-hidden="true" />
+                        </button>
+                      </div>
+
+                      {isSelected && nodes.length > 0 && (
+                        <div className="border-t pt-1.5" style={{ borderColor: 'var(--dcc-border)' }}>
+                          <div className="mb-1 flex items-center justify-between text-[10px]">
+                            <span className="font-medium text-[var(--fg-secondary)]">
+                              Bound Parts
+                            </span>
+                            <span className="tabular-nums font-mono text-[var(--fg-muted)]">
+                              {deformer.targetNodeIds.length} bound
+                            </span>
+                          </div>
+                          <div className="dcc-scroll max-h-24 space-y-0.5 overflow-y-auto pr-0.5">
+                            {nodes.map((node) => {
+                              const bound = deformer.targetNodeIds.includes(node.nodeId);
+                              const isLastBound = bound && deformer.targetNodeIds.length <= 1;
+                              return (
+                                <label
+                                  key={node.nodeId}
+                                  className="flex cursor-pointer items-center justify-between gap-2 rounded px-1.5 py-0.5 text-[11px] transition-colors hover:bg-[var(--dcc-panel-hover)]"
+                                >
+                                  <span className="flex min-w-0 items-center gap-1.5">
+                                    <input
+                                      type="checkbox"
+                                      data-testid={`warp-target-${deformer.deformerId}-${node.nodeId}`}
+                                      checked={bound}
+                                      disabled={isLastBound}
+                                      onChange={(e) => {
+                                        const nextTargets = e.target.checked
+                                          ? [...deformer.targetNodeIds, node.nodeId]
+                                          : deformer.targetNodeIds.filter(
+                                              (id) => id !== node.nodeId
+                                            );
+                                        if (nextTargets.length > 0) {
+                                          onUpdateWarpDeformerConfig({
+                                            deformerId: deformer.deformerId,
+                                            targetNodeIds: nextTargets,
+                                          });
+                                        }
+                                      }}
+                                      className="h-3 w-3 cursor-pointer accent-[var(--accent-orchid)] disabled:opacity-40"
+                                    />
+                                    <span className="truncate text-[var(--fg-primary)]">
+                                      {node.name}
+                                    </span>
+                                  </span>
+                                  <span className="tabular-nums shrink-0 font-mono text-[9px] text-[var(--fg-muted)]">
+                                    #{node.nodeId}
+                                  </span>
+                                </label>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+
           {/* Spring Physics Secondary Motion Section */}
           {physicsRigs.length > 0 && (
             <div className="mt-3.5 space-y-2.5" data-testid="inspector-physics-section">
@@ -1106,6 +1675,8 @@ export function RightDockPanel({
                     key={rig.rigId}
                     rig={rig}
                     onUpdate={onUpdatePhysicsRig}
+                    onPreview={onPreviewPhysicsRig}
+                    onClearPreview={onClearPhysicsRigPreview}
                   />
                 ))}
               </div>

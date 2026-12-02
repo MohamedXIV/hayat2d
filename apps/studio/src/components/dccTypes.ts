@@ -1,6 +1,6 @@
 import type { CommandRejection, FixtureName } from '@hayat2d/sdk';
 
-export type ActiveTool = 'select' | 'deform' | 'sculpt' | 'pan';
+export type ActiveTool = 'select' | 'deform' | 'sculpt' | 'warp' | 'pan';
 
 export type RightDockTab = 'inspector' | 'history';
 
@@ -29,6 +29,11 @@ export const STUDIO_FIXTURES: Array<{
     id: 'coral-puppet',
     label: 'Living Coral Puppet (6 Parts)',
     shortLabel: 'Coral Puppet',
+  },
+  {
+    id: 'clipping-mask-blend',
+    label: 'Clipping Masks & Blend Modes (S09)',
+    shortLabel: 'Masks & Blends',
   },
   {
     id: 'deformable-3x3-bend',

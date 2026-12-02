@@ -88,6 +88,10 @@ export class HayatWasmEngine {
    */
   apply_command_json(envelope_json: string): string;
   /**
+   * Clears any active transient Warp Deformer handle preview and re-evaluates the DrawList.
+   */
+  clear_warp_preview(): void;
+  /**
    * Copied Float32Array of canonical top-left UVs [u0, v0, u1, v1, ...].
    */
   copy_draw_item_uvs(index: number): Float32Array;
@@ -116,9 +120,17 @@ export class HayatWasmEngine {
    */
   set_physics_enabled(enabled: boolean): void;
   /**
+   * Returns JSON array of WarpDeformerSnapshot entries for all hierarchical warp cages.
+   */
+  warp_deformers_json(): string;
+  /**
    * Clears any active transient vertex drag preview and re-evaluates the DrawList.
    */
   clear_sculpt_preview(): void;
+  /**
+   * Number of hidden mask-only source items referenced by active clipping masks.
+   */
+  mask_only_item_count(): number;
   /**
    * Picks the closest evaluated mesh vertex on `node_id` within `max_world_dist` of `(world_x, world_y)`.
    */
@@ -137,6 +149,10 @@ export class HayatWasmEngine {
    */
   clear_timeline_playback(): void;
   /**
+   * Copied Float32Array of canonical top-left UVs for hidden mask-only source item.
+   */
+  copy_mask_only_item_uvs(index: number): Float32Array;
+  /**
    * Returns JSON PsdImportReport if this engine was imported from a PSD file, else null.
    */
   last_import_report_json(): string | undefined;
@@ -144,6 +160,15 @@ export class HayatWasmEngine {
    * Serializes the persisted document state into the canonical versioned native `.hayat` format.
    */
   serialize_document_json(): string;
+  /**
+   * Sets a transient spring physics rig config preview (for live slider dragging) without
+   * mutating persisted document_revision.
+   */
+  set_physics_rig_preview(rig_id: number, enabled: boolean, stiffness: number, damping: number, input_gain: number, velocity_gain: number): string;
+  /**
+   * Sets a live world-space drag preview for a single Warp Deformer handle without bumping revision.
+   */
+  set_warp_handle_preview(deformer_id: number, handle_index: number, world_x: number, world_y: number): void;
   /**
    * Commits the current effective parameter value as the persisted default in the document.
    */
@@ -157,21 +182,57 @@ export class HayatWasmEngine {
    */
   copy_draw_item_positions(index: number): Float32Array;
   /**
+   * Constructs a playable engine handle from a validated `HAYAT2D_RUNTIME` v1 JSON bundle.
+   */
+  static from_runtime_bundle_json(bundle_json: string): HayatWasmEngine;
+  /**
+   * JSON metadata for hidden mask-only source item at `index`.
+   */
+  mask_only_item_meta_json(index: number): string;
+  /**
+   * Sets a transient runtime opacity preview in [0.0, 1.0] without bumping document_revision.
+   */
+  set_node_opacity_preview(node_id: number, opacity: number): void;
+  /**
    * Sets a transient runtime preview (x, y) for a 2D parameter and re-evaluates the DrawList.
    */
   set_parameter_2d_preview(param_id: number, x: number, y: number): string;
+  /**
+   * Clears a transient spring physics rig config preview and re-evaluates the DrawList.
+   */
+  clear_physics_rig_preview(rig_id: number): void;
   /**
    * Discards the transient preview for a 1D parameter, reverting to its persisted default.
    */
   discard_parameter_preview(param_id: number): string;
   /**
+   * Picks the closest evaluated Warp Deformer handle within `max_world_dist` of `(world_x, world_y)`.
+   */
+  pick_warp_handle_at_world(deformer_id: number, world_x: number, world_y: number, max_world_dist: number): number | undefined;
+  /**
+   * Returns JSON RuntimeExportStats for the active rig.
+   */
+  runtime_export_stats_json(): string;
+  /**
    * Sets a live world-space drag preview for a single mesh vertex without bumping revision.
    */
   set_sculpt_preview_vertex(node_id: number, vertex_index: number, world_x: number, world_y: number): void;
   /**
+   * Clears a transient opacity preview for `node_id` and re-evaluates the DrawList.
+   */
+  clear_node_opacity_preview(node_id: number): void;
+  /**
+   * Packages the active rig into a minimal, pruned `HAYAT2D_RUNTIME` v1 JSON bundle for web players.
+   */
+  export_runtime_bundle_json(): string;
+  /**
    * Copied Float32Array of column-major 4x4 world matrix.
    */
   copy_draw_item_world_matrix(index: number): Float32Array;
+  /**
+   * Copied Uint32Array of authored triangle indices for hidden mask-only source item.
+   */
+  copy_mask_only_item_indices(index: number): Uint32Array;
   /**
    * Discards the transient runtime preview for a 2D parameter, restoring persisted defaults.
    */
@@ -182,10 +243,18 @@ export class HayatWasmEngine {
    */
   replace_texture_command_json(command_id: string, base_revision: number, actor_label: string, texture_id: number, width: number, height: number, straight_srgb_rgba: Uint8Array): string;
   /**
+   * Copied Float32Array of evaluated canonical XY positions for hidden mask-only source item.
+   */
+  copy_mask_only_item_positions(index: number): Float32Array;
+  /**
    * Applies an atomic, undoable `ImportPartLayer` command with binary RGBA bytes and Rust
    * alpha-contour auto-meshing so Studio can add PNG/WebP artwork layers without JSON bloat.
    */
   import_part_layer_command_json(command_id: string, base_revision: number, actor_label: string, name: string, parent_id: number | null | undefined, draw_order: number, width: number, height: number, pos_x: number, pos_y: number, target_width: number, opacity: number, visible: boolean, auto_mesh_density: number, straight_srgb_rgba: Uint8Array): string;
+  /**
+   * Copied Float32Array of column-major 4x4 world matrix for hidden mask-only source item.
+   */
+  copy_mask_only_item_world_matrix(index: number): Float32Array;
   /**
    * Constructs an engine handle preloaded with one of the canonical Slice 01–04 fixtures.
    */
@@ -202,8 +271,11 @@ export interface InitOutput {
   readonly memory: WebAssembly.Memory;
   readonly __wbg_hayatwasmengine_free: (a: number, b: number) => void;
   readonly hayatwasmengine_apply_command_json: (a: number, b: number, c: number) => [number, number, number, number];
+  readonly hayatwasmengine_clear_node_opacity_preview: (a: number, b: number) => [number, number];
+  readonly hayatwasmengine_clear_physics_rig_preview: (a: number, b: number) => [number, number];
   readonly hayatwasmengine_clear_sculpt_preview: (a: number) => [number, number];
   readonly hayatwasmengine_clear_timeline_playback: (a: number) => [number, number];
+  readonly hayatwasmengine_clear_warp_preview: (a: number) => [number, number];
   readonly hayatwasmengine_commit_parameter_default: (a: number, b: number) => [number, number, number, number];
   readonly hayatwasmengine_commit_parameter_keyform: (a: number, b: number) => [number, number, number, number];
   readonly hayatwasmengine_conventions_json: (a: number) => [number, number, number, number];
@@ -211,6 +283,10 @@ export interface InitOutput {
   readonly hayatwasmengine_copy_draw_item_positions: (a: number, b: number) => [number, number, number, number];
   readonly hayatwasmengine_copy_draw_item_uvs: (a: number, b: number) => [number, number, number, number];
   readonly hayatwasmengine_copy_draw_item_world_matrix: (a: number, b: number) => [number, number, number, number];
+  readonly hayatwasmengine_copy_mask_only_item_indices: (a: number, b: number) => [number, number, number, number];
+  readonly hayatwasmengine_copy_mask_only_item_positions: (a: number, b: number) => [number, number, number, number];
+  readonly hayatwasmengine_copy_mask_only_item_uvs: (a: number, b: number) => [number, number, number, number];
+  readonly hayatwasmengine_copy_mask_only_item_world_matrix: (a: number, b: number) => [number, number, number, number];
   readonly hayatwasmengine_copy_texture_rgba: (a: number, b: number) => [number, number, number, number];
   readonly hayatwasmengine_discard_parameter_2d_preview: (a: number, b: number) => [number, number, number, number];
   readonly hayatwasmengine_discard_parameter_preview: (a: number, b: number) => [number, number, number, number];
@@ -218,33 +294,43 @@ export interface InitOutput {
   readonly hayatwasmengine_draw_item_count: (a: number) => number;
   readonly hayatwasmengine_draw_item_meta_json: (a: number, b: number) => [number, number, number, number];
   readonly hayatwasmengine_evaluate: (a: number) => [number, number];
+  readonly hayatwasmengine_export_runtime_bundle_json: (a: number) => [number, number, number, number];
   readonly hayatwasmengine_from_document_json: (a: number, b: number) => [number, number, number];
   readonly hayatwasmengine_from_psd_bytes: (a: number, b: number, c: number, d: number, e: number) => [number, number, number];
+  readonly hayatwasmengine_from_runtime_bundle_json: (a: number, b: number) => [number, number, number];
   readonly hayatwasmengine_history_json: (a: number) => [number, number, number, number];
   readonly hayatwasmengine_import_part_layer_command_json: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number, m: number, n: number, o: number, p: number, q: number, r: number, s: number, t: number) => [number, number, number, number];
   readonly hayatwasmengine_is_physics_settled: (a: number) => number;
   readonly hayatwasmengine_last_import_report_json: (a: number) => [number, number, number, number];
+  readonly hayatwasmengine_mask_only_item_count: (a: number) => number;
+  readonly hayatwasmengine_mask_only_item_meta_json: (a: number, b: number) => [number, number, number, number];
   readonly hayatwasmengine_new: (a: number, b: number) => [number, number, number];
   readonly hayatwasmengine_parameters_2d_json: (a: number) => [number, number, number, number];
   readonly hayatwasmengine_parameters_json: (a: number) => [number, number, number, number];
   readonly hayatwasmengine_physics_rigs_json: (a: number) => [number, number, number, number];
   readonly hayatwasmengine_pick_vertex_at_world: (a: number, b: number, c: number, d: number, e: number) => [number, number, number];
+  readonly hayatwasmengine_pick_warp_handle_at_world: (a: number, b: number, c: number, d: number, e: number) => [number, number, number];
   readonly hayatwasmengine_project_id: (a: number) => [number, number];
   readonly hayatwasmengine_replace_texture_command_json: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number) => [number, number, number, number];
   readonly hayatwasmengine_reset_physics: (a: number) => [number, number];
+  readonly hayatwasmengine_runtime_export_stats_json: (a: number) => [number, number, number, number];
   readonly hayatwasmengine_scene_nodes_json: (a: number) => [number, number, number, number];
   readonly hayatwasmengine_scrub_timeline: (a: number, b: number) => [number, number, number, number];
   readonly hayatwasmengine_serialize_document_json: (a: number) => [number, number, number, number];
   readonly hayatwasmengine_set_node_opacity: (a: number, b: number, c: number) => [number, number];
+  readonly hayatwasmengine_set_node_opacity_preview: (a: number, b: number, c: number) => [number, number];
   readonly hayatwasmengine_set_node_transform: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number];
   readonly hayatwasmengine_set_parameter_2d_preview: (a: number, b: number, c: number, d: number) => [number, number, number, number];
   readonly hayatwasmengine_set_parameter_preview: (a: number, b: number, c: number) => [number, number, number, number];
   readonly hayatwasmengine_set_physics_enabled: (a: number, b: number) => [number, number];
+  readonly hayatwasmengine_set_physics_rig_preview: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number, number, number];
   readonly hayatwasmengine_set_sculpt_preview_vertex: (a: number, b: number, c: number, d: number, e: number) => [number, number];
+  readonly hayatwasmengine_set_warp_handle_preview: (a: number, b: number, c: number, d: number, e: number) => [number, number];
   readonly hayatwasmengine_step_simulation: (a: number, b: number, c: number) => [number, number];
   readonly hayatwasmengine_texture_meta_json: (a: number, b: number) => [number, number, number, number];
   readonly hayatwasmengine_timeline_json: (a: number) => [number, number, number, number];
   readonly hayatwasmengine_validate_mesh: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => [number, number, number];
+  readonly hayatwasmengine_warp_deformers_json: (a: number) => [number, number, number, number];
   readonly sample_psd_bytes: () => [number, number];
   readonly __wbindgen_export_0: WebAssembly.Table;
   readonly __wbindgen_free: (a: number, b: number, c: number) => void;

@@ -436,5 +436,151 @@ test('Slice 07: MCP agent tunes spring physics and authors/deletes timeline keyf
   }
 });
 
+test('Slice 09: MCP agent sets blend mode & clipping mask via exact 4-tool surface, rejects self-masking, and supports undo', async () => {
+  const engine = await HayatEngine.createFixture('coral-puppet');
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  const target = new DirectWasmTarget(engine, {
+    expectedToken: 's09-token',
+    providedToken: 's09-token',
+  });
+  const server = createHayatMcpServer(target, { agentLabel: 'Masking MCP Agent' });
+  const client = new Client({ name: 's09-mcp-client', version: '0.1.0' });
+
+  try {
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+
+    const listed = await client.listTools();
+    assert.equal(listed.tools.length, 4);
+
+    // Inspect exposes Eyes (node 6) clipped to Head (node 4) by default
+    const inspected = parseToolJson(
+      await client.callTool({ name: 'inspect_scene', arguments: {} })
+    );
+    const eyes = inspected.snapshot.nodes.find((n: { nodeId: number }) => n.nodeId === 6);
+    assert.equal(eyes.maskMode, 'mask');
+    assert.deepEqual(eyes.maskSourceIds, [4]);
+
+    // Set blend mode on Hair Crest (node 5) to screen
+    const blendRes = await client.callTool({
+      name: 'apply_parameter_command',
+      arguments: {
+        action: 'set_node_blend_mode',
+        command_id: 'mcp-s09-blend',
+        base_revision: 1,
+        node_id: 5,
+        blend_mode: 'screen',
+      },
+    });
+    assert.notEqual(blendRes.isError, true);
+    assert.equal(engine.getSceneNodes().find((n) => n.nodeId === 5)!.blendMode, 'screen');
+
+    // Set clipping mask on Hair Crest (node 5) to dodge_mask against Head (node 4)
+    const maskRes = await client.callTool({
+      name: 'apply_parameter_command',
+      arguments: {
+        action: 'set_node_masking',
+        command_id: 'mcp-s09-mask',
+        base_revision: 2,
+        node_id: 5,
+        mask_mode: 'dodge_mask',
+        mask_threshold: 0.45,
+        mask_source_ids: [4],
+      },
+    });
+    assert.notEqual(maskRes.isError, true);
+    assert.equal(engine.getSceneNodes().find((n) => n.nodeId === 5)!.maskMode, 'dodge_mask');
+
+    // Self-masking rejected atomically
+    const badRes = await client.callTool({
+      name: 'apply_parameter_command',
+      arguments: {
+        action: 'set_node_masking',
+        command_id: 'mcp-s09-bad-self',
+        base_revision: 3,
+        node_id: 5,
+        mask_mode: 'mask',
+        mask_threshold: 0.5,
+        mask_source_ids: [5],
+      },
+    });
+    assert.equal(badRes.isError, true);
+    assert.equal(parseToolJson(badRes).code, 'validation_error');
+
+    // Undo restores Hair Crest mask_mode to none
+    const undoRes = await client.callTool({
+      name: 'undo_command',
+      arguments: { command_id: 'mcp-s09-undo', base_revision: 3 },
+    });
+    assert.notEqual(undoRes.isError, true);
+    assert.equal(engine.getSceneNodes().find((n) => n.nodeId === 5)!.maskMode, 'none');
+  } finally {
+    await client.close();
+    await server.close();
+    engine.dispose();
+  }
+});
+
+test('Slice 10: MCP agent warps, resets, creates, and undoes Warp Deformer cages via exact 4-tool surface', async () => {
+  const engine = await HayatEngine.createFixture('coral-puppet');
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  const target = new DirectWasmTarget(engine, {
+    expectedToken: 's10-token',
+    providedToken: 's10-token',
+  });
+  const server = createHayatMcpServer(target, { agentLabel: 'Warp Cage MCP Agent' });
+  const client = new Client({ name: 's10-mcp-client', version: '0.1.0' });
+
+  try {
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+
+    const listed = await client.listTools();
+    assert.equal(listed.tools.length, 4);
+
+    const inspected = parseToolJson(
+      await client.callTool({ name: 'inspect_scene', arguments: {} })
+    );
+    assert.equal(inspected.snapshot.warpDeformers.length, 1);
+    const h7 = inspected.snapshot.warpDeformers[0].evaluatedPointsWorld[7] as [number, number];
+
+    const warpRes = await client.callTool({
+      name: 'apply_parameter_command',
+      arguments: {
+        action: 'set_warp_deformer_handles',
+        command_id: 'mcp-s10-warp',
+        base_revision: 1,
+        deformer_id: 1,
+        warp_edits: [{ handle_index: 7, world_position: [h7[0] + 0.25, h7[1] + 0.18] }],
+      },
+    });
+    assert.notEqual(warpRes.isError, true);
+    assert.ok(Math.abs(engine.getWarpDeformers()[0].baseOffsets[7][0] - 0.25) < 1e-4);
+
+    const resetRes = await client.callTool({
+      name: 'apply_parameter_command',
+      arguments: {
+        action: 'reset_warp_deformer',
+        command_id: 'mcp-s10-reset',
+        base_revision: 2,
+        deformer_id: 1,
+      },
+    });
+    assert.notEqual(resetRes.isError, true);
+    assert.ok(Math.abs(engine.getWarpDeformers()[0].baseOffsets[7][0]) < 1e-5);
+
+    const undoRes = await client.callTool({
+      name: 'undo_command',
+      arguments: { command_id: 'mcp-s10-undo', base_revision: 3 },
+    });
+    assert.notEqual(undoRes.isError, true);
+    assert.ok(Math.abs(engine.getWarpDeformers()[0].baseOffsets[7][0] - 0.25) < 1e-4);
+  } finally {
+    await client.close();
+    await server.close();
+    engine.dispose();
+  }
+});
+
+
+
 
 

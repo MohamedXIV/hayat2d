@@ -51,6 +51,18 @@ export const BridgeCommandPayloadSchema = z.discriminatedUnion('type', [
     draw_order: z.number().int(),
   }),
   z.object({
+    type: z.literal('set_node_blend_mode'),
+    node_id: z.number().int().positive(),
+    blend_mode: z.enum(['normal', 'multiply', 'screen', 'additive']),
+  }),
+  z.object({
+    type: z.literal('set_node_masking'),
+    node_id: z.number().int().positive(),
+    mask_mode: z.enum(['none', 'mask', 'dodge_mask']),
+    mask_threshold: FiniteNumber,
+    mask_source_ids: z.array(z.number().int().positive()),
+  }),
+  z.object({
     type: z.literal('reparent_node'),
     node_id: z.number().int().positive(),
     parent_id: z.number().int().positive().nullable(),
@@ -112,6 +124,41 @@ export const BridgeCommandPayloadSchema = z.discriminatedUnion('type', [
     clip_id: z.number().int().positive(),
     track_id: z.string().trim().min(1).max(64),
     time: FiniteNumber,
+  }),
+  z.object({
+    type: z.literal('create_warp_deformer'),
+    name: z.string().trim().min(1).max(64),
+    parent_node_id: z.number().int().positive().nullable().optional(),
+    target_node_ids: z.array(z.number().int().positive()),
+    cols: z.number().int().min(2).max(8),
+    rows: z.number().int().min(2).max(8),
+    bounds: z.tuple([FiniteNumber, FiniteNumber, FiniteNumber, FiniteNumber]).nullable().optional(),
+  }),
+  z.object({
+    type: z.literal('set_warp_deformer_handles'),
+    deformer_id: z.number().int().positive(),
+    edits: z
+      .array(
+        z.object({
+          handle_index: z.number().int().min(0),
+          world_position: z.tuple([FiniteNumber, FiniteNumber]),
+        })
+      )
+      .min(1),
+  }),
+  z.object({
+    type: z.literal('set_warp_deformer_config'),
+    deformer_id: z.number().int().positive(),
+    enabled: z.boolean(),
+    target_node_ids: z.array(z.number().int().positive()),
+  }),
+  z.object({
+    type: z.literal('reset_warp_deformer'),
+    deformer_id: z.number().int().positive(),
+  }),
+  z.object({
+    type: z.literal('delete_warp_deformer'),
+    deformer_id: z.number().int().positive(),
   }),
   z.object({
     type: z.literal('undo'),

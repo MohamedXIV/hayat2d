@@ -19,6 +19,7 @@ const TOOL_LABELS: Record<ActiveTool, string> = {
   select: 'Select / Transform',
   deform: 'Parameter Deform',
   sculpt: 'Sculpt Vertices (Drag Mesh)',
+  warp: 'Warp Cage (Drag Lattice Handles)',
   pan: 'Pan Canvas (Space+Drag)',
 };
 

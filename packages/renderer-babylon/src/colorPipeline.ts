@@ -99,3 +99,132 @@ export function unpremultiplyLinearToStraightSrgbU8(
     Math.min(255, Math.max(0, Math.round(a * 255))),
   ];
 }
+
+/**
+ * Converts a WebGL bottom-up linear premultiplied framebuffer buffer (Float32 or Uint8)
+ * into a canonical top-left straight-alpha 8-bit sRGB `Uint8ClampedArray` suitable for
+ * Canvas2D `ImageData` and halo-free transparent PNG / sprite sheet export.
+ */
+export function convertLinearPremulBufferToTopLeftStraightSrgb(
+  bottomUpSrc: Float32Array | Uint8Array,
+  width: number,
+  height: number,
+  isFloat: boolean
+): Uint8ClampedArray {
+  const out = new Uint8ClampedArray(width * height * 4);
+  const inv255 = 1 / 255;
+  for (let y = 0; y < height; y++) {
+    const srcRow = (height - 1 - y) * width * 4;
+    const dstRow = y * width * 4;
+    for (let x = 0; x < width; x++) {
+      const s = srcRow + x * 4;
+      const d = dstRow + x * 4;
+      const r = isFloat ? bottomUpSrc[s] : bottomUpSrc[s] * inv255;
+      const g = isFloat ? bottomUpSrc[s + 1] : bottomUpSrc[s + 1] * inv255;
+      const b = isFloat ? bottomUpSrc[s + 2] : bottomUpSrc[s + 2] * inv255;
+      const a = isFloat ? bottomUpSrc[s + 3] : bottomUpSrc[s + 3] * inv255;
+      const [sr, sg, sb, sa] = unpremultiplyLinearToStraightSrgbU8([r, g, b, a]);
+      out[d] = sr;
+      out[d + 1] = sg;
+      out[d + 2] = sb;
+      out[d + 3] = sa;
+    }
+  }
+  return out;
+}
+
+export type LinearBlendMode = 'normal' | 'multiply' | 'screen' | 'additive';
+
+export interface GlBlendFactors {
+  srcRgb: number;
+  dstRgb: number;
+  srcAlpha: number;
+  dstAlpha: number;
+}
+
+// Standard WebGL2 enum constants (matching WebGL2RenderingContext)
+const GL_ONE = 0x0001;
+const GL_ONE_MINUS_SRC_ALPHA = 0x0303;
+const GL_DST_COLOR = 0x0306;
+const GL_ONE_MINUS_DST_COLOR = 0x0307;
+
+/**
+ * Returns exact WebGL2 `blendFuncSeparate` factors for linear premultiplied compositing.
+ * Transparent source texels (`src = [0, 0, 0, 0]`) leave the destination buffer completely
+ * untouched under every blend mode (avoiding dark bounding-box artifacts under Multiply).
+ */
+export function getLinearPremulBlendFactors(mode: LinearBlendMode): GlBlendFactors {
+  switch (mode) {
+    case 'multiply':
+      return {
+        srcRgb: GL_DST_COLOR,
+        dstRgb: GL_ONE_MINUS_SRC_ALPHA,
+        srcAlpha: GL_ONE,
+        dstAlpha: GL_ONE_MINUS_SRC_ALPHA,
+      };
+    case 'screen':
+      return {
+        srcRgb: GL_ONE_MINUS_DST_COLOR,
+        dstRgb: GL_ONE,
+        srcAlpha: GL_ONE,
+        dstAlpha: GL_ONE_MINUS_SRC_ALPHA,
+      };
+    case 'additive':
+      return {
+        srcRgb: GL_ONE,
+        dstRgb: GL_ONE,
+        srcAlpha: GL_ONE,
+        dstAlpha: GL_ONE_MINUS_SRC_ALPHA,
+      };
+    case 'normal':
+    default:
+      return {
+        srcRgb: GL_ONE,
+        dstRgb: GL_ONE_MINUS_SRC_ALPHA,
+        srcAlpha: GL_ONE,
+        dstAlpha: GL_ONE_MINUS_SRC_ALPHA,
+      };
+  }
+}
+
+/**
+ * Pure reference evaluator matching `getLinearPremulBlendFactors` in linear premultiplied space.
+ */
+export function blendLinearPremul(
+  mode: LinearBlendMode,
+  srcPremul: [number, number, number, number],
+  dstPremul: [number, number, number, number]
+): [number, number, number, number] {
+  const [sr, sg, sb, sa] = srcPremul;
+  const [dr, dg, db, da] = dstPremul;
+  const invSa = 1 - sa;
+  const outA = Math.min(1, Math.max(0, sa + da * invSa));
+
+  switch (mode) {
+    case 'multiply':
+      return [
+        sr * dr + dr * invSa,
+        sg * dg + dg * invSa,
+        sb * db + db * invSa,
+        outA,
+      ];
+    case 'screen':
+      return [
+        sr * (1 - dr) + dr,
+        sg * (1 - dg) + dg,
+        sb * (1 - db) + db,
+        outA,
+      ];
+    case 'additive':
+      return [sr + dr, sg + dg, sb + db, outA];
+    case 'normal':
+    default:
+      return [
+        sr + dr * invSa,
+        sg + dg * invSa,
+        sb + db * invSa,
+        outA,
+      ];
+  }
+}
+

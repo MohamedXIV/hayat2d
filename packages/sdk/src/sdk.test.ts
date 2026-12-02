@@ -796,5 +796,296 @@ test('Slice 07 WASM/SDK parity: deterministic spring physics, timeline playback/
   }
 });
 
+test('Live transient opacity & physics previews update DrawList and rigs without bumping revision', async () => {
+  const engine = await HayatEngine.createFixture('coral-puppet');
+  try {
+    const rev0 = engine.getDocumentRevision();
+    engine.setNodeOpacityPreview(1, 0.42);
+    assert.equal(engine.getDocumentRevision(), rev0);
+    const torsoItem = engine.getDrawList().items.find((i) => i.nodeId === 1)!;
+    assertClose(torsoItem.opacity, 0.42, 'preview torso opacity');
+    assertClose(
+      engine.getSceneNodes().find((n) => n.nodeId === 1)!.opacity,
+      1.0,
+      'persisted opacity'
+    );
+
+    engine.clearNodeOpacityPreview(1);
+    assertClose(
+      engine.getDrawList().items.find((i) => i.nodeId === 1)!.opacity,
+      1.0,
+      'restored torso opacity'
+    );
+
+    const prevRig = engine.setPhysicsRigPreview({
+      rigId: 1,
+      enabled: true,
+      stiffness: 88,
+      damping: 4.2,
+      inputGain: 0.62,
+      velocityGain: 0.5,
+    });
+    assert.equal(engine.getDocumentRevision(), rev0);
+    assertClose(prevRig.stiffness, 88, 'preview rig stiffness');
+    assertClose(engine.getPhysicsRigs()[0].inputGain, 0.62, 'preview rig inputGain');
+
+    engine.clearPhysicsRigPreview(1);
+    assertClose(engine.getPhysicsRigs()[0].stiffness, 46, 'restored rig stiffness');
+  } finally {
+    engine.dispose();
+  }
+});
+
+test('Slice 08 WASM/SDK parity: HAYAT2D_RUNTIME v1 bundle export, stats, hydration, and validation', async () => {
+  const engine = await HayatEngine.createFixture('coral-puppet');
+  try {
+    const stats = engine.getRuntimeExportStats();
+    assert.equal(stats.partCount, 6);
+    assert.equal(stats.textureCount, 6);
+    assert.equal(stats.meshCount, 6);
+    assert.equal(stats.parameter1DCount, 3);
+    assert.equal(stats.parameter2DCount, 1);
+    assert.equal(stats.physicsRigCount, 1);
+    assert.equal(stats.clipCount, 1);
+    assert.equal(stats.prunedTextures, 0);
+    assert.equal(stats.prunedMeshes, 0);
+
+    const bundleJson = engine.exportRuntimeBundleJson();
+    const parsed = JSON.parse(bundleJson) as { magic: string; format_version: number };
+    assert.equal(parsed.magic, 'HAYAT2D_RUNTIME');
+    assert.equal(parsed.format_version, 1);
+
+    const player = await HayatEngine.fromRuntimeBundleJson(bundleJson);
+    try {
+      assert.equal(player.getProjectId(), engine.getProjectId());
+      assert.equal(player.getDrawList().items.length, 6);
+      assert.equal(player.getPhysicsRigs().length, 1);
+      assert.equal(player.getTimeline()?.tracks.length, 4);
+      player.stepSimulation(0.05, true);
+      assert.ok((player.getTimeline()?.currentTime ?? 0) > 0.04);
+    } finally {
+      player.dispose();
+    }
+
+    await assert.rejects(
+      () => HayatEngine.fromRuntimeBundleJson(bundleJson.replace('HAYAT2D_RUNTIME', 'BAD_MAGIC')),
+      (err: unknown) => err instanceof HayatSdkError && err.code === 'CORE_VALIDATION_ERROR'
+    );
+  } finally {
+    engine.dispose();
+  }
+});
+
+test('Slice 09 WASM/SDK parity: stencil clipping masks, hidden maskOnlyItems, linear blend modes, and undo/roundtrip', async () => {
+  const { COMMAND_SCHEMA_VERSION, HayatCommandError } = await import('./index');
+  const engine = await HayatEngine.createFixture('clipping-mask-blend');
+  try {
+    const dl = engine.getDrawList();
+    assert.equal(dl.items.length, 7);
+    assert.equal(dl.maskOnlyItems.length, 1);
+    assert.equal(dl.maskOnlyItems[0].nodeId, 4);
+
+    const stripe = dl.items.find((i) => i.nodeId === 3)!;
+    assert.equal(stripe.maskMode, 'mask');
+    assert.deepEqual(stripe.maskSourceIds, [2]);
+    assert.equal(dl.items.find((i) => i.nodeId === 5)!.maskMode, 'dodge_mask');
+    assert.equal(dl.items.find((i) => i.nodeId === 6)!.blendMode, 'multiply');
+    assert.equal(dl.items.find((i) => i.nodeId === 7)!.blendMode, 'screen');
+    assert.equal(dl.items.find((i) => i.nodeId === 8)!.blendMode, 'additive');
+
+    // Apply canonical blend mode & masking commands
+    engine.applyCommand({
+      version: COMMAND_SCHEMA_VERSION,
+      command_id: 's09-sdk-blend',
+      project_id: engine.getProjectId(),
+      base_revision: engine.getDocumentRevision(),
+      actor: { kind: 'human', label: 'Human' },
+      payload: { type: 'set_node_blend_mode', node_id: 3, blend_mode: 'additive' },
+    });
+    assert.equal(engine.getSceneNodes().find((n) => n.nodeId === 3)!.blendMode, 'additive');
+
+    engine.applyCommand({
+      version: COMMAND_SCHEMA_VERSION,
+      command_id: 's09-sdk-mask',
+      project_id: engine.getProjectId(),
+      base_revision: engine.getDocumentRevision(),
+      actor: { kind: 'human', label: 'Human' },
+      payload: {
+        type: 'set_node_masking',
+        node_id: 3,
+        mask_mode: 'dodge_mask',
+        mask_threshold: 0.4,
+        mask_source_ids: [2, 4],
+      },
+    });
+    const updated3 = engine.getSceneNodes().find((n) => n.nodeId === 3)!;
+    assert.equal(updated3.maskMode, 'dodge_mask');
+    assertClose(updated3.maskThreshold, 0.4, 'maskThreshold');
+    assert.deepEqual(updated3.maskSourceIds, [2, 4]);
+
+    // Self-masking rejected atomically
+    assert.throws(
+      () =>
+        engine.applyCommand({
+          version: COMMAND_SCHEMA_VERSION,
+          command_id: 's09-sdk-self-mask',
+          project_id: engine.getProjectId(),
+          base_revision: engine.getDocumentRevision(),
+          actor: { kind: 'mcp_agent', label: 'MCP Agent' },
+          payload: {
+            type: 'set_node_masking',
+            node_id: 3,
+            mask_mode: 'mask',
+            mask_threshold: 0.5,
+            mask_source_ids: [3],
+          },
+        }),
+      (err: unknown) =>
+        err instanceof HayatCommandError && err.rejection.code === 'validation_error'
+    );
+
+    // Runtime bundle round-trip preserves blend modes & clipping masks
+    const bundleJson = engine.exportRuntimeBundleJson();
+    const player = await HayatEngine.fromRuntimeBundleJson(bundleJson);
+    try {
+      const pdl = player.getDrawList();
+      assert.equal(pdl.maskOnlyItems.length, 1);
+      const p3 = pdl.items.find((i) => i.nodeId === 3)!;
+      assert.equal(p3.blendMode, 'additive');
+      assert.equal(p3.maskMode, 'dodge_mask');
+      assert.deepEqual(p3.maskSourceIds, [2, 4]);
+    } finally {
+      player.dispose();
+    }
+
+    // Undo reverts masking
+    engine.applyCommand({
+      version: COMMAND_SCHEMA_VERSION,
+      command_id: 's09-sdk-undo',
+      project_id: engine.getProjectId(),
+      base_revision: engine.getDocumentRevision(),
+      actor: { kind: 'human', label: 'Human' },
+      payload: { type: 'undo' },
+    });
+    assert.equal(engine.getSceneNodes().find((n) => n.nodeId === 3)!.maskMode, 'mask');
+  } finally {
+    engine.dispose();
+  }
+});
+
+test('Slice 10 WASM/SDK parity: hierarchical Warp Deformer cages, handle picking, live preview, multi-part warp, and round-trips', async () => {
+  const { COMMAND_SCHEMA_VERSION, HayatCommandError } = await import('./index');
+  const engine = await HayatEngine.createFixture('coral-puppet');
+  try {
+    const warps0 = engine.getWarpDeformers();
+    assert.equal(warps0.length, 1);
+    assert.equal(warps0[0].deformerId, 1);
+    assert.equal(warps0[0].cols, 3);
+    assert.equal(warps0[0].rows, 3);
+    assert.equal(warps0[0].evaluatedPointsWorld.length, 9);
+    assert.deepEqual(warps0[0].targetNodeIds, [4, 5, 6]);
+    assert.equal(engine.inspectScene().warpDeformers.length, 1);
+
+    const beforeHead = new Float32Array(
+      engine.getDrawList().items.find((i) => i.nodeId === 4)!.positions
+    );
+    const beforeHair = new Float32Array(
+      engine.getDrawList().items.find((i) => i.nodeId === 5)!.positions
+    );
+
+    const h7 = warps0[0].evaluatedPointsWorld[7];
+    const picked = engine.pickWarpHandleAtWorld(1, h7[0] + 0.01, h7[1] - 0.01, 0.08);
+    assert.equal(picked, 7);
+
+    // Transient preview moves Head & Hair without bumping revision
+    const rev0 = engine.getDocumentRevision();
+    const target: [number, number] = [h7[0] + 0.3, h7[1] + 0.2];
+    engine.setWarpHandlePreview(1, 7, target[0], target[1]);
+    assert.equal(engine.getDocumentRevision(), rev0);
+    const previewHair = engine.getDrawList().items.find((i) => i.nodeId === 5)!.positions;
+    let maxHairShift = 0;
+    for (let i = 0; i < beforeHair.length; i += 2) {
+      maxHairShift = Math.max(
+        maxHairShift,
+        Math.hypot(previewHair[i] - beforeHair[i], previewHair[i + 1] - beforeHair[i + 1])
+      );
+    }
+    assert.ok(maxHairShift > 0.15, `expected warp preview to move Hair Crest (shift=${maxHairShift})`);
+    engine.clearWarpPreview();
+
+    // Commit handle warp via canonical command
+    engine.applyCommand({
+      version: COMMAND_SCHEMA_VERSION,
+      command_id: 's10-sdk-warp-commit',
+      project_id: engine.getProjectId(),
+      base_revision: rev0,
+      actor: { kind: 'human', label: 'Human' },
+      payload: {
+        type: 'set_warp_deformer_handles',
+        deformer_id: 1,
+        edits: [{ handle_index: 7, world_position: target }],
+      },
+    });
+    assert.equal(engine.getDocumentRevision(), rev0 + 1);
+    const afterHead = engine.getDrawList().items.find((i) => i.nodeId === 4)!.positions;
+    let maxHeadShift = 0;
+    for (let i = 0; i < beforeHead.length; i += 2) {
+      maxHeadShift = Math.max(
+        maxHeadShift,
+        Math.hypot(afterHead[i] - beforeHead[i], afterHead[i + 1] - beforeHead[i + 1])
+      );
+    }
+    assert.ok(maxHeadShift > 0.1, `expected committed warp to deform Head (shift=${maxHeadShift})`);
+
+    // Out-of-bounds handle index rejected atomically
+    assert.throws(
+      () =>
+        engine.applyCommand({
+          version: COMMAND_SCHEMA_VERSION,
+          command_id: 's10-sdk-bad-handle',
+          project_id: engine.getProjectId(),
+          base_revision: engine.getDocumentRevision(),
+          actor: { kind: 'mcp_agent', label: 'MCP Agent' },
+          payload: {
+            type: 'set_warp_deformer_handles',
+            deformer_id: 1,
+            edits: [{ handle_index: 42, world_position: [0, 0] }],
+          },
+        }),
+      (err: unknown) =>
+        err instanceof HayatCommandError && err.rejection.code === 'validation_error'
+    );
+
+    // Runtime bundle round-trip preserves warp deformer & deformed vertices
+    const stats = engine.getRuntimeExportStats();
+    assert.equal(stats.warpDeformerCount, 1);
+    const bundleJson = engine.exportRuntimeBundleJson();
+    const player = await HayatEngine.fromRuntimeBundleJson(bundleJson);
+    try {
+      assert.equal(player.getWarpDeformers().length, 1);
+      assertClose(player.getWarpDeformers()[0].evaluatedPointsWorld[7][0], target[0], 'rt h7 x');
+      assertClose(player.getWarpDeformers()[0].evaluatedPointsWorld[7][1], target[1], 'rt h7 y');
+    } finally {
+      player.dispose();
+    }
+
+    // Undo restores neutral offsets cleanly
+    engine.applyCommand({
+      version: COMMAND_SCHEMA_VERSION,
+      command_id: 's10-sdk-undo',
+      project_id: engine.getProjectId(),
+      base_revision: engine.getDocumentRevision(),
+      actor: { kind: 'human', label: 'Human' },
+      payload: { type: 'undo' },
+    });
+    assertClose(engine.getWarpDeformers()[0].baseOffsets[7][0], 0, 'undone offset x');
+    assertClose(engine.getWarpDeformers()[0].baseOffsets[7][1], 0, 'undone offset y');
+  } finally {
+    engine.dispose();
+  }
+});
+
+
+
 
 

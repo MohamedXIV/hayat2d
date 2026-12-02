@@ -1,4 +1,6 @@
-use crate::ids::{ClipId, MeshId, NodeId, Param2DId, ParamId, PhysicsRigId, TextureId};
+use crate::ids::{
+    ClipId, MeshId, NodeId, Param2DId, ParamId, PhysicsRigId, TextureId, WarpDeformerId,
+};
 use std::fmt;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -39,6 +41,15 @@ pub enum CoreError {
     InvalidPhysicsRig { rig_id: PhysicsRigId, message: String },
     UnknownClip { clip_id: ClipId },
     InvalidClip { clip_id: ClipId, message: String },
+    InvalidMaskThreshold { node_id: NodeId, threshold: f32 },
+    SelfMasking { node_id: NodeId },
+    UnknownWarpDeformer { deformer_id: WarpDeformerId },
+    InvalidWarpDeformer { deformer_id: WarpDeformerId, message: String },
+    WarpHandleIndexOutOfBounds {
+        deformer_id: WarpDeformerId,
+        handle_index: usize,
+        handle_count: usize,
+    },
 }
 
 impl fmt::Display for CoreError {
@@ -157,6 +168,34 @@ impl fmt::Display for CoreError {
             }
             Self::InvalidClip { clip_id, message } => {
                 write!(f, "{clip_id} is invalid: {message}")
+            }
+            Self::InvalidMaskThreshold { node_id, threshold } => {
+                write!(
+                    f,
+                    "{node_id} mask threshold ({threshold}) must be finite and within [0.01, 0.99]"
+                )
+            }
+            Self::SelfMasking { node_id } => {
+                write!(f, "{node_id} cannot reference itself as a clipping mask source")
+            }
+            Self::UnknownWarpDeformer { deformer_id } => {
+                write!(f, "referenced {deformer_id} does not exist")
+            }
+            Self::InvalidWarpDeformer {
+                deformer_id,
+                message,
+            } => {
+                write!(f, "{deformer_id} is invalid: {message}")
+            }
+            Self::WarpHandleIndexOutOfBounds {
+                deformer_id,
+                handle_index,
+                handle_count,
+            } => {
+                write!(
+                    f,
+                    "{deformer_id} handle index {handle_index} is out of bounds for {handle_count} handles"
+                )
             }
         }
     }

@@ -1,3 +1,4 @@
+use crate::draw_list::{BlendMode, MaskMode, DEFAULT_MASK_THRESHOLD};
 use crate::error::CoreError;
 use crate::ids::{MeshId, NodeId, Param2DId, ParamId, TextureId};
 use crate::math::Transform2D;
@@ -84,6 +85,10 @@ pub fn asymmetric_quad_fixture() -> Result<CoreDocument, CoreError> {
         linear_tint: [1.0, 1.0, 1.0],
         opacity: 1.0,
         visible: true,
+        blend_mode: BlendMode::Normal,
+        mask_mode: MaskMode::None,
+        mask_threshold: DEFAULT_MASK_THRESHOLD,
+        mask_source_ids: Vec::new(),
     })?;
     Ok(doc)
 }
@@ -113,6 +118,10 @@ pub fn alpha_red_over_blue_fixture() -> Result<CoreDocument, CoreError> {
         linear_tint: [1.0, 1.0, 1.0],
         opacity: 1.0,
         visible: true,
+        blend_mode: BlendMode::Normal,
+        mask_mode: MaskMode::None,
+        mask_threshold: DEFAULT_MASK_THRESHOLD,
+        mask_source_ids: Vec::new(),
     })?;
     doc.add_node(SceneNode {
         id: NodeId(2),
@@ -125,6 +134,10 @@ pub fn alpha_red_over_blue_fixture() -> Result<CoreDocument, CoreError> {
         linear_tint: [1.0, 1.0, 1.0],
         opacity: 0.5,
         visible: true,
+        blend_mode: BlendMode::Normal,
+        mask_mode: MaskMode::None,
+        mask_threshold: DEFAULT_MASK_THRESHOLD,
+        mask_source_ids: Vec::new(),
     })?;
     Ok(doc)
 }
@@ -147,6 +160,10 @@ pub fn linear_white_over_black_fixture() -> Result<CoreDocument, CoreError> {
         linear_tint: [1.0, 1.0, 1.0],
         opacity: 1.0,
         visible: true,
+        blend_mode: BlendMode::Normal,
+        mask_mode: MaskMode::None,
+        mask_threshold: DEFAULT_MASK_THRESHOLD,
+        mask_source_ids: Vec::new(),
     })?;
     doc.add_node(SceneNode {
         id: NodeId(2),
@@ -159,6 +176,10 @@ pub fn linear_white_over_black_fixture() -> Result<CoreDocument, CoreError> {
         linear_tint: [1.0, 1.0, 1.0],
         opacity: 0.5,
         visible: true,
+        blend_mode: BlendMode::Normal,
+        mask_mode: MaskMode::None,
+        mask_threshold: DEFAULT_MASK_THRESHOLD,
+        mask_source_ids: Vec::new(),
     })?;
     Ok(doc)
 }
@@ -180,6 +201,10 @@ pub fn half_alpha_red_transparent_fixture() -> Result<CoreDocument, CoreError> {
         linear_tint: [1.0, 1.0, 1.0],
         opacity: 0.5,
         visible: true,
+        blend_mode: BlendMode::Normal,
+        mask_mode: MaskMode::None,
+        mask_threshold: DEFAULT_MASK_THRESHOLD,
+        mask_source_ids: Vec::new(),
     })?;
     Ok(doc)
 }
@@ -201,6 +226,10 @@ pub fn transparent_edge_filtering_fixture() -> Result<CoreDocument, CoreError> {
         linear_tint: [1.0, 1.0, 1.0],
         opacity: 1.0,
         visible: true,
+        blend_mode: BlendMode::Normal,
+        mask_mode: MaskMode::None,
+        mask_threshold: DEFAULT_MASK_THRESHOLD,
+        mask_source_ids: Vec::new(),
     })?;
     Ok(doc)
 }
@@ -298,6 +327,10 @@ pub fn deformable_bend_3x3_fixture() -> Result<CoreDocument, CoreError> {
         linear_tint: [1.0, 1.0, 1.0],
         opacity: 1.0,
         visible: true,
+        blend_mode: BlendMode::Normal,
+        mask_mode: MaskMode::None,
+        mask_threshold: DEFAULT_MASK_THRESHOLD,
+        mask_source_ids: Vec::new(),
     })?;
 
     let bend_param = Parameter1D::new(
@@ -632,7 +665,9 @@ pub fn coral_puppet_fixture() -> Result<CoreDocument, CoreError> {
 
     doc.add_mesh(rect_quad_mesh(MeshId(2), -0.46, 0.16, -0.46, 0.16)?)?;
     doc.add_mesh(rect_quad_mesh(MeshId(3), -0.16, 0.46, -0.46, 0.16)?)?;
-    doc.add_mesh(grid_3x3_rect_mesh(MeshId(4), -0.58, 0.58, -0.14, 0.94)?)?;
+    let head_mesh = grid_3x3_rect_mesh(MeshId(4), -0.58, 0.58, -0.14, 0.94)?;
+    let head_rest = head_mesh.positions.clone();
+    doc.add_mesh(head_mesh)?;
 
     let hair_mesh = grid_3x3_rect_mesh(MeshId(5), -0.74, 0.74, -0.26, 0.54)?;
     let hair_rest = hair_mesh.positions.clone();
@@ -660,6 +695,10 @@ pub fn coral_puppet_fixture() -> Result<CoreDocument, CoreError> {
         linear_tint: [1.0, 1.0, 1.0],
         opacity: 1.0,
         visible: true,
+        blend_mode: BlendMode::Normal,
+        mask_mode: MaskMode::None,
+        mask_threshold: DEFAULT_MASK_THRESHOLD,
+        mask_source_ids: Vec::new(),
     })?;
 
     doc.add_node(SceneNode {
@@ -673,6 +712,10 @@ pub fn coral_puppet_fixture() -> Result<CoreDocument, CoreError> {
         linear_tint: [1.0, 1.0, 1.0],
         opacity: 1.0,
         visible: true,
+        blend_mode: BlendMode::Normal,
+        mask_mode: MaskMode::None,
+        mask_threshold: DEFAULT_MASK_THRESHOLD,
+        mask_source_ids: Vec::new(),
     })?;
 
     doc.add_node(SceneNode {
@@ -686,6 +729,10 @@ pub fn coral_puppet_fixture() -> Result<CoreDocument, CoreError> {
         linear_tint: [1.0, 1.0, 1.0],
         opacity: 1.0,
         visible: true,
+        blend_mode: BlendMode::Normal,
+        mask_mode: MaskMode::None,
+        mask_threshold: DEFAULT_MASK_THRESHOLD,
+        mask_source_ids: Vec::new(),
     })?;
 
     doc.add_node(SceneNode {
@@ -699,6 +746,10 @@ pub fn coral_puppet_fixture() -> Result<CoreDocument, CoreError> {
         linear_tint: [1.0, 1.0, 1.0],
         opacity: 1.0,
         visible: true,
+        blend_mode: BlendMode::Normal,
+        mask_mode: MaskMode::None,
+        mask_threshold: DEFAULT_MASK_THRESHOLD,
+        mask_source_ids: Vec::new(),
     })?;
 
     doc.add_node(SceneNode {
@@ -712,6 +763,10 @@ pub fn coral_puppet_fixture() -> Result<CoreDocument, CoreError> {
         linear_tint: [1.0, 1.0, 1.0],
         opacity: 1.0,
         visible: true,
+        blend_mode: BlendMode::Normal,
+        mask_mode: MaskMode::None,
+        mask_threshold: DEFAULT_MASK_THRESHOLD,
+        mask_source_ids: Vec::new(),
     })?;
 
     doc.add_node(SceneNode {
@@ -725,6 +780,10 @@ pub fn coral_puppet_fixture() -> Result<CoreDocument, CoreError> {
         linear_tint: [1.0, 1.0, 1.0],
         opacity: 1.0,
         visible: true,
+        blend_mode: BlendMode::Normal,
+        mask_mode: MaskMode::Mask,
+        mask_threshold: DEFAULT_MASK_THRESHOLD,
+        mask_source_ids: vec![NodeId(4)],
     })?;
 
     // Parameter 1: Hair Sway [-1, 1] on Hair Crest (NodeId 5)
@@ -816,46 +875,84 @@ pub fn coral_puppet_fixture() -> Result<CoreDocument, CoreError> {
         ],
     )?)?;
 
-    // Parameter 2D (Slice 06): Head Angle XY [-1, 1] x [-1, 1] 3x3 bilinear rigging pad
-    // Drives Head (tilt + subtle turn), Eyes (2.5D face-tracking parallax), and Hair Crest (sway + warp)
+    // Parameter 2D (Slice 06): Head Angle XY [-1, 1] x [-1, 1] 3x3 bilinear rigging pad.
+    // Follows Live2D/Inochi2D 2.5D spherical head-turn principles:
+    // - Head mesh warps its front facial plane (smile + cheeks) WITH gaze while outer ears/contour
+    //   counter-parallax subtly, preserving head volume and preventing eye-to-mouth collisions.
+    // - Eyes shift in lockstep with the facial plane + perspective foreshortening across the curve.
+    // - Hair Crest adds organic depth separation and sweeping tip warp.
     let knots = vec![-1.0f32, 0.0, 1.0];
     let mut head_grid = Vec::with_capacity(9);
+    let mut head_mesh_grid = Vec::with_capacity(9);
     let mut eyes_grid = Vec::with_capacity(9);
+    let mut eyes_mesh_grid = Vec::with_capacity(9);
     let mut hair_xform_grid = Vec::with_capacity(9);
     let mut hair_mesh_grid = Vec::with_capacity(9);
 
     for &ky in &knots {
         for &kx in &knots {
-            // Head (Node 4): subtle 2.5D turn translation, gentle Z-tilt, slight foreshortening
+            // Head (Node 4): subtle 2.5D neck pivot turn, gentle Z-tilt, slight volume foreshortening
             head_grid.push(TransformDelta2D::new(
-                [kx * 0.06, ky * 0.04],
-                -kx * 0.14,
-                [-kx.abs() * 0.035, -ky.abs() * 0.02],
+                [kx * 0.055, ky * 0.035],
+                -kx * 0.12,
+                [-kx.abs() * 0.03, -ky.abs() * 0.02],
             ));
-            // Eyes (Node 6): expressive parallax shift across the face contour
+            // Head 2.5D spherical facial-plane warp: interior face (smile & cheeks) shifts with
+            // gaze while outer ears/head rim stay grounded with subtle counter-parallax.
+            let head_warp: Vec<[f32; 2]> = head_rest
+                .iter()
+                .map(|[x, y]| {
+                    let nx = *x / 0.58;
+                    let ny = (*y - 0.40) / 0.54;
+                    let r2 = nx * nx + ny * ny;
+                    let front = (-1.6 * r2).exp();
+                    [
+                        kx * 0.088 * front - kx * 0.014 * (1.0 - front),
+                        ky * 0.062 * front - ky * 0.010 * (1.0 - front),
+                    ]
+                })
+                .collect();
+            head_mesh_grid.push(head_warp);
+
+            // Eyes (Node 6): calibrated to travel cohesively with the warped facial plane above
+            // the smile (never dropping onto the mouth at extreme angles), with 2.5D foreshortening
             eyes_grid.push(TransformDelta2D::new(
-                [kx * 0.13, ky * 0.08],
+                [kx * 0.066, ky * 0.038],
                 0.0,
-                [-kx.abs() * 0.05, -ky.abs() * 0.04],
+                [-kx.abs() * 0.09, -ky.abs() * 0.06],
             ));
-            // Hair Crest (Node 5): counter-parallax + dynamic secondary tilt
+            // Eyes perspective mesh warp: slight far-side eye compression and latitude curve
+            let eyes_warp: Vec<[f32; 2]> = eyes_rest
+                .iter()
+                .map(|[x, y]| {
+                    let ex = *x / 0.40;
+                    let _ey = *y / 0.15;
+                    [
+                        kx * 0.012 * (1.0 - ex * ex) - kx.abs() * 0.016 * ex,
+                        ky * 0.012 * (0.45 - ex * ex) + kx * 0.010 * ex * ky,
+                    ]
+                })
+                .collect();
+            eyes_mesh_grid.push(eyes_warp);
+
+            // Hair Crest (Node 5): foreground crown parallax + gentle secondary tilt
             hair_xform_grid.push(TransformDelta2D::new(
-                [kx * 0.045, ky * 0.035],
-                -kx * 0.06,
+                [kx * 0.038, ky * 0.028],
+                -kx * 0.05,
                 [0.0, 0.0],
             ));
-            // Hair Crest bilinear mesh warp so tips sweep organically with head turn
-            let warp: Vec<[f32; 2]> = hair_rest
+            // Hair Crest bilinear mesh warp so bangs & crown tips sweep organically with head turn
+            let hair_warp: Vec<[f32; 2]> = hair_rest
                 .iter()
                 .map(|[x, y]| {
                     let tip_weight = ((y + 0.26) / 0.80).clamp(0.0, 1.0);
                     [
-                        kx * 0.11 * tip_weight + ky * 0.03 * x,
-                        ky * 0.06 * tip_weight - kx.abs() * 0.025 * x * x,
+                        kx * 0.10 * tip_weight + ky * 0.025 * x,
+                        ky * 0.055 * tip_weight - kx.abs() * 0.02 * x * x,
                     ]
                 })
                 .collect();
-            hair_mesh_grid.push(warp);
+            hair_mesh_grid.push(hair_warp);
         }
     }
 
@@ -886,10 +983,20 @@ pub fn coral_puppet_fixture() -> Result<CoreDocument, CoreError> {
                 grid: hair_xform_grid,
             },
         ],
-        mesh_bindings: vec![MeshDeformBinding2D {
-            node_id: NodeId(5),
-            grid: hair_mesh_grid,
-        }],
+        mesh_bindings: vec![
+            MeshDeformBinding2D {
+                node_id: NodeId(4),
+                grid: head_mesh_grid,
+            },
+            MeshDeformBinding2D {
+                node_id: NodeId(6),
+                grid: eyes_mesh_grid,
+            },
+            MeshDeformBinding2D {
+                node_id: NodeId(5),
+                grid: hair_mesh_grid,
+            },
+        ],
     })?;
 
     // Spring Physics Rig (Slice 07): Hair Inertia Spring driven by Head Angle X -> Hair Sway
@@ -1050,12 +1157,213 @@ pub fn coral_puppet_fixture() -> Result<CoreDocument, CoreError> {
         ],
     })?;
 
+    // Hierarchical Warp Deformer Cage (Slice 10): 3x3 cage parented to Torso wrapping Head, Hair Crest, and Eyes
+    doc.create_warp_deformer(
+        "Head & Hair Warp Cage".to_string(),
+        Some(NodeId(1)),
+        vec![NodeId(4), NodeId(5), NodeId(6)],
+        3,
+        3,
+        None,
+    )?;
+
+    Ok(doc)
+}
+
+fn solid_disc_texture(
+    id: TextureId,
+    size: u32,
+    radius: f32,
+    srgb_color: [u8; 3],
+) -> Result<TextureAsset, CoreError> {
+    let rgb = [
+        srgb_color[0] as f32 / 255.0,
+        srgb_color[1] as f32 / 255.0,
+        srgb_color[2] as f32 / 255.0,
+    ];
+    render_sdf_texture(id, size, size, |x, y| {
+        let d = (x * x + y * y).sqrt() - radius;
+        let cov = aa_cov(d, 0.035);
+        [rgb[0], rgb[1], rgb[2], cov]
+    })
+}
+
+/// Fixture 9 (Slice 09): Stencil Clipping Masks (`Mask` + hidden-source `DodgeMask`) and
+/// linear premultiplied blend modes (`Multiply`, `Screen`, `Additive`) over a calibrated
+/// linear-0.5 (`sRGB 188, 188, 188`) backdrop card.
+pub fn clipping_mask_and_blend_fixture() -> Result<CoreDocument, CoreError> {
+    let mut doc = CoreDocument::new();
+    doc.set_project_id("hayat-clipping-mask-blend");
+
+    // Textures
+    doc.add_texture(solid_color_texture(TextureId(1), [188, 188, 188, 255])?)?; // Linear ~0.5 neutral backdrop
+    doc.add_texture(solid_disc_texture(TextureId(2), 96, 0.72, [56, 217, 210])?)?; // Lagoon mask disc
+    doc.add_texture(solid_color_texture(TextureId(3), [255, 107, 120, 255])?)?; // Coral stripe
+    doc.add_texture(solid_disc_texture(TextureId(4), 96, 0.48, [255, 255, 255])?)?; // Hidden cutout stencil disc
+    doc.add_texture(solid_color_texture(TextureId(5), [155, 114, 242, 255])?)?; // Orchid plate
+    doc.add_texture(solid_disc_texture(TextureId(6), 96, 0.76, [255, 0, 0])?)?; // Multiply red disc
+    doc.add_texture(solid_disc_texture(TextureId(7), 96, 0.76, [0, 188, 188])?)?; // Screen lagoon-mid disc
+    doc.add_texture(solid_disc_texture(TextureId(8), 96, 0.76, [188, 188, 0])?)?; // Additive sunlit-mid disc
+
+    // Meshes
+    doc.add_mesh(rect_quad_mesh(MeshId(1), -0.94, 0.94, -0.94, 0.94)?)?; // Backdrop card
+    doc.add_mesh(rect_quad_mesh(MeshId(2), -0.34, 0.34, -0.34, 0.34)?)?; // Mask disc
+    doc.add_mesh(rect_quad_mesh(MeshId(3), -0.42, 0.42, -0.14, 0.14)?)?; // Wide stripe (wider than disc)
+    doc.add_mesh(rect_quad_mesh(MeshId(4), -0.34, 0.34, -0.34, 0.34)?)?; // Cutout stencil disc
+    doc.add_mesh(rect_quad_mesh(MeshId(5), -0.34, 0.34, -0.34, 0.34)?)?; // Orchid plate
+    doc.add_mesh(rect_quad_mesh(MeshId(6), -0.27, 0.27, -0.27, 0.27)?)?; // Blend mode discs
+
+    // 1. Calibrated linear-0.5 neutral backdrop
+    doc.add_node(SceneNode {
+        id: NodeId(1),
+        name: "Neutral 0.5 Backdrop".to_string(),
+        parent_id: None,
+        mesh_id: MeshId(1),
+        texture_id: TextureId(1),
+        transform: Transform2D::default(),
+        draw_order: 0,
+        linear_tint: [1.0, 1.0, 1.0],
+        opacity: 1.0,
+        visible: true,
+        blend_mode: BlendMode::Normal,
+        mask_mode: MaskMode::None,
+        mask_threshold: DEFAULT_MASK_THRESHOLD,
+        mask_source_ids: Vec::new(),
+    })?;
+
+    // 2. Top-Left visible mask source disc (-0.45, 0.46)
+    doc.add_node(SceneNode {
+        id: NodeId(2),
+        name: "Circle Mask Base".to_string(),
+        parent_id: None,
+        mesh_id: MeshId(2),
+        texture_id: TextureId(2),
+        transform: Transform2D::new([-0.45, 0.46], 0.0, [1.0, 1.0]),
+        draw_order: 10,
+        linear_tint: [1.0, 1.0, 1.0],
+        opacity: 1.0,
+        visible: true,
+        blend_mode: BlendMode::Normal,
+        mask_mode: MaskMode::None,
+        mask_threshold: DEFAULT_MASK_THRESHOLD,
+        mask_source_ids: Vec::new(),
+    })?;
+
+    // 3. Top-Left wide Coral stripe clipped to Circle Mask Base (NodeId 2)
+    doc.add_node(SceneNode {
+        id: NodeId(3),
+        name: "Clipped Coral Stripe".to_string(),
+        parent_id: None,
+        mesh_id: MeshId(3),
+        texture_id: TextureId(3),
+        transform: Transform2D::new([-0.45, 0.46], 0.0, [1.0, 1.0]),
+        draw_order: 15,
+        linear_tint: [1.0, 1.0, 1.0],
+        opacity: 1.0,
+        visible: true,
+        blend_mode: BlendMode::Normal,
+        mask_mode: MaskMode::Mask,
+        mask_threshold: DEFAULT_MASK_THRESHOLD,
+        mask_source_ids: vec![NodeId(2)],
+    })?;
+
+    // 4. Top-Right HIDDEN stencil cutout disc (0.45, 0.46) -> exercises mask_only_items!
+    doc.add_node(SceneNode {
+        id: NodeId(4),
+        name: "Hidden Cutout Stencil".to_string(),
+        parent_id: None,
+        mesh_id: MeshId(4),
+        texture_id: TextureId(4),
+        transform: Transform2D::new([0.45, 0.46], 0.0, [1.0, 1.0]),
+        draw_order: 18,
+        linear_tint: [1.0, 1.0, 1.0],
+        opacity: 1.0,
+        visible: false,
+        blend_mode: BlendMode::Normal,
+        mask_mode: MaskMode::None,
+        mask_threshold: DEFAULT_MASK_THRESHOLD,
+        mask_source_ids: Vec::new(),
+    })?;
+
+    // 5. Top-Right Orchid plate punched out by Hidden Cutout Stencil (NodeId 4)
+    doc.add_node(SceneNode {
+        id: NodeId(5),
+        name: "Cutout Orchid Plate".to_string(),
+        parent_id: None,
+        mesh_id: MeshId(5),
+        texture_id: TextureId(5),
+        transform: Transform2D::new([0.45, 0.46], 0.0, [1.0, 1.0]),
+        draw_order: 20,
+        linear_tint: [1.0, 1.0, 1.0],
+        opacity: 1.0,
+        visible: true,
+        blend_mode: BlendMode::Normal,
+        mask_mode: MaskMode::DodgeMask,
+        mask_threshold: DEFAULT_MASK_THRESHOLD,
+        mask_source_ids: vec![NodeId(4)],
+    })?;
+
+    // 6. Bottom-Left: Multiply red disc (-0.58, -0.45)
+    doc.add_node(SceneNode {
+        id: NodeId(6),
+        name: "Multiply Shade Disc".to_string(),
+        parent_id: None,
+        mesh_id: MeshId(6),
+        texture_id: TextureId(6),
+        transform: Transform2D::new([-0.58, -0.45], 0.0, [1.0, 1.0]),
+        draw_order: 30,
+        linear_tint: [1.0, 1.0, 1.0],
+        opacity: 1.0,
+        visible: true,
+        blend_mode: BlendMode::Multiply,
+        mask_mode: MaskMode::None,
+        mask_threshold: DEFAULT_MASK_THRESHOLD,
+        mask_source_ids: Vec::new(),
+    })?;
+
+    // 7. Bottom-Center: Screen lagoon disc (0.0, -0.45)
+    doc.add_node(SceneNode {
+        id: NodeId(7),
+        name: "Screen Glow Disc".to_string(),
+        parent_id: None,
+        mesh_id: MeshId(6),
+        texture_id: TextureId(7),
+        transform: Transform2D::new([0.0, -0.45], 0.0, [1.0, 1.0]),
+        draw_order: 35,
+        linear_tint: [1.0, 1.0, 1.0],
+        opacity: 1.0,
+        visible: true,
+        blend_mode: BlendMode::Screen,
+        mask_mode: MaskMode::None,
+        mask_threshold: DEFAULT_MASK_THRESHOLD,
+        mask_source_ids: Vec::new(),
+    })?;
+
+    // 8. Bottom-Right: Additive sunlit disc (0.58, -0.45)
+    doc.add_node(SceneNode {
+        id: NodeId(8),
+        name: "Additive Spark Disc".to_string(),
+        parent_id: None,
+        mesh_id: MeshId(6),
+        texture_id: TextureId(8),
+        transform: Transform2D::new([0.58, -0.45], 0.0, [1.0, 1.0]),
+        draw_order: 40,
+        linear_tint: [1.0, 1.0, 1.0],
+        opacity: 1.0,
+        visible: true,
+        blend_mode: BlendMode::Additive,
+        mask_mode: MaskMode::None,
+        mask_threshold: DEFAULT_MASK_THRESHOLD,
+        mask_source_ids: Vec::new(),
+    })?;
+
     Ok(doc)
 }
 
 pub fn build_named_fixture(name: &str) -> Result<CoreDocument, CoreError> {
     match name {
         "coral-puppet" => coral_puppet_fixture(),
+        "clipping-mask-blend" => clipping_mask_and_blend_fixture(),
         "asymmetric-quad" => asymmetric_quad_fixture(),
         "mirrored-quad" => mirrored_quad_fixture(),
         "alpha-red-over-blue" => alpha_red_over_blue_fixture(),

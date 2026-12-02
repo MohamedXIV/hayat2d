@@ -8,6 +8,7 @@ import {
   Layers,
   Maximize2,
   Moon,
+  Package,
   Plug,
   PlugZap,
   Redo2,
@@ -25,6 +26,7 @@ interface StudioTopBarProps {
   onOpenProjectFile: (file: File) => void;
   onImportArtFile: (file: File) => void;
   onImportSamplePsd: () => void;
+  onOpenExport: () => void;
   documentRevision: number;
   history: HistoryStateSnapshot | null;
   onUndo: () => void;
@@ -45,6 +47,7 @@ export function StudioTopBar({
   onOpenProjectFile,
   onImportArtFile,
   onImportSamplePsd,
+  onOpenExport,
   documentRevision,
   history,
   onUndo,
@@ -290,8 +293,24 @@ export function StudioTopBar({
         </button>
       </div>
 
-      {/* Right: MCP Bridge status button + Theme switch */}
+      {/* Right: Export & Web Player + MCP Bridge status button + Theme switch */}
       <div className="flex items-center gap-1.5">
+        <button
+          type="button"
+          onClick={onOpenExport}
+          aria-label="Open Export and Web Player dialog"
+          title="Export transparent PNG, sprite sheet, WebM clip, or live Web Player"
+          data-testid="topbar-export-btn"
+          className="flex h-7 items-center gap-1.5 rounded border px-2.5 text-xs font-semibold text-white whitespace-nowrap shrink-0 transition-opacity hover:opacity-90"
+          style={{
+            backgroundColor: 'var(--accent-primary)',
+            borderColor: 'var(--accent-primary)',
+          }}
+        >
+          <Package className="h-3.5 w-3.5" aria-hidden="true" />
+          <span>Export</span>
+        </button>
+
         <button
           type="button"
           onClick={onOpenMcpPanel}

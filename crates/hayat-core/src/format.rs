@@ -6,6 +6,7 @@ use crate::param2d::Parameter2D;
 use crate::physics::SpringPhysicsRig;
 use crate::scene::{CoreDocument, SceneNode, TextureAsset, MAX_TEXTURE_DIMENSION};
 use crate::timeline::AnimationClip;
+use crate::warp::WarpDeformer;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 
@@ -38,6 +39,8 @@ pub struct HayatProjectFileV1 {
     pub physics_rigs: Vec<SpringPhysicsRig>,
     #[serde(default)]
     pub animation_clips: Vec<AnimationClip>,
+    #[serde(default)]
+    pub warp_deformers: Vec<WarpDeformer>,
 }
 
 const B64_TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -158,6 +161,7 @@ impl CoreDocument {
         let parameters_2d = self.parameters_2d_iter().cloned().collect();
         let physics_rigs = self.physics_rigs_iter().cloned().collect();
         let animation_clips = self.animation_clips_iter().cloned().collect();
+        let warp_deformers = self.warp_deformers_iter().cloned().collect();
 
         HayatProjectFileV1 {
             magic: HAYAT_FORMAT_MAGIC.to_string(),
@@ -171,6 +175,7 @@ impl CoreDocument {
             parameters_2d,
             physics_rigs,
             animation_clips,
+            warp_deformers,
         }
     }
 
@@ -259,18 +264,26 @@ impl CoreDocument {
             node_map.insert(node.id, node);
         }
 
-        // Verify all parent references exist and contain zero cycles before inserting
-        for (&node_id, _) in &node_map {
+        // Verify all parent references exist and contain zero cycles, and mask sources exist
+        for (&node_id, node) in &node_map {
             let mut visited: HashSet<NodeId> = HashSet::new();
             let mut cur = Some(node_id);
             while let Some(id) = cur {
                 if !visited.insert(id) {
                     return Err(CoreError::HierarchyCycle { node_id: id });
                 }
-                let node = node_map
+                let node_ref = node_map
                     .get(&id)
                     .ok_or(CoreError::UnknownNode { node_id: id })?;
-                cur = node.parent_id;
+                cur = node_ref.parent_id;
+            }
+            for &src_id in &node.mask_source_ids {
+                if src_id == node_id {
+                    return Err(CoreError::SelfMasking { node_id });
+                }
+                if !node_map.contains_key(&src_id) {
+                    return Err(CoreError::UnknownNode { node_id: src_id });
+                }
             }
         }
 
@@ -321,11 +334,196 @@ impl CoreDocument {
             doc.add_animation_clip(clip)?;
         }
 
+        // 8. Hierarchical Warp Deformer cages (backward-compatible default empty)
+        for deformer in file.warp_deformers {
+            doc.add_warp_deformer(deformer)?;
+        }
+
         // Final evaluation sanity check
         let _ = doc.evaluate_draw_list()?;
 
         Ok(doc)
     }
+
+    /// Computes deterministic runtime export statistics, including any orphaned textures/meshes
+    /// that will be stripped when packaging a compact `HAYAT2D_RUNTIME` v1 bundle.
+    pub fn runtime_export_stats(&self) -> RuntimeExportStats {
+        let referenced_textures: HashSet<TextureId> =
+            self.nodes_iter().map(|n| n.texture_id).collect();
+        let referenced_meshes: HashSet<MeshId> = self.nodes_iter().map(|n| n.mesh_id).collect();
+
+        let total_textures = self.textures_iter().count();
+        let total_meshes = self.meshes_iter().count();
+        let mut vertex_count = 0usize;
+        let mut triangle_count = 0usize;
+        for mesh in self.meshes_iter() {
+            if referenced_meshes.contains(&mesh.id) {
+                vertex_count += mesh.positions.len();
+                triangle_count += mesh.indices.len() / 3;
+            }
+        }
+
+        RuntimeExportStats {
+            part_count: self.nodes_iter().count(),
+            texture_count: referenced_textures.len(),
+            mesh_count: referenced_meshes.len(),
+            vertex_count,
+            triangle_count,
+            parameter_1d_count: self.parameters_iter().count(),
+            parameter_2d_count: self.parameters_2d_iter().count(),
+            physics_rig_count: self.physics_rigs_iter().count(),
+            clip_count: self.animation_clips_iter().count(),
+            warp_deformer_count: self.warp_deformers_iter().count(),
+            pruned_textures: total_textures.saturating_sub(referenced_textures.len()),
+            pruned_meshes: total_meshes.saturating_sub(referenced_meshes.len()),
+        }
+    }
+
+    /// Packages a validated, minimal `HAYAT2D_RUNTIME` v1 bundle by stripping editor-only undo
+    /// history, transient preview state, and any unreferenced orphan textures/meshes.
+    pub fn to_runtime_bundle(&self) -> HayatRuntimeBundleV1 {
+        let referenced_textures: HashSet<TextureId> =
+            self.nodes_iter().map(|n| n.texture_id).collect();
+        let referenced_meshes: HashSet<MeshId> = self.nodes_iter().map(|n| n.mesh_id).collect();
+
+        let textures = self
+            .textures_iter()
+            .filter(|tex| referenced_textures.contains(&tex.id))
+            .map(|tex| SerializedTexture {
+                id: tex.id,
+                width: tex.width,
+                height: tex.height,
+                straight_srgb_rgba_base64: base64_encode(&tex.straight_srgb_rgba),
+            })
+            .collect();
+
+        let meshes = self
+            .meshes_iter()
+            .filter(|mesh| referenced_meshes.contains(&mesh.id))
+            .cloned()
+            .collect();
+
+        let nodes = self.nodes_iter().cloned().collect();
+        let parameters = self.parameters_iter().cloned().collect();
+        let parameters_2d = self.parameters_2d_iter().cloned().collect();
+        let physics_rigs = self.physics_rigs_iter().cloned().collect();
+        let animation_clips = self.animation_clips_iter().cloned().collect();
+        let warp_deformers = self.warp_deformers_iter().cloned().collect();
+
+        HayatRuntimeBundleV1 {
+            magic: HAYAT_RUNTIME_MAGIC.to_string(),
+            format_version: HAYAT_RUNTIME_VERSION,
+            project_id: self.project_id().to_string(),
+            stats: self.runtime_export_stats(),
+            textures,
+            meshes,
+            nodes,
+            parameters,
+            parameters_2d,
+            physics_rigs,
+            animation_clips,
+            warp_deformers,
+        }
+    }
+
+    pub fn to_runtime_bundle_json(&self) -> Result<String, CoreError> {
+        let bundle = self.to_runtime_bundle();
+        serde_json::to_string(&bundle).map_err(|err| CoreError::InvalidFormat {
+            message: format!("failed to serialize runtime bundle: {err}"),
+        })
+    }
+
+    /// Parses and validates a `HAYAT2D_RUNTIME` v1 bundle into a playable `CoreDocument`.
+    pub fn from_runtime_bundle_json(json: &str) -> Result<Self, CoreError> {
+        if json.len() > MAX_HAYAT_JSON_BYTES {
+            return Err(CoreError::InvalidFormat {
+                message: format!(
+                    "runtime bundle payload size ({} bytes) exceeds safety limit ({MAX_HAYAT_JSON_BYTES} bytes)",
+                    json.len()
+                ),
+            });
+        }
+
+        let bundle: HayatRuntimeBundleV1 =
+            serde_json::from_str(json).map_err(|err| CoreError::InvalidFormat {
+                message: format!("malformed runtime bundle JSON: {err}"),
+            })?;
+
+        if bundle.magic != HAYAT_RUNTIME_MAGIC {
+            return Err(CoreError::InvalidFormat {
+                message: format!(
+                    "unrecognized runtime magic header '{}' (expected '{HAYAT_RUNTIME_MAGIC}')",
+                    bundle.magic
+                ),
+            });
+        }
+        if bundle.format_version != HAYAT_RUNTIME_VERSION {
+            return Err(CoreError::UnsupportedFormatVersion {
+                version: bundle.format_version,
+                expected: HAYAT_RUNTIME_VERSION,
+            });
+        }
+
+        let project_equiv = HayatProjectFileV1 {
+            magic: HAYAT_FORMAT_MAGIC.to_string(),
+            format_version: HAYAT_FORMAT_VERSION,
+            project_id: bundle.project_id,
+            document_revision: 1,
+            textures: bundle.textures,
+            meshes: bundle.meshes,
+            nodes: bundle.nodes,
+            parameters: bundle.parameters,
+            parameters_2d: bundle.parameters_2d,
+            physics_rigs: bundle.physics_rigs,
+            animation_clips: bundle.animation_clips,
+            warp_deformers: bundle.warp_deformers,
+        };
+        let normalized_json =
+            serde_json::to_string(&project_equiv).map_err(|err| CoreError::InvalidFormat {
+                message: format!("failed to normalize runtime bundle: {err}"),
+            })?;
+        Self::from_hayat_json(&normalized_json)
+    }
+}
+
+pub const HAYAT_RUNTIME_MAGIC: &str = "HAYAT2D_RUNTIME";
+pub const HAYAT_RUNTIME_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuntimeExportStats {
+    pub part_count: usize,
+    pub texture_count: usize,
+    pub mesh_count: usize,
+    pub vertex_count: usize,
+    pub triangle_count: usize,
+    pub parameter_1d_count: usize,
+    pub parameter_2d_count: usize,
+    pub physics_rig_count: usize,
+    pub clip_count: usize,
+    #[serde(default)]
+    pub warp_deformer_count: usize,
+    pub pruned_textures: usize,
+    pub pruned_meshes: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HayatRuntimeBundleV1 {
+    pub magic: String,
+    pub format_version: u32,
+    pub project_id: String,
+    pub stats: RuntimeExportStats,
+    pub textures: Vec<SerializedTexture>,
+    pub meshes: Vec<MeshRestData>,
+    pub nodes: Vec<SceneNode>,
+    pub parameters: Vec<Parameter1D>,
+    #[serde(default)]
+    pub parameters_2d: Vec<Parameter2D>,
+    #[serde(default)]
+    pub physics_rigs: Vec<SpringPhysicsRig>,
+    #[serde(default)]
+    pub animation_clips: Vec<AnimationClip>,
+    #[serde(default)]
+    pub warp_deformers: Vec<WarpDeformer>,
 }
 
 #[allow(dead_code)]

@@ -16,18 +16,22 @@ import {
   HayatEngine,
   WASM_ARTIFACT_META,
   createCommandId,
+  type BlendMode,
   type CommandEnvelope,
   type CommandPayload,
   type DrawListSnapshot,
   type FixtureName,
   type HistoryStateSnapshot,
+  type MaskMode,
   type Parameter2DSnapshot,
   type ParameterSnapshot,
   type PhysicsRigSnapshot,
   type PsdImportReport,
+  type RuntimeExportStats,
   type SceneNodeSummary,
   type TimelineSnapshot,
   type Transform2DInput,
+  type WarpDeformerSnapshot,
 } from '@hayat2d/sdk';
 import {
   BabylonDrawListRenderer,
@@ -43,7 +47,9 @@ import {
   validateHayatEnvelopeHeader,
   type AutosaveStatus,
 } from '@/lib/localAutosave';
+import { computeExportFrameSchedule } from '@/lib/exportPipeline';
 import { decodeImageFileToStraightRgba } from '@/lib/pngDecoder';
+import { ExportModal, type CapturedTransparentFrame } from './ExportModal';
 import { StudioTopBar } from './StudioTopBar';
 import { ToolRail } from './ToolRail';
 import { PartsHierarchyPanel } from './PartsHierarchyPanel';
@@ -63,11 +69,20 @@ declare global {
   interface Window {
     __HAYAT_STUDIO__?: {
       getDiagnostics: () => RendererDiagnostics | null;
+      getOverlaySlotStats: () => {
+        allocations: number;
+        wireframeVisible: boolean;
+        verticesVisible: boolean;
+        activeVertexVisible: boolean;
+        warpCageVisible: boolean;
+        warpHandlesVisible: boolean;
+      } | null;
       getDrawList: () => DrawListSnapshot | null;
       getSceneNodes: () => SceneNodeSummary[];
       getParameters: () => ParameterSnapshot[];
       getParameters2D: () => Parameter2DSnapshot[];
       getPhysicsRigs: () => PhysicsRigSnapshot[];
+      getWarpDeformers: () => WarpDeformerSnapshot[];
       getTimeline: () => TimelineSnapshot | null;
       getHistory: () => HistoryStateSnapshot | null;
       getDocumentRevision: () => number;
@@ -84,9 +99,12 @@ declare global {
         worldY: number,
         paramId?: number | null
       ) => void;
+      warpHandle: (deformerId: number, handleIndex: number, worldX: number, worldY: number) => void;
       setFixture: (name: Exclude<FixtureName, 'loaded-project'>) => Promise<void>;
       setBackdrop: (backdrop: ViewportBackdrop) => void;
       serializeDocumentJson: () => string | null;
+      exportRuntimeBundleJson: () => string | null;
+      getRuntimeExportStats: () => RuntimeExportStats | null;
       loadDocumentJson: (rawJson: string) => Promise<{ ok: boolean; error?: string }>;
       importPsdBytes: (
         bytes: Uint8Array | number[],
@@ -119,6 +137,7 @@ const KNOWN_FIXTURE_IDS = new Set<string>(STUDIO_FIXTURES.map((f) => f.id));
 
 function inferFixtureFromProjectId(projectId: string): FixtureName {
   if (projectId === 'hayat-coral-puppet') return 'coral-puppet';
+  if (projectId === 'hayat-clipping-mask-blend') return 'clipping-mask-blend';
   return 'loaded-project';
 }
 
@@ -147,6 +166,22 @@ export function StudioWorkspace() {
     paramId: null,
     lastWorld: null,
   });
+  const warpDragRef = useRef<{
+    active: boolean;
+    deformerId: number;
+    handleIndex: number;
+    lastWorld: [number, number] | null;
+  }>({
+    active: false,
+    deformerId: 0,
+    handleIndex: 0,
+    lastWorld: null,
+  });
+  const activeWarpOverlayRef = useRef<{
+    deformerId: number;
+    activeHandleIndex: number | null;
+    theme: 'dark' | 'light';
+  } | null>(null);
   const spacePressedRef = useRef(false);
   const isPlayingRef = useRef(false);
   const simRafRef = useRef<number | null>(null);
@@ -165,6 +200,9 @@ export function StudioWorkspace() {
   const [parameters, setParameters] = useState<ParameterSnapshot[]>([]);
   const [parameters2D, setParameters2D] = useState<Parameter2DSnapshot[]>([]);
   const [physicsRigs, setPhysicsRigs] = useState<PhysicsRigSnapshot[]>([]);
+  const [warpDeformers, setWarpDeformers] = useState<WarpDeformerSnapshot[]>([]);
+  const [selectedWarpId, setSelectedWarpId] = useState<number | null>(null);
+  const [hoveredWarpHandleIndex, setHoveredWarpHandleIndex] = useState<number | null>(null);
   const [timeline, setTimeline] = useState<TimelineSnapshot | null>(null);
   const [isPlaying, setIsPlaying] = useState(false);
   const [physicsEnabled, setPhysicsEnabled] = useState(true);
@@ -190,6 +228,8 @@ export function StudioWorkspace() {
   const [mcpSession, setMcpSession] = useState<McpSessionClientState | null>(null);
   const [mcpBusy, setMcpBusy] = useState(false);
   const [rejectedNotice, setRejectedNotice] = useState<RejectedCommandNotice | null>(null);
+  const [exportOpen, setExportOpen] = useState(false);
+  const [runtimeStats, setRuntimeStats] = useState<RuntimeExportStats | null>(null);
   const noticeSeqRef = useRef(1);
 
   useEffect(() => {
@@ -235,6 +275,12 @@ export function StudioWorkspace() {
     [parameters, selectedParamId]
   );
 
+  const selectedWarpDeformer = useMemo(
+    () =>
+      warpDeformers.find((w) => w.deformerId === selectedWarpId) ?? warpDeformers[0] ?? null,
+    [warpDeformers, selectedWarpId]
+  );
+
   // Target 1D parameter for direct vertex sculpting on the selected part (or null -> rest mesh sculpt)
   const activeSculptParam = useMemo(() => {
     if (!selectedNode) return null;
@@ -252,6 +298,9 @@ export function StudioWorkspace() {
     } else {
       setHoveredVertexIndex(null);
     }
+    if (nextTool !== 'warp') {
+      setHoveredWarpHandleIndex(null);
+    }
   }, []);
 
   useEffect(() => {
@@ -268,6 +317,31 @@ export function StudioWorkspace() {
       vertexColorHex: theme === 'dark' ? '#FFD166' : '#D97706',
     });
   }, [showWireframe, showVertices, theme, selectedNode?.nodeId, activeTool, hoveredVertexIndex]);
+
+  useEffect(() => {
+    const renderer = rendererRef.current;
+    if (!renderer) return;
+    if (activeTool === 'warp' && selectedWarpDeformer) {
+      activeWarpOverlayRef.current = {
+        deformerId: selectedWarpDeformer.deformerId,
+        activeHandleIndex: hoveredWarpHandleIndex,
+        theme,
+      };
+      renderer.setWarpCageOverlay({
+        cols: selectedWarpDeformer.cols,
+        rows: selectedWarpDeformer.rows,
+        pointsWorld: selectedWarpDeformer.evaluatedPointsWorld,
+        activeHandleIndex: hoveredWarpHandleIndex,
+        lineColorHex: theme === 'dark' ? '#9B72F2' : '#7C3AED',
+        handleColorHex: theme === 'dark' ? '#C4A5FF' : '#6D28D9',
+        activeHandleColorHex: theme === 'dark' ? '#FF6B78' : '#E11D48',
+        opacity: selectedWarpDeformer.enabled ? 0.94 : 0.45,
+      });
+    } else {
+      activeWarpOverlayRef.current = null;
+      renderer.setWarpCageOverlay(null);
+    }
+  }, [activeTool, selectedWarpDeformer, hoveredWarpHandleIndex, theme]);
 
   const flushAutosaveNow = useCallback(async (): Promise<boolean> => {
     if (autosaveTimerRef.current) {
@@ -374,11 +448,31 @@ export function StudioWorkspace() {
       eng.stepSimulation(dt, playing);
       renderer.applyDrawList(eng.getDrawList());
 
+      const warpOverlay = activeWarpOverlayRef.current;
+      if (warpOverlay) {
+        const liveCage = eng
+          .getWarpDeformers()
+          .find((w) => w.deformerId === warpOverlay.deformerId);
+        if (liveCage) {
+          renderer.setWarpCageOverlay({
+            cols: liveCage.cols,
+            rows: liveCage.rows,
+            pointsWorld: liveCage.evaluatedPointsWorld,
+            activeHandleIndex: warpOverlay.activeHandleIndex,
+            lineColorHex: warpOverlay.theme === 'dark' ? '#9B72F2' : '#7C3AED',
+            handleColorHex: warpOverlay.theme === 'dark' ? '#C4A5FF' : '#6D28D9',
+            activeHandleColorHex: warpOverlay.theme === 'dark' ? '#FF6B78' : '#E11D48',
+            opacity: liveCage.enabled ? 0.94 : 0.45,
+          });
+        }
+      }
+
       const keepRunning = playing || !eng.isPhysicsSettled();
       if (!keepRunning || now - simLastUiSyncRef.current >= 55) {
         simLastUiSyncRef.current = now;
         setTimeline(eng.getTimeline());
         setPhysicsRigs(eng.getPhysicsRigs());
+        setWarpDeformers(eng.getWarpDeformers());
         setParameters(eng.getParameters());
         setParameters2D(eng.getParameters2D());
       }
@@ -402,7 +496,8 @@ export function StudioWorkspace() {
     const dl = engine.getDrawList();
 
     const uploadedIds = new Set<number>();
-    for (const item of dl.items) {
+    const allDrawItems = [...dl.items, ...(dl.maskOnlyItems ?? [])];
+    for (const item of allDrawItems) {
       if (!uploadedIds.has(item.textureId)) {
         if (forceTextureUpload || !renderer.hasTexture(item.textureId)) {
           renderer.uploadTexture(engine.getTexture(item.textureId));
@@ -417,8 +512,10 @@ export function StudioWorkspace() {
     const nextParams = engine.getParameters();
     const nextParams2D = engine.getParameters2D();
     const nextPhysics = engine.getPhysicsRigs();
+    const nextWarps = engine.getWarpDeformers();
     const nextTimeline = engine.getTimeline();
     const nextHistory = engine.getHistory();
+    const nextRuntimeStats = engine.getRuntimeExportStats();
 
     setProjectId(engine.getProjectId());
     setDocumentRevision(engine.getDocumentRevision());
@@ -426,8 +523,10 @@ export function StudioWorkspace() {
     setParameters(nextParams);
     setParameters2D(nextParams2D);
     setPhysicsRigs(nextPhysics);
+    setWarpDeformers(nextWarps);
     setTimeline(nextTimeline);
     setHistory(nextHistory);
+    setRuntimeStats(nextRuntimeStats);
     setDrawList(dl);
 
     setSelectedNodeId((prev) =>
@@ -435,6 +534,9 @@ export function StudioWorkspace() {
     );
     setSelectedParamId((prev) =>
       nextParams.some((p) => p.paramId === prev) ? prev : (nextParams[0]?.paramId ?? null)
+    );
+    setSelectedWarpId((prev) =>
+      nextWarps.some((w) => w.deformerId === prev) ? prev : (nextWarps[0]?.deformerId ?? null)
     );
     if (nextTimeline && nextTimeline.tracks.length > 0) {
       setSelectedTrackId((prev) =>
@@ -745,11 +847,13 @@ export function StudioWorkspace() {
   useEffect(() => {
     window.__HAYAT_STUDIO__ = {
       getDiagnostics: () => rendererRef.current?.getDiagnostics() ?? null,
+      getOverlaySlotStats: () => rendererRef.current?.getOverlaySlotStats() ?? null,
       getDrawList: () => engineRef.current?.getDrawList() ?? null,
       getSceneNodes: () => engineRef.current?.getSceneNodes() ?? [],
       getParameters: () => engineRef.current?.getParameters() ?? [],
       getParameters2D: () => engineRef.current?.getParameters2D() ?? [],
       getPhysicsRigs: () => engineRef.current?.getPhysicsRigs() ?? [],
+      getWarpDeformers: () => engineRef.current?.getWarpDeformers() ?? [],
       getTimeline: () => engineRef.current?.getTimeline() ?? null,
       getHistory: () => engineRef.current?.getHistory() ?? null,
       getDocumentRevision: () => engineRef.current?.getDocumentRevision() ?? 0,
@@ -809,11 +913,20 @@ export function StudioWorkspace() {
           edits: [{ vertex_index: vertexIndex, world_position: [worldX, worldY] }],
         });
       },
+      warpHandle: (deformerId: number, handleIndex: number, worldX: number, worldY: number) => {
+        executeHumanCommand({
+          type: 'set_warp_deformer_handles',
+          deformer_id: deformerId,
+          edits: [{ handle_index: handleIndex, world_position: [worldX, worldY] }],
+        });
+      },
       setFixture: (name) => loadFixture(name, { clearAutosave: true }),
       setBackdrop: (backdrop: ViewportBackdrop) => {
         rendererRef.current?.setBackdrop(backdrop);
       },
       serializeDocumentJson: () => engineRef.current?.serializeDocumentJson() ?? null,
+      exportRuntimeBundleJson: () => engineRef.current?.exportRuntimeBundleJson() ?? null,
+      getRuntimeExportStats: () => engineRef.current?.getRuntimeExportStats() ?? null,
       loadDocumentJson,
       importPsdBytes,
       importSamplePsd: handleImportSamplePsd,
@@ -850,7 +963,10 @@ export function StudioWorkspace() {
       const target = e.target as HTMLElement | null;
       const isEditable =
         target &&
-        (target.tagName === 'INPUT' ||
+        ((target.tagName === 'INPUT' &&
+          !['range', 'checkbox', 'radio', 'button'].includes(
+            (target as HTMLInputElement).type.toLowerCase()
+          )) ||
           target.tagName === 'TEXTAREA' ||
           target.tagName === 'SELECT' ||
           target.isContentEditable);
@@ -878,6 +994,7 @@ export function StudioWorkspace() {
       if (key === 'v') handleSelectTool('select');
       else if (key === 'p') handleSelectTool('deform');
       else if (key === 's') handleSelectTool('sculpt');
+      else if (key === 'w') handleSelectTool('warp');
       else if (key === 'h') handleSelectTool('pan');
       else if (key === 'm') setShowWireframe((v) => !v);
       else if (key === 'k') setShowVertices((v) => !v);
@@ -1089,6 +1206,34 @@ export function StudioWorkspace() {
     [executeHumanCommand, wakeSimulationLoop]
   );
 
+  const handlePreviewPhysicsRig = useCallback(
+    (config: {
+      rigId: number;
+      enabled: boolean;
+      stiffness: number;
+      damping: number;
+      inputGain: number;
+      velocityGain: number;
+    }) => {
+      const engine = engineRef.current;
+      if (!engine || engine.isDisposed()) return;
+      engine.setPhysicsRigPreview(config);
+      syncFromEngine(false);
+      wakeSimulationLoop();
+    },
+    [syncFromEngine, wakeSimulationLoop]
+  );
+
+  const handleClearPhysicsRigPreview = useCallback(
+    (rigId: number) => {
+      const engine = engineRef.current;
+      if (!engine || engine.isDisposed()) return;
+      engine.clearPhysicsRigPreview(rigId);
+      syncFromEngine(false);
+    },
+    [syncFromEngine]
+  );
+
   const handleApplyNodeTransform = useCallback(
     (nodeId: number, transform: Transform2DInput) => {
       executeHumanCommand({
@@ -1109,6 +1254,26 @@ export function StudioWorkspace() {
       });
     },
     [executeHumanCommand]
+  );
+
+  const handlePreviewNodeOpacity = useCallback(
+    (nodeId: number, opacity: number) => {
+      const engine = engineRef.current;
+      if (!engine || engine.isDisposed()) return;
+      engine.setNodeOpacityPreview(nodeId, opacity);
+      syncFromEngine(false);
+    },
+    [syncFromEngine]
+  );
+
+  const handleClearNodeOpacityPreview = useCallback(
+    (nodeId: number) => {
+      const engine = engineRef.current;
+      if (!engine || engine.isDisposed()) return;
+      engine.clearNodeOpacityPreview(nodeId);
+      syncFromEngine(false);
+    },
+    [syncFromEngine]
   );
 
   const handleSetNodeDrawOrder = useCallback(
@@ -1144,12 +1309,114 @@ export function StudioWorkspace() {
     [executeHumanCommand]
   );
 
+  const handleSetNodeBlendMode = useCallback(
+    (nodeId: number, blendMode: BlendMode) => {
+      executeHumanCommand({
+        type: 'set_node_blend_mode',
+        node_id: nodeId,
+        blend_mode: blendMode,
+      });
+    },
+    [executeHumanCommand]
+  );
+
+  const handleSetNodeMasking = useCallback(
+    (nodeId: number, maskMode: MaskMode, maskSourceIds: number[], maskThreshold: number) => {
+      executeHumanCommand({
+        type: 'set_node_masking',
+        node_id: nodeId,
+        mask_mode: maskMode,
+        mask_source_ids: maskSourceIds,
+        mask_threshold: maskThreshold,
+      });
+    },
+    [executeHumanCommand]
+  );
+
   const handleAutoMeshNode = useCallback(
     (nodeId: number, density: number) => {
       executeHumanCommand({
         type: 'auto_mesh_node',
         node_id: nodeId,
         density,
+      });
+    },
+    [executeHumanCommand]
+  );
+
+  // Warp Deformer Cage command handlers (Slice 10)
+  const handleEditWarpCage = useCallback(
+    (deformerId: number) => {
+      setSelectedWarpId(deformerId);
+      handleSelectTool('warp');
+    },
+    [handleSelectTool]
+  );
+
+  const handleCreateWarpDeformer = useCallback(
+    (
+      name: string,
+      parentNodeId: number | null,
+      targetNodeIds: number[],
+      cols: number,
+      rows: number
+    ) => {
+      const engine = engineRef.current;
+      const prevIds = new Set((engine?.getWarpDeformers() ?? []).map((w) => w.deformerId));
+      executeHumanCommand({
+        type: 'create_warp_deformer',
+        name,
+        parent_node_id: parentNodeId,
+        target_node_ids: targetNodeIds,
+        cols,
+        rows,
+      });
+      const updated = engineRef.current?.getWarpDeformers() ?? [];
+      const created = updated.find((w) => !prevIds.has(w.deformerId));
+      if (created) {
+        setSelectedWarpId(created.deformerId);
+        handleSelectTool('warp');
+      }
+    },
+    [executeHumanCommand, handleSelectTool]
+  );
+
+  const handleUpdateWarpDeformerConfig = useCallback(
+    (config: {
+      deformerId: number;
+      name?: string;
+      enabled?: boolean;
+      targetNodeIds?: number[];
+    }) => {
+      const current = engineRef.current
+        ?.getWarpDeformers()
+        .find((w) => w.deformerId === config.deformerId);
+      if (!current) return;
+      executeHumanCommand({
+        type: 'set_warp_deformer_config',
+        deformer_id: config.deformerId,
+        enabled: config.enabled ?? current.enabled,
+        target_node_ids: config.targetNodeIds ?? current.targetNodeIds,
+      });
+    },
+    [executeHumanCommand]
+  );
+
+  const handleResetWarpDeformer = useCallback(
+    (deformerId: number) => {
+      executeHumanCommand({
+        type: 'reset_warp_deformer',
+        deformer_id: deformerId,
+      });
+    },
+    [executeHumanCommand]
+  );
+
+  const handleDeleteWarpDeformer = useCallback(
+    (deformerId: number) => {
+      executeHumanCommand({
+        type: 'delete_warp_deformer',
+        deformer_id: deformerId,
       });
     },
     [executeHumanCommand]
@@ -1277,6 +1544,213 @@ export function StudioWorkspace() {
       }
     },
     [loadDocumentJson]
+  );
+
+  // Slice 08: Halo-free linear FBO PNG capture, non-destructive sprite sheet & WebM export, and runtime bundle
+  const handleCaptureCurrentPng = useCallback((): CapturedTransparentFrame | null => {
+    const renderer = rendererRef.current;
+    if (!renderer) return null;
+    return renderer.captureLinearRgbaFrame();
+  }, []);
+
+  const handleExportRuntimeBundleJson = useCallback((): string | null => {
+    const engine = engineRef.current;
+    if (!engine || engine.isDisposed()) return null;
+    return engine.exportRuntimeBundleJson();
+  }, []);
+
+  const handleExportSpriteFrames = useCallback(
+    async (
+      fps: number,
+      onProgress: (done: number, total: number) => void
+    ): Promise<CapturedTransparentFrame[]> => {
+      const liveEngine = engineRef.current;
+      const renderer = rendererRef.current;
+      if (!liveEngine || liveEngine.isDisposed() || !renderer) {
+        throw new Error('Viewport engine is not initialized yet.');
+      }
+
+      const wasPlaying = isPlayingRef.current;
+      isPlayingRef.current = false;
+      stopSimulationLoop();
+
+      const bundleJson = liveEngine.exportRuntimeBundleJson();
+      const tempEngine = await HayatEngine.fromRuntimeBundleJson(bundleJson);
+
+      try {
+        const tempTimeline = tempEngine.getTimeline();
+        const durationSec = tempTimeline ? tempTimeline.duration : 1.0;
+        const schedule = computeExportFrameSchedule({
+          durationSec,
+          fps,
+          maxFrames: 48,
+        });
+
+        tempEngine.setPhysicsEnabled(true);
+        tempEngine.resetPhysics();
+        if (tempTimeline) {
+          tempEngine.scrubTimeline(0);
+        }
+
+        const frames: CapturedTransparentFrame[] = [];
+        for (let i = 0; i < schedule.length; i++) {
+          const step = schedule[i];
+          if (step.dtSec > 0) {
+            tempEngine.stepSimulation(step.dtSec, Boolean(tempTimeline));
+          }
+          renderer.applyDrawList(tempEngine.getDrawList());
+          frames.push(renderer.captureLinearRgbaFrame());
+          onProgress(i + 1, schedule.length);
+          if (i % 4 === 3) {
+            await new Promise((resolve) => setTimeout(resolve, 0));
+          }
+        }
+        return frames;
+      } finally {
+        tempEngine.dispose();
+        if (!liveEngine.isDisposed()) {
+          renderer.applyDrawList(liveEngine.getDrawList());
+        }
+        if (wasPlaying) {
+          isPlayingRef.current = true;
+          wakeSimulationLoop();
+        }
+      }
+    },
+    [stopSimulationLoop, wakeSimulationLoop]
+  );
+
+  const handleRecordWebmClip = useCallback(
+    async (durationSec: number, onProgress: (fraction: number) => void): Promise<Blob> => {
+      const canvas = canvasRef.current;
+      const liveEngine = engineRef.current;
+      const renderer = rendererRef.current;
+      if (!canvas || !liveEngine || liveEngine.isDisposed() || !renderer) {
+        throw new Error('Viewport engine is not initialized yet.');
+      }
+      if (typeof MediaRecorder === 'undefined' || typeof canvas.captureStream !== 'function') {
+        throw new Error('WebM MediaRecorder capture is not supported in this browser.');
+      }
+
+      const wasPlaying = isPlayingRef.current;
+      isPlayingRef.current = false;
+      stopSimulationLoop();
+
+      const bundleJson = liveEngine.exportRuntimeBundleJson();
+      const tempEngine = await HayatEngine.fromRuntimeBundleJson(bundleJson);
+
+      // Hide wireframe/vertex/warp-cage overlays while recording clean animation clip
+      renderer.setWarpCageOverlay(null);
+      renderer.setOverlayOptions({
+        showWireframe: false,
+        showVertices: false,
+        selectedNodeId: null,
+        activeVertexIndex: null,
+        activeVertexColorHex: theme === 'dark' ? '#FF6B78' : '#E11D48',
+        opacity: 0.85,
+        wireframeColorHex: theme === 'dark' ? '#38D9D2' : '#0B7F77',
+        vertexColorHex: theme === 'dark' ? '#FFD166' : '#D97706',
+      });
+
+      const mimeCandidates = ['video/webm;codecs=vp9', 'video/webm;codecs=vp8', 'video/webm'];
+      const mimeType =
+        mimeCandidates.find((m) => MediaRecorder.isTypeSupported(m)) ?? 'video/webm';
+
+      try {
+        const tempTimeline = tempEngine.getTimeline();
+        tempEngine.setPhysicsEnabled(true);
+        tempEngine.resetPhysics();
+        if (tempTimeline) {
+          tempEngine.scrubTimeline(0);
+        }
+        renderer.applyDrawList(tempEngine.getDrawList());
+
+        const stream = canvas.captureStream(30);
+        const recorder = new MediaRecorder(stream, { mimeType });
+        const chunks: BlobPart[] = [];
+        recorder.ondataavailable = (ev) => {
+          if (ev.data && ev.data.size > 0) chunks.push(ev.data);
+        };
+
+        const stoppedPromise = new Promise<Blob>((resolve, reject) => {
+          recorder.onstop = () => {
+            resolve(new Blob(chunks, { type: mimeType }));
+          };
+          recorder.onerror = () => {
+            reject(new Error('MediaRecorder encountered an encoding error.'));
+          };
+        });
+
+        recorder.start(100);
+        const startTime = performance.now();
+        let lastTime = startTime;
+        const targetMs = Math.max(400, durationSec * 1000);
+
+        await new Promise<void>((resolve) => {
+          const stepFrame = (now: number) => {
+            const elapsedMs = now - startTime;
+            const dt = Math.min(0.05, Math.max(0.001, (now - lastTime) / 1000));
+            lastTime = now;
+            tempEngine.stepSimulation(dt, Boolean(tempTimeline));
+            renderer.applyDrawList(tempEngine.getDrawList());
+            onProgress(Math.min(1, elapsedMs / targetMs));
+            if (elapsedMs >= targetMs) {
+              resolve();
+              return;
+            }
+            requestAnimationFrame(stepFrame);
+          };
+          requestAnimationFrame(stepFrame);
+        });
+
+        recorder.stop();
+        stream.getTracks().forEach((t) => t.stop());
+        return await stoppedPromise;
+      } finally {
+        tempEngine.dispose();
+        renderer.setOverlayOptions({
+          showWireframe,
+          showVertices,
+          selectedNodeId: selectedNode?.nodeId ?? null,
+          activeVertexIndex: activeTool === 'sculpt' ? hoveredVertexIndex : null,
+          activeVertexColorHex: theme === 'dark' ? '#FF6B78' : '#E11D48',
+          opacity: 0.85,
+          wireframeColorHex: theme === 'dark' ? '#38D9D2' : '#0B7F77',
+          vertexColorHex: theme === 'dark' ? '#FFD166' : '#D97706',
+        });
+        if (activeTool === 'warp' && selectedWarpDeformer) {
+          renderer.setWarpCageOverlay({
+            cols: selectedWarpDeformer.cols,
+            rows: selectedWarpDeformer.rows,
+            pointsWorld: selectedWarpDeformer.evaluatedPointsWorld,
+            activeHandleIndex: hoveredWarpHandleIndex,
+            lineColorHex: theme === 'dark' ? '#9B72F2' : '#7C3AED',
+            handleColorHex: theme === 'dark' ? '#C4A5FF' : '#6D28D9',
+            activeHandleColorHex: theme === 'dark' ? '#FF6B78' : '#E11D48',
+            opacity: selectedWarpDeformer.enabled ? 0.94 : 0.45,
+          });
+        }
+        if (!liveEngine.isDisposed()) {
+          renderer.applyDrawList(liveEngine.getDrawList());
+        }
+        if (wasPlaying) {
+          isPlayingRef.current = true;
+          wakeSimulationLoop();
+        }
+      }
+    },
+    [
+      stopSimulationLoop,
+      wakeSimulationLoop,
+      showWireframe,
+      showVertices,
+      selectedNode?.nodeId,
+      selectedWarpDeformer,
+      activeTool,
+      hoveredVertexIndex,
+      hoveredWarpHandleIndex,
+      theme,
+    ]
   );
 
   // Local MCP Bridge Session Start & Disconnect
@@ -1434,9 +1908,36 @@ export function StudioWorkspace() {
           setHoveredVertexIndex(picked);
           e.currentTarget.setPointerCapture(e.pointerId);
         }
+        return;
+      }
+
+      if (activeTool === 'warp' && e.button === 0 && selectedWarpDeformer) {
+        const renderer = rendererRef.current;
+        const engine = engineRef.current;
+        if (!renderer || !engine || engine.isDisposed()) return;
+        const rect = e.currentTarget.getBoundingClientRect();
+        const world = renderer.canvasOffsetToWorld(e.clientX - rect.left, e.clientY - rect.top);
+        if (!world) return;
+        const pickRadius = renderer.getViewHalfHeight() * 0.105;
+        const picked = engine.pickWarpHandleAtWorld(
+          selectedWarpDeformer.deformerId,
+          world.x,
+          world.y,
+          pickRadius
+        );
+        if (picked !== null) {
+          warpDragRef.current = {
+            active: true,
+            deformerId: selectedWarpDeformer.deformerId,
+            handleIndex: picked,
+            lastWorld: [world.x, world.y],
+          };
+          setHoveredWarpHandleIndex(picked);
+          e.currentTarget.setPointerCapture(e.pointerId);
+        }
       }
     },
-    [activeTool, selectedNode, activeSculptParam]
+    [activeTool, selectedNode, activeSculptParam, selectedWarpDeformer]
   );
 
   const handleCanvasPointerMove = useCallback(
@@ -1454,6 +1955,30 @@ export function StudioWorkspace() {
       const engine = engineRef.current;
       if (!renderer || !engine || engine.isDisposed()) return;
 
+      if (warpDragRef.current.active) {
+        const rect = e.currentTarget.getBoundingClientRect();
+        const world = renderer.canvasOffsetToWorld(e.clientX - rect.left, e.clientY - rect.top);
+        if (!world) return;
+        const { deformerId, handleIndex } = warpDragRef.current;
+        warpDragRef.current.lastWorld = [world.x, world.y];
+        engine.setWarpHandlePreview(deformerId, handleIndex, world.x, world.y);
+        renderer.applyDrawList(engine.getDrawList());
+        const liveCage = engine.getWarpDeformers().find((w) => w.deformerId === deformerId);
+        if (liveCage) {
+          renderer.setWarpCageOverlay({
+            cols: liveCage.cols,
+            rows: liveCage.rows,
+            pointsWorld: liveCage.evaluatedPointsWorld,
+            activeHandleIndex: handleIndex,
+            lineColorHex: theme === 'dark' ? '#9B72F2' : '#7C3AED',
+            handleColorHex: theme === 'dark' ? '#C4A5FF' : '#6D28D9',
+            activeHandleColorHex: theme === 'dark' ? '#FF6B78' : '#E11D48',
+            opacity: liveCage.enabled ? 0.94 : 0.45,
+          });
+        }
+        return;
+      }
+
       if (sculptDragRef.current.active) {
         const rect = e.currentTarget.getBoundingClientRect();
         const world = renderer.canvasOffsetToWorld(e.clientX - rect.left, e.clientY - rect.top);
@@ -1462,6 +1987,21 @@ export function StudioWorkspace() {
         sculptDragRef.current.lastWorld = [world.x, world.y];
         engine.setSculptPreviewVertex(nodeId, vertexIndex, world.x, world.y);
         renderer.applyDrawList(engine.getDrawList());
+        return;
+      }
+
+      if (activeTool === 'warp' && selectedWarpDeformer) {
+        const rect = e.currentTarget.getBoundingClientRect();
+        const world = renderer.canvasOffsetToWorld(e.clientX - rect.left, e.clientY - rect.top);
+        if (!world) return;
+        const pickRadius = renderer.getViewHalfHeight() * 0.095;
+        const picked = engine.pickWarpHandleAtWorld(
+          selectedWarpDeformer.deformerId,
+          world.x,
+          world.y,
+          pickRadius
+        );
+        setHoveredWarpHandleIndex((prev) => (prev === picked ? prev : picked));
         return;
       }
 
@@ -1479,7 +2019,7 @@ export function StudioWorkspace() {
         setHoveredVertexIndex((prev) => (prev === picked ? prev : picked));
       }
     },
-    [activeTool, selectedNode]
+    [activeTool, selectedNode, selectedWarpDeformer, theme]
   );
 
   const handleCanvasPointerUp = useCallback(
@@ -1490,6 +2030,31 @@ export function StudioWorkspace() {
           e.currentTarget.releasePointerCapture(e.pointerId);
         } catch {
           // ignore if not captured
+        }
+        return;
+      }
+
+      if (warpDragRef.current.active) {
+        const { deformerId, handleIndex, lastWorld } = warpDragRef.current;
+        warpDragRef.current.active = false;
+        warpDragRef.current.lastWorld = null;
+        try {
+          e.currentTarget.releasePointerCapture(e.pointerId);
+        } catch {
+          // ignore if not captured
+        }
+        const engine = engineRef.current;
+        if (engine && !engine.isDisposed()) {
+          engine.clearWarpPreview();
+          if (e.type !== 'pointercancel' && lastWorld) {
+            executeHumanCommand({
+              type: 'set_warp_deformer_handles',
+              deformer_id: deformerId,
+              edits: [{ handle_index: handleIndex, world_position: lastWorld }],
+            });
+          } else {
+            syncFromEngine(false);
+          }
         }
         return;
       }
@@ -1537,6 +2102,7 @@ export function StudioWorkspace() {
         onOpenProjectFile={(file) => void handleOpenProjectFile(file)}
         onImportArtFile={(file) => void handleImportArtFile(file)}
         onImportSamplePsd={() => void handleImportSamplePsd()}
+        onOpenExport={() => setExportOpen(true)}
         documentRevision={documentRevision}
         history={history}
         onUndo={() => executeHumanCommand({ type: 'undo' })}
@@ -1618,7 +2184,11 @@ export function StudioWorkspace() {
                     ? hoveredVertexIndex !== null
                       ? 'move'
                       : 'crosshair'
-                    : 'default',
+                    : activeTool === 'warp'
+                      ? hoveredWarpHandleIndex !== null
+                        ? 'move'
+                        : 'crosshair'
+                      : 'default',
             }}
           />
 
@@ -1772,6 +2342,31 @@ export function StudioWorkspace() {
             </div>
           )}
 
+          {/* Quiet Warp Cage Indicator (only visible while Warp Deformer Cage tool is active) */}
+          {activeTool === 'warp' && selectedWarpDeformer && (
+            <div
+              data-testid="warp-mode-banner"
+              className="pointer-events-none absolute left-2.5 bottom-2.5 flex items-center gap-1.5 rounded border px-2 py-1 text-[11px] font-medium backdrop-blur-sm"
+              style={{
+                backgroundColor: 'color-mix(in srgb, var(--dcc-bar) 88%, transparent)',
+                borderColor: 'var(--accent-orchid)',
+                color: 'var(--fg-primary)',
+              }}
+            >
+              <span
+                className="h-2 w-2 rounded-full"
+                style={{ backgroundColor: 'var(--accent-orchid)' }}
+                aria-hidden="true"
+              />
+              <span>
+                Warp Cage: <strong>{selectedWarpDeformer.name}</strong> ·{' '}
+                {selectedWarpDeformer.cols}×{selectedWarpDeformer.rows} (
+                {selectedWarpDeformer.targetNodeIds.length}{' '}
+                {selectedWarpDeformer.targetNodeIds.length === 1 ? 'part' : 'parts'})
+              </span>
+            </div>
+          )}
+
           {/* Minimal Bottom-Right Corner Viewport Overlay Micro-Strip */}
           <div
             className="absolute right-2.5 bottom-2.5 flex items-center gap-1 rounded border p-0.5 backdrop-blur-sm"
@@ -1866,8 +2461,12 @@ export function StudioWorkspace() {
           selectedParameter={selectedParameter}
           onApplyNodeTransform={handleApplyNodeTransform}
           onSetNodeOpacity={handleSetNodeOpacity}
+          onPreviewNodeOpacity={handlePreviewNodeOpacity}
+          onClearNodeOpacityPreview={handleClearNodeOpacityPreview}
           onSetNodeDrawOrder={handleSetNodeDrawOrder}
           onReparentNode={handleReparentNode}
+          onSetNodeBlendMode={handleSetNodeBlendMode}
+          onSetNodeMasking={handleSetNodeMasking}
           onReplaceNodeTexture={(texId, file) => void handleReplaceNodeTexture(texId, file)}
           onAutoMeshNode={handleAutoMeshNode}
           onSnapToKeyform={handlePreviewChange}
@@ -1885,6 +2484,17 @@ export function StudioWorkspace() {
           onTogglePhysicsEnabled={handleTogglePhysicsEnabled}
           onResetPhysics={handleResetPhysics}
           onUpdatePhysicsRig={handleUpdatePhysicsRig}
+          onPreviewPhysicsRig={handlePreviewPhysicsRig}
+          onClearPhysicsRigPreview={handleClearPhysicsRigPreview}
+          activeTool={activeTool}
+          warpDeformers={warpDeformers}
+          selectedWarpId={selectedWarpDeformer?.deformerId ?? null}
+          onSelectWarp={setSelectedWarpId}
+          onEditWarpCage={handleEditWarpCage}
+          onCreateWarpDeformer={handleCreateWarpDeformer}
+          onUpdateWarpDeformerConfig={handleUpdateWarpDeformerConfig}
+          onResetWarpDeformer={handleResetWarpDeformer}
+          onDeleteWarpDeformer={handleDeleteWarpDeformer}
         />
       </div>
 
@@ -1897,6 +2507,22 @@ export function StudioWorkspace() {
         mcpSession={mcpSession}
         autosaveStatus={autosaveStatus}
         zoomPercent={zoomPercent}
+      />
+
+      {/* Slice 08: Export & Live Web Player Packaging Dialog */}
+      <ExportModal
+        isOpen={exportOpen}
+        onClose={() => setExportOpen(false)}
+        projectId={projectId}
+        fixtureName={fixture}
+        hasTimeline={timeline !== null}
+        clipName={timeline?.name ?? 'Static Pose'}
+        clipDurationSec={timeline?.duration ?? 2.0}
+        runtimeStats={runtimeStats}
+        onCaptureCurrentPng={handleCaptureCurrentPng}
+        onExportSpriteFrames={handleExportSpriteFrames}
+        onRecordWebmClip={handleRecordWebmClip}
+        onExportRuntimeBundleJson={handleExportRuntimeBundleJson}
       />
     </div>
   );
