@@ -3,6 +3,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  CircleDot,
   Crosshair,
   Grid2x2,
   Layers,
@@ -20,6 +21,9 @@ import {
   type CommandEnvelope,
   type CommandPayload,
   type DrawListSnapshot,
+  type ExpressionParam1DEntry,
+  type ExpressionParam2DEntry,
+  type ExpressionSnapshot,
   type FixtureName,
   type HistoryStateSnapshot,
   type MaskMode,
@@ -29,9 +33,15 @@ import {
   type PsdImportReport,
   type RuntimeExportStats,
   type SceneNodeSummary,
+  type TimelineEasing,
   type TimelineSnapshot,
+  type TrackingBindingSnapshot,
+  type TrackingChannel,
+  type TrackingTarget,
   type Transform2DInput,
+  type WarpBindingTarget,
   type WarpDeformerSnapshot,
+  type WarpMirrorAxis,
 } from '@hayat2d/sdk';
 import {
   BabylonDrawListRenderer,
@@ -49,6 +59,12 @@ import {
 } from '@/lib/localAutosave';
 import { computeExportFrameSchedule } from '@/lib/exportPipeline';
 import { decodeImageFileToStraightRgba } from '@/lib/pngDecoder';
+import {
+  startMicrophoneAnalyser,
+  synthesizeSpeechTestFrame,
+  type LiveInputMode,
+  type MicrophoneAnalyserHandle,
+} from '@/lib/liveTrackingAudio';
 import { ExportModal, type CapturedTransparentFrame } from './ExportModal';
 import { StudioTopBar } from './StudioTopBar';
 import { ToolRail } from './ToolRail';
@@ -83,23 +99,35 @@ declare global {
       getParameters2D: () => Parameter2DSnapshot[];
       getPhysicsRigs: () => PhysicsRigSnapshot[];
       getWarpDeformers: () => WarpDeformerSnapshot[];
+      getExpressions: () => ExpressionSnapshot[];
+      getTrackingBindings: () => TrackingBindingSnapshot[];
       getTimeline: () => TimelineSnapshot | null;
       getHistory: () => HistoryStateSnapshot | null;
       getDocumentRevision: () => number;
       getWasmMeta: () => typeof WASM_ARTIFACT_META;
       getMcpSession: () => { sessionId: string; token: string; bridgeUrl: string } | null;
       setParameter2DPreview: (paramId: number, x: number, y: number) => Parameter2DSnapshot | null;
+      setLiveInputMode: (mode: LiveInputMode) => Promise<void>;
       stepSimulation: (dtSeconds: number, advanceTimeline?: boolean) => void;
       scrubTimeline: (timeSeconds: number) => TimelineSnapshot | null;
+      setActiveClip: (clipId: number, crossfadeSec?: number) => TimelineSnapshot | null;
       setPlaying: (playing: boolean) => void;
       sculptVertex: (
         nodeId: number,
         vertexIndex: number,
         worldX: number,
         worldY: number,
-        paramId?: number | null
+        paramId?: number | null,
+        brushRadius?: number
       ) => void;
-      warpHandle: (deformerId: number, handleIndex: number, worldX: number, worldY: number) => void;
+      warpHandle: (
+        deformerId: number,
+        handleIndex: number,
+        worldX: number,
+        worldY: number,
+        bindingTarget?: WarpBindingTarget | null,
+        brushRadius?: number
+      ) => void;
       setFixture: (name: Exclude<FixtureName, 'loaded-project'>) => Promise<void>;
       setBackdrop: (backdrop: ViewportBackdrop) => void;
       serializeDocumentJson: () => string | null;
@@ -187,6 +215,9 @@ export function StudioWorkspace() {
   const simRafRef = useRef<number | null>(null);
   const simLastTimeRef = useRef<number | null>(null);
   const simLastUiSyncRef = useRef(0);
+  const liveInputModeRef = useRef<LiveInputMode>('off');
+  const liveStartTimeRef = useRef<number>(0);
+  const micHandleRef = useRef<MicrophoneAnalyserHandle | null>(null);
 
   const [theme, setTheme] = useState<'dark' | 'light'>('dark');
   const [fixture, setFixture] = useState<FixtureName>(DEFAULT_FIXTURE);
@@ -201,7 +232,13 @@ export function StudioWorkspace() {
   const [parameters2D, setParameters2D] = useState<Parameter2DSnapshot[]>([]);
   const [physicsRigs, setPhysicsRigs] = useState<PhysicsRigSnapshot[]>([]);
   const [warpDeformers, setWarpDeformers] = useState<WarpDeformerSnapshot[]>([]);
+  const [expressions, setExpressions] = useState<ExpressionSnapshot[]>([]);
+  const [trackingBindings, setTrackingBindings] = useState<TrackingBindingSnapshot[]>([]);
+  const [liveInputMode, setLiveInputMode] = useState<LiveInputMode>('off');
+  const [liveMicError, setLiveMicError] = useState<string | null>(null);
   const [selectedWarpId, setSelectedWarpId] = useState<number | null>(null);
+  const [activeWarpBindingTarget, setActiveWarpBindingTarget] =
+    useState<WarpBindingTarget | null>(null);
   const [hoveredWarpHandleIndex, setHoveredWarpHandleIndex] = useState<number | null>(null);
   const [timeline, setTimeline] = useState<TimelineSnapshot | null>(null);
   const [isPlaying, setIsPlaying] = useState(false);
@@ -210,6 +247,12 @@ export function StudioWorkspace() {
   const [selectedTrackId, setSelectedTrackId] = useState<string>('head_x');
   const [selectedParamId, setSelectedParamId] = useState<number | null>(1);
   const [hoveredVertexIndex, setHoveredVertexIndex] = useState<number | null>(null);
+  const [softBrushRadius, setSoftBrushRadius] = useState<number>(0);
+  const [brushCursor, setBrushCursor] = useState<{
+    x: number;
+    y: number;
+    radiusPx: number;
+  } | null>(null);
   const [history, setHistory] = useState<HistoryStateSnapshot | null>(null);
   const [drawList, setDrawList] = useState<DrawListSnapshot | null>(null);
 
@@ -280,6 +323,44 @@ export function StudioWorkspace() {
       warpDeformers.find((w) => w.deformerId === selectedWarpId) ?? warpDeformers[0] ?? null,
     [warpDeformers, selectedWarpId]
   );
+
+  // Ensure activeWarpBindingTarget always refers to a parameter currently bound on the selected cage
+  const resolvedWarpBindingTarget = useMemo<WarpBindingTarget | null>(() => {
+    if (!selectedWarpDeformer || !activeWarpBindingTarget) return null;
+    if (activeWarpBindingTarget.kind === 'param_2d') {
+      return selectedWarpDeformer.param2DBindings.some(
+        (b) => b.paramId === activeWarpBindingTarget.param_id
+      )
+        ? activeWarpBindingTarget
+        : null;
+    }
+    return selectedWarpDeformer.param1DBindings.some(
+      (b) => b.paramId === activeWarpBindingTarget.param_id
+    )
+      ? activeWarpBindingTarget
+      : null;
+  }, [selectedWarpDeformer, activeWarpBindingTarget]);
+
+  const activeWarpAuthoringLabel = useMemo(() => {
+    if (!selectedWarpDeformer || !resolvedWarpBindingTarget) {
+      return 'Base Pose';
+    }
+    if (resolvedWarpBindingTarget.kind === 'param_2d') {
+      const b2 = selectedWarpDeformer.param2DBindings.find(
+        (b) => b.paramId === resolvedWarpBindingTarget.param_id
+      );
+      if (!b2) return 'Base Pose';
+      const poseStr = `(${b2.effectiveX.toFixed(1)}, ${b2.effectiveY.toFixed(1)})`;
+      return b2.onExactKnot
+        ? `${b2.paramName} ${poseStr}`
+        : `${b2.paramName} ${poseStr} → knot (${b2.nearestKnotX}, ${b2.nearestKnotY})`;
+    }
+    const b1 = selectedWarpDeformer.param1DBindings.find(
+      (b) => b.paramId === resolvedWarpBindingTarget.param_id
+    );
+    if (!b1) return 'Base Pose';
+    return `${b1.paramName} (${b1.effectiveValue.toFixed(2)})`;
+  }, [selectedWarpDeformer, resolvedWarpBindingTarget]);
 
   // Target 1D parameter for direct vertex sculpting on the selected part (or null -> rest mesh sculpt)
   const activeSculptParam = useMemo(() => {
@@ -422,12 +503,14 @@ export function StudioWorkspace() {
     simLastTimeRef.current = null;
   }, []);
 
-  // Auto-sleeping rAF loop: runs ONLY while timeline is playing or spring physics is unsettled
+  // Auto-sleeping rAF loop: runs while timeline is playing, live tracking is active, or physics/envelopes are unsettled
   const wakeSimulationLoop = useCallback(() => {
     if (simRafRef.current !== null) return;
     const engine = engineRef.current;
     if (!engine || engine.isDisposed()) return;
-    if (!isPlayingRef.current && engine.isPhysicsSettled()) return;
+    if (!isPlayingRef.current && liveInputModeRef.current === 'off' && engine.isPhysicsSettled()) {
+      return;
+    }
 
     const tick = (now: number) => {
       simRafRef.current = null;
@@ -443,6 +526,18 @@ export function StudioWorkspace() {
           ? 1 / 60
           : Math.min(0.05, Math.max(0.001, (now - simLastTimeRef.current) / 1000));
       simLastTimeRef.current = now;
+
+      const mode = liveInputModeRef.current;
+      if (mode === 'sim') {
+        const elapsedSec = Math.max(0, (now - liveStartTimeRef.current) / 1000) + 0.12;
+        eng.pushLiveTrackingFrame(synthesizeSpeechTestFrame(elapsedSec));
+      } else if (mode === 'mic' && micHandleRef.current) {
+        const metrics = micHandleRef.current.sample();
+        eng.pushLiveTrackingFrame({
+          audio_volume: metrics.volume,
+          audio_vowel_open: metrics.vowelOpen,
+        });
+      }
 
       const playing = isPlayingRef.current;
       eng.stepSimulation(dt, playing);
@@ -467,12 +562,14 @@ export function StudioWorkspace() {
         }
       }
 
-      const keepRunning = playing || !eng.isPhysicsSettled();
+      const keepRunning = playing || liveInputModeRef.current !== 'off' || !eng.isPhysicsSettled();
       if (!keepRunning || now - simLastUiSyncRef.current >= 55) {
         simLastUiSyncRef.current = now;
         setTimeline(eng.getTimeline());
         setPhysicsRigs(eng.getPhysicsRigs());
         setWarpDeformers(eng.getWarpDeformers());
+        setExpressions(eng.getExpressions());
+        setTrackingBindings(eng.getTrackingBindings());
         setParameters(eng.getParameters());
         setParameters2D(eng.getParameters2D());
       }
@@ -513,6 +610,8 @@ export function StudioWorkspace() {
     const nextParams2D = engine.getParameters2D();
     const nextPhysics = engine.getPhysicsRigs();
     const nextWarps = engine.getWarpDeformers();
+    const nextExpressions = engine.getExpressions();
+    const nextTrackingBindings = engine.getTrackingBindings();
     const nextTimeline = engine.getTimeline();
     const nextHistory = engine.getHistory();
     const nextRuntimeStats = engine.getRuntimeExportStats();
@@ -524,6 +623,8 @@ export function StudioWorkspace() {
     setParameters2D(nextParams2D);
     setPhysicsRigs(nextPhysics);
     setWarpDeformers(nextWarps);
+    setExpressions(nextExpressions);
+    setTrackingBindings(nextTrackingBindings);
     setTimeline(nextTimeline);
     setHistory(nextHistory);
     setRuntimeStats(nextRuntimeStats);
@@ -545,6 +646,13 @@ export function StudioWorkspace() {
     }
   }, []);
 
+  const stopMicrophoneCapture = useCallback(() => {
+    if (micHandleRef.current) {
+      micHandleRef.current.stop();
+      micHandleRef.current = null;
+    }
+  }, []);
+
   const mountNewEngine = useCallback(
     (
       nextEngine: HayatEngine,
@@ -553,6 +661,10 @@ export function StudioWorkspace() {
     ) => {
       isPlayingRef.current = false;
       setIsPlaying(false);
+      liveInputModeRef.current = 'off';
+      setLiveInputMode('off');
+      setLiveMicError(null);
+      stopMicrophoneCapture();
       stopSimulationLoop();
 
       const prevEngine = engineRef.current;
@@ -576,7 +688,7 @@ export function StudioWorkspace() {
         scheduleAutosave();
       }
     },
-    [stopSimulationLoop, syncFromEngine, syncBridgeSnapshot, scheduleAutosave]
+    [stopMicrophoneCapture, stopSimulationLoop, syncFromEngine, syncBridgeSnapshot, scheduleAutosave]
   );
 
   const loadFixture = useCallback(
@@ -822,6 +934,8 @@ export function StudioWorkspace() {
     return () => {
       cancelled = true;
       isPlayingRef.current = false;
+      liveInputModeRef.current = 'off';
+      stopMicrophoneCapture();
       stopSimulationLoop();
       resizeObserver.disconnect();
       if (autosaveTimerRef.current) {
@@ -843,6 +957,57 @@ export function StudioWorkspace() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  // Slice 14: Lip-Sync & Live Tracking Input Bridge mode handler
+  const handleSetLiveInputMode = useCallback(
+    async (nextMode: LiveInputMode) => {
+      const engine = engineRef.current;
+      if (!engine || engine.isDisposed()) return;
+      setLiveMicError(null);
+      stopMicrophoneCapture();
+
+      if (nextMode === 'off') {
+        liveInputModeRef.current = 'off';
+        setLiveInputMode('off');
+        engine.setLiveTrackingEnabled(false);
+        syncFromEngine(false);
+        wakeSimulationLoop();
+        return;
+      }
+
+      if (nextMode === 'sim') {
+        liveStartTimeRef.current = performance.now();
+        liveInputModeRef.current = 'sim';
+        setLiveInputMode('sim');
+        engine.pushLiveTrackingFrame(synthesizeSpeechTestFrame(0.12));
+        syncFromEngine(false);
+        wakeSimulationLoop();
+        return;
+      }
+
+      try {
+        const handle = await startMicrophoneAnalyser();
+        micHandleRef.current = handle;
+        liveStartTimeRef.current = performance.now();
+        liveInputModeRef.current = 'mic';
+        setLiveInputMode('mic');
+        const initial = handle.sample();
+        engine.pushLiveTrackingFrame({
+          audio_volume: initial.volume,
+          audio_vowel_open: initial.vowelOpen,
+        });
+        syncFromEngine(false);
+        wakeSimulationLoop();
+      } catch (err) {
+        liveInputModeRef.current = 'off';
+        setLiveInputMode('off');
+        setLiveMicError(
+          err instanceof Error ? err.message : 'Microphone permission denied or unavailable.'
+        );
+      }
+    },
+    [stopMicrophoneCapture, syncFromEngine, wakeSimulationLoop]
+  );
+
   // Expose read-only & deterministic test inspection hooks
   useEffect(() => {
     window.__HAYAT_STUDIO__ = {
@@ -854,6 +1019,8 @@ export function StudioWorkspace() {
       getParameters2D: () => engineRef.current?.getParameters2D() ?? [],
       getPhysicsRigs: () => engineRef.current?.getPhysicsRigs() ?? [],
       getWarpDeformers: () => engineRef.current?.getWarpDeformers() ?? [],
+      getExpressions: () => engineRef.current?.getExpressions() ?? [],
+      getTrackingBindings: () => engineRef.current?.getTrackingBindings() ?? [],
       getTimeline: () => engineRef.current?.getTimeline() ?? null,
       getHistory: () => engineRef.current?.getHistory() ?? null,
       getDocumentRevision: () => engineRef.current?.getDocumentRevision() ?? 0,
@@ -874,6 +1041,9 @@ export function StudioWorkspace() {
         wakeSimulationLoop();
         return snap;
       },
+      setLiveInputMode: async (mode: LiveInputMode) => {
+        await handleSetLiveInputMode(mode);
+      },
       stepSimulation: (dtSeconds: number, advanceTimeline = true) => {
         const engine = engineRef.current;
         if (!engine || engine.isDisposed()) return;
@@ -887,6 +1057,14 @@ export function StudioWorkspace() {
         setIsPlaying(false);
         const snap = engine.scrubTimeline(timeSeconds);
         syncFromEngine(false);
+        return snap;
+      },
+      setActiveClip: (clipId: number, crossfadeSec = 0) => {
+        const engine = engineRef.current;
+        if (!engine || engine.isDisposed()) return null;
+        const snap = engine.setActiveClip(clipId, crossfadeSec);
+        syncFromEngine(false);
+        wakeSimulationLoop();
         return snap;
       },
       setPlaying: (playing: boolean) => {
@@ -904,20 +1082,31 @@ export function StudioWorkspace() {
         vertexIndex: number,
         worldX: number,
         worldY: number,
-        paramId: number | null = null
+        paramId: number | null = null,
+        brushRadius = 0
       ) => {
         executeHumanCommand({
           type: 'sculpt_mesh_vertices',
           node_id: nodeId,
           param_id: paramId,
           edits: [{ vertex_index: vertexIndex, world_position: [worldX, worldY] }],
+          brush_radius: brushRadius,
         });
       },
-      warpHandle: (deformerId: number, handleIndex: number, worldX: number, worldY: number) => {
+      warpHandle: (
+        deformerId: number,
+        handleIndex: number,
+        worldX: number,
+        worldY: number,
+        bindingTarget?: WarpBindingTarget | null,
+        brushRadius = 0
+      ) => {
         executeHumanCommand({
           type: 'set_warp_deformer_handles',
           deformer_id: deformerId,
           edits: [{ handle_index: handleIndex, world_position: [worldX, worldY] }],
+          binding_target: bindingTarget ?? null,
+          brush_radius: brushRadius,
         });
       },
       setFixture: (name) => loadFixture(name, { clearAutosave: true }),
@@ -955,6 +1144,7 @@ export function StudioWorkspace() {
     flushAutosaveNow,
     syncFromEngine,
     wakeSimulationLoop,
+    handleSetLiveInputMode,
   ]);
 
   // Global DCC keyboard shortcuts (Undo, Redo, Tools, Fit, Space-Pan)
@@ -983,6 +1173,14 @@ export function StudioWorkspace() {
         return;
       }
 
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'y') {
+        if (!isEditable) {
+          e.preventDefault();
+          executeHumanCommand({ type: 'redo' });
+        }
+        return;
+      }
+
       if (isEditable) return;
 
       if (e.code === 'Space') {
@@ -998,7 +1196,11 @@ export function StudioWorkspace() {
       else if (key === 'h') handleSelectTool('pan');
       else if (key === 'm') setShowWireframe((v) => !v);
       else if (key === 'k') setShowVertices((v) => !v);
-      else if (key === 'f') {
+      else if (e.key === '[') {
+        setSoftBrushRadius((r) => Math.max(0, Math.round((r - 0.05) * 100) / 100));
+      } else if (e.key === ']') {
+        setSoftBrushRadius((r) => Math.min(1.8, Math.round((r + 0.05) * 100) / 100));
+      } else if (key === 'f') {
         rendererRef.current?.resetView(DEFAULT_HALF_HEIGHT);
         setZoomPercent(100);
       }
@@ -1086,6 +1288,204 @@ export function StudioWorkspace() {
     [executeHumanCommand]
   );
 
+  // Slice 13: Expressions & Blend Shapes handlers
+  const collectCurrentPoseExpressionEntries = useCallback((): {
+    param1DEntries: ExpressionParam1DEntry[];
+    param2DEntries: ExpressionParam2DEntry[];
+  } => {
+    const engine = engineRef.current;
+    if (!engine || engine.isDisposed()) {
+      return { param1DEntries: [], param2DEntries: [] };
+    }
+    const round3 = (n: number) => Math.round(n * 1000) / 1000;
+    const params1D = engine.getParameters();
+    const params2D = engine.getParameters2D();
+
+    const param1DEntries: ExpressionParam1DEntry[] = [];
+    for (const p of params1D) {
+      const delta = round3(p.effectiveValue - p.defaultValue);
+      if (Math.abs(delta) > 0.005) {
+        param1DEntries.push({
+          param_id: p.paramId,
+          value: delta,
+          blend_mode: 'add',
+        });
+      }
+    }
+
+    const param2DEntries: ExpressionParam2DEntry[] = [];
+    for (const p2d of params2D) {
+      const dx = round3(p2d.effectiveX - p2d.defaultX);
+      const dy = round3(p2d.effectiveY - p2d.defaultY);
+      if (Math.hypot(dx, dy) > 0.005) {
+        param2DEntries.push({
+          param_id: p2d.paramId,
+          x: dx,
+          y: dy,
+          blend_mode: 'add',
+        });
+      }
+    }
+
+    // If captured at neutral rest pose, attach a zero-delta anchor entry on the primary parameter
+    if (param1DEntries.length === 0 && param2DEntries.length === 0) {
+      if (params2D.length > 0) {
+        param2DEntries.push({
+          param_id: params2D[0].paramId,
+          x: 0,
+          y: 0,
+          blend_mode: 'add',
+        });
+      } else if (params1D.length > 0) {
+        param1DEntries.push({
+          param_id: params1D[0].paramId,
+          value: 0,
+          blend_mode: 'add',
+        });
+      }
+    }
+
+    return { param1DEntries, param2DEntries };
+  }, []);
+
+  const handleTriggerExpression = useCallback(
+    (expressionId: number) => {
+      const engine = engineRef.current;
+      if (!engine || engine.isDisposed()) return;
+      const current = engine.getExpressions().find((e) => e.expressionId === expressionId);
+      if (current && current.targetWeight > 0.5) {
+        engine.setExpressionWeight(expressionId, 0, false);
+      } else {
+        engine.triggerExpression(expressionId, true, false);
+      }
+      syncFromEngine(false);
+      wakeSimulationLoop();
+    },
+    [syncFromEngine, wakeSimulationLoop]
+  );
+
+  const handleSetExpressionWeight = useCallback(
+    (expressionId: number, weight: number) => {
+      const engine = engineRef.current;
+      if (!engine || engine.isDisposed()) return;
+      engine.setExpressionWeight(expressionId, weight, true);
+      syncFromEngine(false);
+      wakeSimulationLoop();
+    },
+    [syncFromEngine, wakeSimulationLoop]
+  );
+
+  const handleClearExpressions = useCallback(() => {
+    const engine = engineRef.current;
+    if (!engine || engine.isDisposed()) return;
+    engine.clearExpressions(false);
+    syncFromEngine(false);
+    wakeSimulationLoop();
+  }, [syncFromEngine, wakeSimulationLoop]);
+
+  const handleCaptureExpression = useCallback(
+    (name: string, fadeSec: number) => {
+      const { param1DEntries, param2DEntries } = collectCurrentPoseExpressionEntries();
+      executeHumanCommand({
+        type: 'create_expression',
+        name,
+        fade_in_sec: fadeSec,
+        fade_out_sec: fadeSec,
+        param_1d_entries: param1DEntries,
+        param_2d_entries: param2DEntries,
+        node_opacity_entries: [],
+      });
+    },
+    [collectCurrentPoseExpressionEntries, executeHumanCommand]
+  );
+
+  const handleUpdateExpressionFromPose = useCallback(
+    (expression: ExpressionSnapshot) => {
+      const { param1DEntries, param2DEntries } = collectCurrentPoseExpressionEntries();
+      executeHumanCommand({
+        type: 'update_expression',
+        expression_id: expression.expressionId,
+        name: expression.name,
+        fade_in_sec: expression.fadeInSec,
+        fade_out_sec: expression.fadeOutSec,
+        param_1d_entries: param1DEntries,
+        param_2d_entries: param2DEntries,
+        node_opacity_entries: expression.nodeOpacityEntries,
+      });
+    },
+    [collectCurrentPoseExpressionEntries, executeHumanCommand]
+  );
+
+  const handleDeleteExpression = useCallback(
+    (expressionId: number) => {
+      executeHumanCommand({
+        type: 'delete_expression',
+        expression_id: expressionId,
+      });
+    },
+    [executeHumanCommand]
+  );
+
+  // Slice 14: Canonical Live Tracking Binding command handlers
+  const handleToggleTrackingBinding = useCallback(
+    (binding: TrackingBindingSnapshot) => {
+      executeHumanCommand({
+        type: 'upsert_tracking_binding',
+        binding_id: binding.bindingId,
+        name: binding.name,
+        enabled: !binding.enabled,
+        channel: binding.channel,
+        target: binding.target,
+        input_min: binding.inputMin,
+        input_max: binding.inputMax,
+        output_min: binding.outputMin,
+        output_max: binding.outputMax,
+        attack_sec: binding.attackSec,
+        release_sec: binding.releaseSec,
+        curve: binding.curve,
+        blend_mode: binding.blendMode,
+      });
+    },
+    [executeHumanCommand]
+  );
+
+  const handleCreateTrackingBinding = useCallback(
+    (input: {
+      name: string;
+      channel: TrackingChannel;
+      target: TrackingTarget;
+      outputMax: number;
+    }) => {
+      const isSigned = input.channel === 'head_yaw' || input.channel === 'head_pitch';
+      executeHumanCommand({
+        type: 'upsert_tracking_binding',
+        name: input.name,
+        enabled: true,
+        channel: input.channel,
+        target: input.target,
+        input_min: isSigned ? -1.0 : 0.04,
+        input_max: isSigned ? 1.0 : 0.7,
+        output_min: isSigned ? -input.outputMax : 0.0,
+        output_max: input.outputMax,
+        attack_sec: 0.035,
+        release_sec: 0.12,
+        curve: 1.0,
+        blend_mode: 'add',
+      });
+    },
+    [executeHumanCommand]
+  );
+
+  const handleDeleteTrackingBinding = useCallback(
+    (bindingId: number) => {
+      executeHumanCommand({
+        type: 'delete_tracking_binding',
+        binding_id: bindingId,
+      });
+    },
+    [executeHumanCommand]
+  );
+
   // Animation Timeline & Spring Physics handlers
   const handleTogglePlay = useCallback(() => {
     const engine = engineRef.current;
@@ -1157,6 +1557,81 @@ export function StudioWorkspace() {
         clip_id: tl.clipId,
         track_id: trackId,
         time: timeSeconds,
+      });
+    },
+    [executeHumanCommand]
+  );
+
+  const handleSelectClip = useCallback(
+    (clipId: number) => {
+      const engine = engineRef.current;
+      if (!engine || engine.isDisposed()) return;
+      engine.setActiveClip(clipId, isPlayingRef.current ? 0.25 : 0);
+      syncFromEngine(false);
+      wakeSimulationLoop();
+    },
+    [syncFromEngine, wakeSimulationLoop]
+  );
+
+  const handleUpsertTimelineKeyframe = useCallback(
+    (args: {
+      trackId: string;
+      time: number;
+      value: number;
+      easing: TimelineEasing;
+      outHandle?: [number, number];
+      inHandle?: [number, number];
+    }) => {
+      const engine = engineRef.current;
+      if (!engine || engine.isDisposed()) return;
+      const tl = engine.getTimeline();
+      if (!tl) return;
+      executeHumanCommand({
+        type: 'upsert_timeline_keyframe',
+        clip_id: tl.clipId,
+        track_id: args.trackId,
+        time: Math.round(args.time * 1000) / 1000,
+        value: args.value,
+        easing: args.easing,
+        out_handle: args.outHandle,
+        in_handle: args.inHandle,
+      });
+    },
+    [executeHumanCommand]
+  );
+
+  const handleCreateAnimationClip = useCallback(
+    (args: { name: string; duration: number; fps: number; looping: boolean }) => {
+      executeHumanCommand({
+        type: 'create_animation_clip',
+        name: args.name,
+        duration: args.duration,
+        fps: args.fps,
+        looping: args.looping,
+      });
+    },
+    [executeHumanCommand]
+  );
+
+  const handleUpdateAnimationClip = useCallback(
+    (args: { clipId: number; name: string; duration: number; fps: number; looping: boolean }) => {
+      executeHumanCommand({
+        type: 'update_animation_clip',
+        clip_id: args.clipId,
+        name: args.name,
+        duration: args.duration,
+        fps: args.fps,
+        looping: args.looping,
+      });
+    },
+    [executeHumanCommand]
+  );
+
+  const handleDeleteAnimationClip = useCallback(
+    (clipId: number) => {
+      executeHumanCommand({
+        type: 'delete_animation_clip',
+        clip_id: clipId,
       });
     },
     [executeHumanCommand]
@@ -1403,10 +1878,60 @@ export function StudioWorkspace() {
   );
 
   const handleResetWarpDeformer = useCallback(
-    (deformerId: number) => {
+    (deformerId: number, bindingTarget?: WarpBindingTarget | null) => {
       executeHumanCommand({
         type: 'reset_warp_deformer',
         deformer_id: deformerId,
+        binding_target: bindingTarget ?? null,
+      });
+    },
+    [executeHumanCommand]
+  );
+
+  const handleBindWarpParameter = useCallback(
+    (deformerId: number, target: WarpBindingTarget) => {
+      executeHumanCommand({
+        type: 'bind_warp_deformer_parameter',
+        deformer_id: deformerId,
+        target,
+      });
+      setActiveWarpBindingTarget(target);
+    },
+    [executeHumanCommand]
+  );
+
+  const handleUnbindWarpParameter = useCallback(
+    (deformerId: number, target: WarpBindingTarget) => {
+      executeHumanCommand({
+        type: 'unbind_warp_deformer_parameter',
+        deformer_id: deformerId,
+        target,
+      });
+      setActiveWarpBindingTarget((prev) =>
+        prev && prev.kind === target.kind && prev.param_id === target.param_id ? null : prev
+      );
+    },
+    [executeHumanCommand]
+  );
+
+  const handleSynthesizeWarp2DCorners = useCallback(
+    (deformerId: number, paramId: number) => {
+      executeHumanCommand({
+        type: 'synthesize_warp_2d_corners',
+        deformer_id: deformerId,
+        param_id: paramId,
+      });
+    },
+    [executeHumanCommand]
+  );
+
+  const handleMirrorWarpKeyform = useCallback(
+    (deformerId: number, bindingTarget: WarpBindingTarget | null, axis: WarpMirrorAxis) => {
+      executeHumanCommand({
+        type: 'mirror_warp_keyform',
+        deformer_id: deformerId,
+        binding_target: bindingTarget,
+        axis,
       });
     },
     [executeHumanCommand]
@@ -1955,13 +2480,23 @@ export function StudioWorkspace() {
       const engine = engineRef.current;
       if (!renderer || !engine || engine.isDisposed()) return;
 
+      const rect = e.currentTarget.getBoundingClientRect();
+      const offsetX = e.clientX - rect.left;
+      const offsetY = e.clientY - rect.top;
+      if ((activeTool === 'warp' || activeTool === 'sculpt') && softBrushRadius > 1e-4) {
+        const halfH = Math.max(1e-4, renderer.getViewHalfHeight());
+        const radiusPx = (softBrushRadius / (2 * halfH)) * rect.height;
+        setBrushCursor({ x: offsetX, y: offsetY, radiusPx });
+      } else {
+        setBrushCursor((prev) => (prev === null ? prev : null));
+      }
+
       if (warpDragRef.current.active) {
-        const rect = e.currentTarget.getBoundingClientRect();
-        const world = renderer.canvasOffsetToWorld(e.clientX - rect.left, e.clientY - rect.top);
+        const world = renderer.canvasOffsetToWorld(offsetX, offsetY);
         if (!world) return;
         const { deformerId, handleIndex } = warpDragRef.current;
         warpDragRef.current.lastWorld = [world.x, world.y];
-        engine.setWarpHandlePreview(deformerId, handleIndex, world.x, world.y);
+        engine.setWarpHandlePreview(deformerId, handleIndex, world.x, world.y, softBrushRadius);
         renderer.applyDrawList(engine.getDrawList());
         const liveCage = engine.getWarpDeformers().find((w) => w.deformerId === deformerId);
         if (liveCage) {
@@ -1980,19 +2515,17 @@ export function StudioWorkspace() {
       }
 
       if (sculptDragRef.current.active) {
-        const rect = e.currentTarget.getBoundingClientRect();
-        const world = renderer.canvasOffsetToWorld(e.clientX - rect.left, e.clientY - rect.top);
+        const world = renderer.canvasOffsetToWorld(offsetX, offsetY);
         if (!world) return;
         const { nodeId, vertexIndex } = sculptDragRef.current;
         sculptDragRef.current.lastWorld = [world.x, world.y];
-        engine.setSculptPreviewVertex(nodeId, vertexIndex, world.x, world.y);
+        engine.setSculptPreviewVertex(nodeId, vertexIndex, world.x, world.y, softBrushRadius);
         renderer.applyDrawList(engine.getDrawList());
         return;
       }
 
       if (activeTool === 'warp' && selectedWarpDeformer) {
-        const rect = e.currentTarget.getBoundingClientRect();
-        const world = renderer.canvasOffsetToWorld(e.clientX - rect.left, e.clientY - rect.top);
+        const world = renderer.canvasOffsetToWorld(offsetX, offsetY);
         if (!world) return;
         const pickRadius = renderer.getViewHalfHeight() * 0.095;
         const picked = engine.pickWarpHandleAtWorld(
@@ -2006,8 +2539,7 @@ export function StudioWorkspace() {
       }
 
       if (activeTool === 'sculpt' && selectedNode) {
-        const rect = e.currentTarget.getBoundingClientRect();
-        const world = renderer.canvasOffsetToWorld(e.clientX - rect.left, e.clientY - rect.top);
+        const world = renderer.canvasOffsetToWorld(offsetX, offsetY);
         if (!world) return;
         const pickRadius = renderer.getViewHalfHeight() * 0.075;
         const picked = engine.pickVertexAtWorld(
@@ -2019,7 +2551,7 @@ export function StudioWorkspace() {
         setHoveredVertexIndex((prev) => (prev === picked ? prev : picked));
       }
     },
-    [activeTool, selectedNode, selectedWarpDeformer, theme]
+    [activeTool, selectedNode, selectedWarpDeformer, softBrushRadius, theme]
   );
 
   const handleCanvasPointerUp = useCallback(
@@ -2051,6 +2583,8 @@ export function StudioWorkspace() {
               type: 'set_warp_deformer_handles',
               deformer_id: deformerId,
               edits: [{ handle_index: handleIndex, world_position: lastWorld }],
+              binding_target: resolvedWarpBindingTarget,
+              brush_radius: softBrushRadius,
             });
           } else {
             syncFromEngine(false);
@@ -2077,6 +2611,7 @@ export function StudioWorkspace() {
               node_id: nodeId,
               param_id: paramId,
               edits: [{ vertex_index: vertexIndex, world_position: lastWorld }],
+              brush_radius: softBrushRadius,
             });
           } else {
             syncFromEngine(false);
@@ -2084,7 +2619,7 @@ export function StudioWorkspace() {
         }
       }
     },
-    [executeHumanCommand, syncFromEngine]
+    [executeHumanCommand, resolvedWarpBindingTarget, softBrushRadius, syncFromEngine]
   );
 
   return (
@@ -2147,6 +2682,10 @@ export function StudioWorkspace() {
           <ParametersDockPanel
             parameters={parameters}
             parameters2D={parameters2D}
+            expressions={expressions}
+            trackingBindings={trackingBindings}
+            liveInputMode={liveInputMode}
+            liveMicError={liveMicError}
             selectedParamId={selectedParameter?.paramId ?? null}
             onSelectParam={setSelectedParamId}
             onPreviewChange={handlePreviewChange}
@@ -2156,6 +2695,16 @@ export function StudioWorkspace() {
             onPreview2DChange={handlePreview2DChange}
             onDiscard2DPreview={handleDiscard2DPreview}
             onCommit2DDefault={handleCommit2DDefault}
+            onTriggerExpression={handleTriggerExpression}
+            onSetExpressionWeight={handleSetExpressionWeight}
+            onClearExpressions={handleClearExpressions}
+            onCaptureExpression={handleCaptureExpression}
+            onUpdateExpressionFromPose={handleUpdateExpressionFromPose}
+            onDeleteExpression={handleDeleteExpression}
+            onSetLiveInputMode={(mode) => void handleSetLiveInputMode(mode)}
+            onToggleTrackingBinding={handleToggleTrackingBinding}
+            onCreateTrackingBinding={handleCreateTrackingBinding}
+            onDeleteTrackingBinding={handleDeleteTrackingBinding}
           />
         </aside>
 
@@ -2174,6 +2723,7 @@ export function StudioWorkspace() {
             onPointerMove={handleCanvasPointerMove}
             onPointerUp={handleCanvasPointerUp}
             onPointerCancel={handleCanvasPointerUp}
+            onPointerLeave={() => setBrushCursor(null)}
             onDoubleClick={handleResetView}
             className="h-full w-full block touch-none"
             style={{
@@ -2191,6 +2741,30 @@ export function StudioWorkspace() {
                       : 'default',
             }}
           />
+
+          {/* Soft Brush world-space radius cursor indicator (pointer-events-none) */}
+          {brushCursor && softBrushRadius > 1e-4 && (activeTool === 'warp' || activeTool === 'sculpt') && (
+            <svg
+              aria-hidden="true"
+              data-testid="soft-brush-cursor-ring"
+              className="pointer-events-none absolute inset-0 h-full w-full"
+            >
+              <circle
+                cx={brushCursor.x}
+                cy={brushCursor.y}
+                r={Math.max(8, brushCursor.radiusPx)}
+                fill="none"
+                stroke={
+                  activeTool === 'warp'
+                    ? 'var(--accent-orchid)'
+                    : 'var(--accent-primary)'
+                }
+                strokeWidth="1.25"
+                strokeDasharray="4 3"
+                opacity="0.72"
+              />
+            </svg>
+          )}
 
           {initError && (
             <div
@@ -2317,11 +2891,67 @@ export function StudioWorkspace() {
             </section>
           )}
 
-          {/* Quiet Sculpt Target Indicator (only visible while Sculpt Vertices tool is active) */}
+          {/* Tool Options Bar: Soft Brush Controls (top-left of viewport when Sculpt or Warp tool is active) */}
+          {((activeTool === 'sculpt' && selectedNode) ||
+            (activeTool === 'warp' && selectedWarpDeformer)) && (
+            <div
+              data-testid="soft-brush-hud"
+              className="absolute left-2.5 top-2.5 z-10 flex items-center gap-1.5 rounded border px-2 py-0.5 text-[11px] backdrop-blur-sm"
+              style={{
+                backgroundColor: 'color-mix(in srgb, var(--dcc-bar) 90%, transparent)',
+                borderColor:
+                  softBrushRadius > 1e-4
+                    ? activeTool === 'warp'
+                      ? 'var(--accent-orchid)'
+                      : 'var(--accent-primary)'
+                    : 'var(--dcc-border)',
+                color: 'var(--fg-primary)',
+              }}
+            >
+              <button
+                type="button"
+                data-testid="soft-brush-toggle"
+                aria-pressed={softBrushRadius > 1e-4}
+                title="Toggle Soft Brush falloff ([ / ] to resize)"
+                onClick={() => setSoftBrushRadius((r) => (r > 1e-4 ? 0 : 1.05))}
+                className="inline-flex h-5 items-center gap-1 rounded px-1 font-medium transition-colors hover:bg-[var(--dcc-panel-hover)]"
+                style={{
+                  color:
+                    softBrushRadius > 1e-4
+                      ? activeTool === 'warp'
+                        ? 'var(--accent-orchid)'
+                        : 'var(--accent-primary)'
+                      : 'var(--fg-secondary)',
+                }}
+              >
+                <CircleDot className="h-3 w-3" aria-hidden="true" />
+                <span>Soft Brush</span>
+              </button>
+              <input
+                type="range"
+                aria-label="Soft Brush Radius"
+                data-testid="soft-brush-radius"
+                min={0}
+                max={1.8}
+                step={0.05}
+                value={softBrushRadius}
+                onChange={(e) => setSoftBrushRadius(Number(e.target.value))}
+                className="h-1.5 w-20 cursor-pointer accent-[var(--accent-orchid)]"
+              />
+              <span
+                data-testid="soft-brush-value"
+                className="tabular-nums w-11 text-right font-mono text-[10px] text-[var(--fg-muted)]"
+              >
+                {softBrushRadius > 1e-4 ? `R ${softBrushRadius.toFixed(2)}` : 'Single'}
+              </span>
+            </div>
+          )}
+
+          {/* Quiet Sculpt / Warp Mode Banner (bottom-left, bounded away from bottom-right micro-strip) */}
           {activeTool === 'sculpt' && selectedNode && (
             <div
               data-testid="sculpt-mode-banner"
-              className="pointer-events-none absolute left-2.5 bottom-2.5 flex items-center gap-1.5 rounded border px-2 py-1 text-[11px] font-medium backdrop-blur-sm"
+              className="pointer-events-none absolute left-2.5 bottom-2.5 flex max-w-[calc(100%-255px)] items-center gap-1.5 rounded border px-2 py-1 text-[11px] font-medium backdrop-blur-sm"
               style={{
                 backgroundColor: 'color-mix(in srgb, var(--dcc-bar) 88%, transparent)',
                 borderColor: 'var(--accent-primary)',
@@ -2329,11 +2959,11 @@ export function StudioWorkspace() {
               }}
             >
               <span
-                className="h-2 w-2 rounded-full"
+                className="h-2 w-2 shrink-0 rounded-full"
                 style={{ backgroundColor: 'var(--accent-primary)' }}
                 aria-hidden="true"
               />
-              <span>
+              <span className="truncate">
                 Sculpt: <strong>{selectedNode.name}</strong> ·{' '}
                 {activeSculptParam
                   ? `Keyform (${activeSculptParam.name} @ ${activeSculptParam.effectiveValue.toFixed(2)})`
@@ -2342,11 +2972,10 @@ export function StudioWorkspace() {
             </div>
           )}
 
-          {/* Quiet Warp Cage Indicator (only visible while Warp Deformer Cage tool is active) */}
           {activeTool === 'warp' && selectedWarpDeformer && (
             <div
               data-testid="warp-mode-banner"
-              className="pointer-events-none absolute left-2.5 bottom-2.5 flex items-center gap-1.5 rounded border px-2 py-1 text-[11px] font-medium backdrop-blur-sm"
+              className="pointer-events-none absolute left-2.5 bottom-2.5 flex max-w-[calc(100%-255px)] items-center gap-1.5 rounded border px-2 py-1 text-[11px] font-medium backdrop-blur-sm"
               style={{
                 backgroundColor: 'color-mix(in srgb, var(--dcc-bar) 88%, transparent)',
                 borderColor: 'var(--accent-orchid)',
@@ -2354,15 +2983,13 @@ export function StudioWorkspace() {
               }}
             >
               <span
-                className="h-2 w-2 rounded-full"
+                className="h-2 w-2 shrink-0 rounded-full"
                 style={{ backgroundColor: 'var(--accent-orchid)' }}
                 aria-hidden="true"
               />
-              <span>
-                Warp Cage: <strong>{selectedWarpDeformer.name}</strong> ·{' '}
-                {selectedWarpDeformer.cols}×{selectedWarpDeformer.rows} (
-                {selectedWarpDeformer.targetNodeIds.length}{' '}
-                {selectedWarpDeformer.targetNodeIds.length === 1 ? 'part' : 'parts'})
+              <span className="truncate">
+                Warp: <strong>{selectedWarpDeformer.name}</strong> ·{' '}
+                <strong>{activeWarpAuthoringLabel}</strong>
               </span>
             </div>
           )}
@@ -2442,11 +3069,16 @@ export function StudioWorkspace() {
             physicsEnabled={physicsEnabled}
             onToggleOpen={() => setTimelineOpen((open) => !open)}
             onSelectTrack={setSelectedTrackId}
+            onSelectClip={handleSelectClip}
             onTogglePlay={handleTogglePlay}
             onStop={handleStopTimeline}
             onScrub={handleScrubTimeline}
             onAddKeyframe={handleAddTimelineKeyframe}
+            onUpsertKeyframe={handleUpsertTimelineKeyframe}
             onDeleteKeyframe={handleDeleteTimelineKeyframe}
+            onCreateClip={handleCreateAnimationClip}
+            onUpdateClip={handleUpdateAnimationClip}
+            onDeleteClip={handleDeleteAnimationClip}
             onTogglePhysicsEnabled={handleTogglePhysicsEnabled}
           />
         </div>
@@ -2487,13 +3119,22 @@ export function StudioWorkspace() {
           onPreviewPhysicsRig={handlePreviewPhysicsRig}
           onClearPhysicsRigPreview={handleClearPhysicsRigPreview}
           activeTool={activeTool}
+          parameters={parameters}
+          parameters2D={parameters2D}
           warpDeformers={warpDeformers}
           selectedWarpId={selectedWarpDeformer?.deformerId ?? null}
+          activeWarpBindingTarget={resolvedWarpBindingTarget}
           onSelectWarp={setSelectedWarpId}
           onEditWarpCage={handleEditWarpCage}
+          onSelectWarpBindingTarget={setActiveWarpBindingTarget}
+          onBindWarpParameter={handleBindWarpParameter}
+          onUnbindWarpParameter={handleUnbindWarpParameter}
+          onSnap2DToKnot={handlePreview2DChange}
           onCreateWarpDeformer={handleCreateWarpDeformer}
           onUpdateWarpDeformerConfig={handleUpdateWarpDeformerConfig}
           onResetWarpDeformer={handleResetWarpDeformer}
+          onSynthesizeWarp2DCorners={handleSynthesizeWarp2DCorners}
+          onMirrorWarpKeyform={handleMirrorWarpKeyform}
           onDeleteWarpDeformer={handleDeleteWarpDeformer}
         />
       </div>

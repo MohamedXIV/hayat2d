@@ -875,6 +875,42 @@ pub fn coral_puppet_fixture() -> Result<CoreDocument, CoreError> {
         ],
     )?)?;
 
+    // Parameter 4 (Slice 14): Mouth Open [0, 1] on Head (NodeId 4) for real-time audio lip-sync.
+    // Exact zero at rest (0.0); smoothly opens the lower-center mouth/jaw contour at 1.0 without
+    // disturbing the upper eye region.
+    let mouth_closed = vec![[0.0, 0.0]; head_rest.len()];
+    let mouth_open: Vec<[f32; 2]> = head_rest
+        .iter()
+        .map(|[x, y]| {
+            let nx = (*x / 0.58).abs();
+            let center_focus = (1.0 - nx * 1.15).clamp(0.0, 1.0);
+            let lower_jaw = ((0.38 - *y) / 0.52).clamp(0.0, 1.0);
+            let w = center_focus * lower_jaw;
+            let dx = x.signum() * 0.036 * w * (1.0 - lower_jaw * 0.4);
+            let dy = -0.125 * w;
+            [dx, dy]
+        })
+        .collect();
+    doc.add_parameter(Parameter1D::new(
+        ParamId(4),
+        "Mouth Open",
+        NodeId(4),
+        0.0,
+        1.0,
+        0.0,
+        InterpolateMode::Linear,
+        vec![
+            Keyform1D {
+                key_value: 0.0,
+                vertex_deltas: mouth_closed,
+            },
+            Keyform1D {
+                key_value: 1.0,
+                vertex_deltas: mouth_open,
+            },
+        ],
+    )?)?;
+
     // Parameter 2D (Slice 06): Head Angle XY [-1, 1] x [-1, 1] 3x3 bilinear rigging pad.
     // Follows Live2D/Inochi2D 2.5D spherical head-turn principles:
     // - Head mesh warps its front facial plane (smile + cheeks) WITH gaze while outer ears/contour
@@ -1015,7 +1051,7 @@ pub fn coral_puppet_fixture() -> Result<CoreDocument, CoreError> {
         enabled: true,
     })?;
 
-    // Animation Clip (Slice 07): Idle Look & Blink (4.0s @ 30fps, looping)
+    // Animation Clip 1 (Slice 07): Idle Look & Blink (4.0s @ 30fps, looping)
     doc.add_animation_clip(crate::timeline::AnimationClip {
         id: crate::ids::ClipId(1),
         name: "Idle Look & Blink".to_string(),
@@ -1030,31 +1066,31 @@ pub fn coral_puppet_fixture() -> Result<CoreDocument, CoreError> {
                     param_id: Param2DId(1),
                 },
                 keyframes: vec![
-                    crate::timeline::TimelineKeyframe {
-                        time: 0.0,
-                        value: 0.0,
-                        easing: crate::timeline::TimelineEasing::EaseInOut,
-                    },
-                    crate::timeline::TimelineKeyframe {
-                        time: 1.0,
-                        value: 0.72,
-                        easing: crate::timeline::TimelineEasing::EaseInOut,
-                    },
-                    crate::timeline::TimelineKeyframe {
-                        time: 2.2,
-                        value: -0.68,
-                        easing: crate::timeline::TimelineEasing::EaseInOut,
-                    },
-                    crate::timeline::TimelineKeyframe {
-                        time: 3.3,
-                        value: 0.24,
-                        easing: crate::timeline::TimelineEasing::EaseInOut,
-                    },
-                    crate::timeline::TimelineKeyframe {
-                        time: 4.0,
-                        value: 0.0,
-                        easing: crate::timeline::TimelineEasing::Linear,
-                    },
+                    crate::timeline::TimelineKeyframe::new(
+                        0.0,
+                        0.0,
+                        crate::timeline::TimelineEasing::EaseInOut,
+                    ),
+                    crate::timeline::TimelineKeyframe::new(
+                        1.0,
+                        0.72,
+                        crate::timeline::TimelineEasing::EaseInOut,
+                    ),
+                    crate::timeline::TimelineKeyframe::new(
+                        2.2,
+                        -0.68,
+                        crate::timeline::TimelineEasing::EaseInOut,
+                    ),
+                    crate::timeline::TimelineKeyframe::new(
+                        3.3,
+                        0.24,
+                        crate::timeline::TimelineEasing::EaseInOut,
+                    ),
+                    crate::timeline::TimelineKeyframe::new(
+                        4.0,
+                        0.0,
+                        crate::timeline::TimelineEasing::Linear,
+                    ),
                 ],
             },
             crate::timeline::TimelineTrack {
@@ -1064,26 +1100,26 @@ pub fn coral_puppet_fixture() -> Result<CoreDocument, CoreError> {
                     param_id: Param2DId(1),
                 },
                 keyframes: vec![
-                    crate::timeline::TimelineKeyframe {
-                        time: 0.0,
-                        value: 0.0,
-                        easing: crate::timeline::TimelineEasing::EaseInOut,
-                    },
-                    crate::timeline::TimelineKeyframe {
-                        time: 1.2,
-                        value: 0.35,
-                        easing: crate::timeline::TimelineEasing::EaseInOut,
-                    },
-                    crate::timeline::TimelineKeyframe {
-                        time: 2.6,
-                        value: -0.28,
-                        easing: crate::timeline::TimelineEasing::EaseInOut,
-                    },
-                    crate::timeline::TimelineKeyframe {
-                        time: 4.0,
-                        value: 0.0,
-                        easing: crate::timeline::TimelineEasing::Linear,
-                    },
+                    crate::timeline::TimelineKeyframe::new(
+                        0.0,
+                        0.0,
+                        crate::timeline::TimelineEasing::EaseInOut,
+                    ),
+                    crate::timeline::TimelineKeyframe::new(
+                        1.2,
+                        0.35,
+                        crate::timeline::TimelineEasing::EaseInOut,
+                    ),
+                    crate::timeline::TimelineKeyframe::new(
+                        2.6,
+                        -0.28,
+                        crate::timeline::TimelineEasing::EaseInOut,
+                    ),
+                    crate::timeline::TimelineKeyframe::new(
+                        4.0,
+                        0.0,
+                        crate::timeline::TimelineEasing::Linear,
+                    ),
                 ],
             },
             crate::timeline::TimelineTrack {
@@ -1093,31 +1129,31 @@ pub fn coral_puppet_fixture() -> Result<CoreDocument, CoreError> {
                     param_id: ParamId(2),
                 },
                 keyframes: vec![
-                    crate::timeline::TimelineKeyframe {
-                        time: 0.0,
-                        value: 0.0,
-                        easing: crate::timeline::TimelineEasing::Linear,
-                    },
-                    crate::timeline::TimelineKeyframe {
-                        time: 1.45,
-                        value: 0.0,
-                        easing: crate::timeline::TimelineEasing::EaseInOut,
-                    },
-                    crate::timeline::TimelineKeyframe {
-                        time: 1.60,
-                        value: 1.0,
-                        easing: crate::timeline::TimelineEasing::EaseInOut,
-                    },
-                    crate::timeline::TimelineKeyframe {
-                        time: 1.78,
-                        value: 0.0,
-                        easing: crate::timeline::TimelineEasing::Linear,
-                    },
-                    crate::timeline::TimelineKeyframe {
-                        time: 4.0,
-                        value: 0.0,
-                        easing: crate::timeline::TimelineEasing::Linear,
-                    },
+                    crate::timeline::TimelineKeyframe::new(
+                        0.0,
+                        0.0,
+                        crate::timeline::TimelineEasing::Linear,
+                    ),
+                    crate::timeline::TimelineKeyframe::new(
+                        1.45,
+                        0.0,
+                        crate::timeline::TimelineEasing::EaseInOut,
+                    ),
+                    crate::timeline::TimelineKeyframe::new(
+                        1.60,
+                        1.0,
+                        crate::timeline::TimelineEasing::EaseInOut,
+                    ),
+                    crate::timeline::TimelineKeyframe::new(
+                        1.78,
+                        0.0,
+                        crate::timeline::TimelineEasing::Linear,
+                    ),
+                    crate::timeline::TimelineKeyframe::new(
+                        4.0,
+                        0.0,
+                        crate::timeline::TimelineEasing::Linear,
+                    ),
                 ],
             },
             crate::timeline::TimelineTrack {
@@ -1127,37 +1163,156 @@ pub fn coral_puppet_fixture() -> Result<CoreDocument, CoreError> {
                     param_id: ParamId(3),
                 },
                 keyframes: vec![
-                    crate::timeline::TimelineKeyframe {
-                        time: 0.0,
-                        value: 0.12,
-                        easing: crate::timeline::TimelineEasing::EaseInOut,
-                    },
-                    crate::timeline::TimelineKeyframe {
-                        time: 1.0,
-                        value: 0.86,
-                        easing: crate::timeline::TimelineEasing::EaseInOut,
-                    },
-                    crate::timeline::TimelineKeyframe {
-                        time: 2.0,
-                        value: 0.12,
-                        easing: crate::timeline::TimelineEasing::EaseInOut,
-                    },
-                    crate::timeline::TimelineKeyframe {
-                        time: 3.0,
-                        value: 0.86,
-                        easing: crate::timeline::TimelineEasing::EaseInOut,
-                    },
-                    crate::timeline::TimelineKeyframe {
-                        time: 4.0,
-                        value: 0.12,
-                        easing: crate::timeline::TimelineEasing::Linear,
-                    },
+                    crate::timeline::TimelineKeyframe::new(
+                        0.0,
+                        0.12,
+                        crate::timeline::TimelineEasing::EaseInOut,
+                    ),
+                    crate::timeline::TimelineKeyframe::new(
+                        1.0,
+                        0.86,
+                        crate::timeline::TimelineEasing::EaseInOut,
+                    ),
+                    crate::timeline::TimelineKeyframe::new(
+                        2.0,
+                        0.12,
+                        crate::timeline::TimelineEasing::EaseInOut,
+                    ),
+                    crate::timeline::TimelineKeyframe::new(
+                        3.0,
+                        0.86,
+                        crate::timeline::TimelineEasing::EaseInOut,
+                    ),
+                    crate::timeline::TimelineKeyframe::new(
+                        4.0,
+                        0.12,
+                        crate::timeline::TimelineEasing::Linear,
+                    ),
                 ],
             },
         ],
     })?;
 
-    // Hierarchical Warp Deformer Cage (Slice 10): 3x3 cage parented to Torso wrapping Head, Hair Crest, and Eyes
+    // Animation Clip 2 (Slice 15): Cheerful Wave & Nod (2.8s @ 30fps, looping, CubicBezier bounce curves)
+    doc.add_animation_clip(crate::timeline::AnimationClip {
+        id: crate::ids::ClipId(2),
+        name: "Cheerful Wave & Nod".to_string(),
+        duration: 2.8,
+        fps: 30.0,
+        looping: true,
+        tracks: vec![
+            crate::timeline::TimelineTrack {
+                id: "head_x".to_string(),
+                label: "Head Angle X".to_string(),
+                target: crate::timeline::TimelineTarget::Param2DX {
+                    param_id: Param2DId(1),
+                },
+                keyframes: vec![
+                    crate::timeline::TimelineKeyframe::cubic_bezier(0.0, 0.0, [0.34, 1.45], [0.64, 1.0]),
+                    crate::timeline::TimelineKeyframe::cubic_bezier(0.7, 0.62, [0.36, 0.0], [0.66, 1.25]),
+                    crate::timeline::TimelineKeyframe::cubic_bezier(1.4, -0.56, [0.34, 1.45], [0.64, 1.0]),
+                    crate::timeline::TimelineKeyframe::cubic_bezier(2.1, 0.42, [0.42, 0.0], [0.58, 1.0]),
+                    crate::timeline::TimelineKeyframe::new(2.8, 0.0, crate::timeline::TimelineEasing::Linear),
+                ],
+            },
+            crate::timeline::TimelineTrack {
+                id: "head_y".to_string(),
+                label: "Head Angle Y".to_string(),
+                target: crate::timeline::TimelineTarget::Param2DY {
+                    param_id: Param2DId(1),
+                },
+                keyframes: vec![
+                    crate::timeline::TimelineKeyframe::cubic_bezier(0.0, 0.12, [0.22, 1.35], [0.36, 1.0]),
+                    crate::timeline::TimelineKeyframe::cubic_bezier(0.55, 0.68, [0.45, 0.0], [0.55, 1.0]),
+                    crate::timeline::TimelineKeyframe::cubic_bezier(1.15, -0.22, [0.22, 1.35], [0.36, 1.0]),
+                    crate::timeline::TimelineKeyframe::cubic_bezier(1.85, 0.54, [0.42, 0.0], [0.58, 1.0]),
+                    crate::timeline::TimelineKeyframe::new(2.8, 0.12, crate::timeline::TimelineEasing::Linear),
+                ],
+            },
+            crate::timeline::TimelineTrack {
+                id: "mouth_open".to_string(),
+                label: "Mouth Open".to_string(),
+                target: crate::timeline::TimelineTarget::Param1D {
+                    param_id: ParamId(4),
+                },
+                keyframes: vec![
+                    crate::timeline::TimelineKeyframe::cubic_bezier(0.0, 0.08, [0.2, 1.0], [0.4, 1.0]),
+                    crate::timeline::TimelineKeyframe::cubic_bezier(0.6, 0.78, [0.42, 0.0], [0.58, 1.0]),
+                    crate::timeline::TimelineKeyframe::cubic_bezier(1.25, 0.18, [0.2, 1.0], [0.4, 1.0]),
+                    crate::timeline::TimelineKeyframe::cubic_bezier(1.9, 0.64, [0.42, 0.0], [0.58, 1.0]),
+                    crate::timeline::TimelineKeyframe::new(2.8, 0.08, crate::timeline::TimelineEasing::Linear),
+                ],
+            },
+            crate::timeline::TimelineTrack {
+                id: "breathing".to_string(),
+                label: "Breathing".to_string(),
+                target: crate::timeline::TimelineTarget::Param1D {
+                    param_id: ParamId(3),
+                },
+                keyframes: vec![
+                    crate::timeline::TimelineKeyframe::new(0.0, 0.35, crate::timeline::TimelineEasing::EaseInOut),
+                    crate::timeline::TimelineKeyframe::new(1.4, 0.92, crate::timeline::TimelineEasing::EaseInOut),
+                    crate::timeline::TimelineKeyframe::new(2.8, 0.35, crate::timeline::TimelineEasing::Linear),
+                ],
+            },
+        ],
+    })?;
+
+    // Animation Clip 3 (Slice 15): Quick Double-Take (2.2s @ 30fps, looping, Step holds + snappy CubicBezier)
+    doc.add_animation_clip(crate::timeline::AnimationClip {
+        id: crate::ids::ClipId(3),
+        name: "Quick Double-Take".to_string(),
+        duration: 2.2,
+        fps: 30.0,
+        looping: true,
+        tracks: vec![
+            crate::timeline::TimelineTrack {
+                id: "head_x".to_string(),
+                label: "Head Angle X".to_string(),
+                target: crate::timeline::TimelineTarget::Param2DX {
+                    param_id: Param2DId(1),
+                },
+                keyframes: vec![
+                    crate::timeline::TimelineKeyframe::new(0.0, 0.0, crate::timeline::TimelineEasing::Step),
+                    crate::timeline::TimelineKeyframe::cubic_bezier(0.35, -0.82, [0.16, 1.28], [0.3, 1.0]),
+                    crate::timeline::TimelineKeyframe::new(0.95, -0.78, crate::timeline::TimelineEasing::Step),
+                    crate::timeline::TimelineKeyframe::cubic_bezier(1.25, 0.85, [0.16, 1.28], [0.3, 1.0]),
+                    crate::timeline::TimelineKeyframe::new(2.2, 0.0, crate::timeline::TimelineEasing::Linear),
+                ],
+            },
+            crate::timeline::TimelineTrack {
+                id: "blink".to_string(),
+                label: "Blink".to_string(),
+                target: crate::timeline::TimelineTarget::Param1D {
+                    param_id: ParamId(2),
+                },
+                keyframes: vec![
+                    crate::timeline::TimelineKeyframe::new(0.0, 0.0, crate::timeline::TimelineEasing::Step),
+                    crate::timeline::TimelineKeyframe::new(0.85, 1.0, crate::timeline::TimelineEasing::Step),
+                    crate::timeline::TimelineKeyframe::new(0.98, 0.0, crate::timeline::TimelineEasing::Step),
+                    crate::timeline::TimelineKeyframe::new(1.12, 1.0, crate::timeline::TimelineEasing::Step),
+                    crate::timeline::TimelineKeyframe::new(1.24, 0.0, crate::timeline::TimelineEasing::Linear),
+                    crate::timeline::TimelineKeyframe::new(2.2, 0.0, crate::timeline::TimelineEasing::Linear),
+                ],
+            },
+            crate::timeline::TimelineTrack {
+                id: "mouth_open".to_string(),
+                label: "Mouth Open".to_string(),
+                target: crate::timeline::TimelineTarget::Param1D {
+                    param_id: ParamId(4),
+                },
+                keyframes: vec![
+                    crate::timeline::TimelineKeyframe::new(0.0, 0.0, crate::timeline::TimelineEasing::Step),
+                    crate::timeline::TimelineKeyframe::cubic_bezier(0.38, 0.72, [0.18, 1.0], [0.35, 1.0]),
+                    crate::timeline::TimelineKeyframe::cubic_bezier(1.25, 0.88, [0.42, 0.0], [0.58, 1.0]),
+                    crate::timeline::TimelineKeyframe::new(2.2, 0.0, crate::timeline::TimelineEasing::Linear),
+                ],
+            },
+        ],
+    })?;
+
+    // Hierarchical Warp Deformer Cage (Slice 10 & 11): 3x3 cage parented to Torso wrapping Head, Hair Crest, and Eyes,
+    // driven parametrically by Head Angle XY (2D) and Breathing (1D) with exact zero identity at neutral rest pose.
     doc.create_warp_deformer(
         "Head & Hair Warp Cage".to_string(),
         Some(NodeId(1)),
@@ -1166,6 +1321,276 @@ pub fn coral_puppet_fixture() -> Result<CoreDocument, CoreError> {
         3,
         None,
     )?;
+    doc.bind_warp_deformer_parameter(
+        crate::ids::WarpDeformerId(1),
+        crate::warp::WarpBindingTarget::Param2D {
+            param_id: Param2DId(1),
+        },
+    )?;
+    doc.bind_warp_deformer_parameter(
+        crate::ids::WarpDeformerId(1),
+        crate::warp::WarpBindingTarget::Param1D {
+            param_id: ParamId(3),
+        },
+    )?;
+    if let Some(cage) = doc.warp_deformer_mut(crate::ids::WarpDeformerId(1)) {
+        // Populate 3x3 Head Angle XY cage perspective lattice (exact zero at (0, 0))
+        if let Some(b2) = cage
+            .param_2d_bindings
+            .iter_mut()
+            .find(|b| b.param_id == Param2DId(1))
+        {
+            let axis = [-1.0f32, 0.0, 1.0];
+            for (iy, &ky) in axis.iter().enumerate() {
+                for (ix, &kx) in axis.iter().enumerate() {
+                    let cell = &mut b2.grid[iy * 3 + ix];
+                    for r in 0..3usize {
+                        let v = (r as f32) / 2.0; // 0.0 bottom, 0.5 mid, 1.0 top
+                        for c in 0..3usize {
+                            let u = (c as f32) - 1.0; // -1, 0, +1
+                            let dx = kx * 0.042 * v + ky * 0.012 * u * (v - 0.5);
+                            let dy = ky * 0.032 * v - kx * 0.018 * u * (0.35 + 0.65 * v);
+                            cell[r * 3 + c] = [dx, dy];
+                        }
+                    }
+                }
+            }
+        }
+        // Populate Breathing 1D cage keyforms (0.0 = neutral zero, 1.0 = subtle crown lift & breath flare)
+        if let Some(b1) = cage
+            .param_1d_bindings
+            .iter_mut()
+            .find(|b| b.param_id == ParamId(3))
+        {
+            for kf in &mut b1.keyforms {
+                let s = kf.key_value.clamp(0.0, 1.0);
+                for r in 0..3usize {
+                    let v = (r as f32) / 2.0;
+                    for c in 0..3usize {
+                        let u = (c as f32) - 1.0;
+                        let flare = if r == 1 { 0.016 } else { 0.008 };
+                        kf.handle_offsets[r * 3 + c] = [u * flare * s, 0.026 * v * s];
+                    }
+                }
+            }
+        }
+    }
+
+    // Named Expressions / Blend Shapes (Slice 13): smooth fade-in/out expressive poses
+    // combining 2D Head Angle XY, 1D Blink / Breathing / Hair Sway (all weight 0.0 at rest).
+    use crate::expression::{
+        Expression, ExpressionBlendMode, ExpressionParam1DEntry, ExpressionParam2DEntry,
+    };
+    use crate::ids::ExpressionId;
+
+    doc.add_expression(Expression {
+        id: ExpressionId(1),
+        name: "Happy".to_string(),
+        fade_in_sec: 0.25,
+        fade_out_sec: 0.25,
+        param_1d_entries: vec![
+            ExpressionParam1DEntry {
+                param_id: ParamId(2), // Blink: warm smiling squint
+                value: 0.42,
+                blend_mode: ExpressionBlendMode::Add,
+            },
+            ExpressionParam1DEntry {
+                param_id: ParamId(3), // Breathing: upbeat chest/crown lift
+                value: 0.65,
+                blend_mode: ExpressionBlendMode::Add,
+            },
+            ExpressionParam1DEntry {
+                param_id: ParamId(1), // Hair Sway: cheerful bounce
+                value: 0.24,
+                blend_mode: ExpressionBlendMode::Add,
+            },
+        ],
+        param_2d_entries: vec![ExpressionParam2DEntry {
+            param_id: Param2DId(1),
+            x: 0.24,
+            y: 0.36,
+            blend_mode: ExpressionBlendMode::Add,
+        }],
+        node_opacity_entries: Vec::new(),
+    })?;
+
+    doc.add_expression(Expression {
+        id: ExpressionId(2),
+        name: "Surprised".to_string(),
+        fade_in_sec: 0.14,
+        fade_out_sec: 0.25,
+        param_1d_entries: vec![
+            ExpressionParam1DEntry {
+                param_id: ParamId(2), // Wide-open eyes
+                value: 0.0,
+                blend_mode: ExpressionBlendMode::Override,
+            },
+            ExpressionParam1DEntry {
+                param_id: ParamId(3), // Sharp inhale lift
+                value: 0.95,
+                blend_mode: ExpressionBlendMode::Override,
+            },
+            ExpressionParam1DEntry {
+                param_id: ParamId(1), // Startled crest flare
+                value: -0.35,
+                blend_mode: ExpressionBlendMode::Add,
+            },
+        ],
+        param_2d_entries: vec![ExpressionParam2DEntry {
+            param_id: Param2DId(1),
+            x: -0.18,
+            y: 0.58,
+            blend_mode: ExpressionBlendMode::Add,
+        }],
+        node_opacity_entries: Vec::new(),
+    })?;
+
+    doc.add_expression(Expression {
+        id: ExpressionId(3),
+        name: "Shy".to_string(),
+        fade_in_sec: 0.30,
+        fade_out_sec: 0.30,
+        param_1d_entries: vec![
+            ExpressionParam1DEntry {
+                param_id: ParamId(2), // Bashful half-lids
+                value: 0.34,
+                blend_mode: ExpressionBlendMode::Add,
+            },
+            ExpressionParam1DEntry {
+                param_id: ParamId(3),
+                value: 0.20,
+                blend_mode: ExpressionBlendMode::Add,
+            },
+        ],
+        param_2d_entries: vec![ExpressionParam2DEntry {
+            param_id: Param2DId(1),
+            x: -0.64,
+            y: -0.44,
+            blend_mode: ExpressionBlendMode::Add,
+        }],
+        node_opacity_entries: Vec::new(),
+    })?;
+
+    doc.add_expression(Expression {
+        id: ExpressionId(4),
+        name: "Sleepy".to_string(),
+        fade_in_sec: 0.40,
+        fade_out_sec: 0.35,
+        param_1d_entries: vec![
+            ExpressionParam1DEntry {
+                param_id: ParamId(2), // Heavy eyelids
+                value: 0.88,
+                blend_mode: ExpressionBlendMode::Override,
+            },
+            ExpressionParam1DEntry {
+                param_id: ParamId(3), // Deep slow breath
+                value: 0.52,
+                blend_mode: ExpressionBlendMode::Add,
+            },
+        ],
+        param_2d_entries: vec![ExpressionParam2DEntry {
+            param_id: Param2DId(1),
+            x: 0.32,
+            y: -0.58,
+            blend_mode: ExpressionBlendMode::Add,
+        }],
+        node_opacity_entries: Vec::new(),
+    })?;
+
+    // Live Tracking & Audio Lip-Sync Bindings (Slice 14): inactive until live tracking frames arrive,
+    // preserving exact neutral rest pose on load.
+    use crate::ids::TrackingBindingId;
+    use crate::tracking::{TrackingBinding, TrackingChannel, TrackingTarget};
+
+    doc.add_tracking_binding(TrackingBinding {
+        id: TrackingBindingId(1),
+        name: "Lip-Sync Mouth Open".to_string(),
+        enabled: true,
+        channel: TrackingChannel::AudioVolume,
+        target: TrackingTarget::Param1D {
+            param_id: ParamId(4),
+        },
+        input_min: 0.04,
+        input_max: 0.65,
+        output_min: 0.0,
+        output_max: 1.0,
+        attack_sec: 0.03,
+        release_sec: 0.11,
+        curve: 0.85,
+        blend_mode: ExpressionBlendMode::Add,
+    })?;
+
+    doc.add_tracking_binding(TrackingBinding {
+        id: TrackingBindingId(2),
+        name: "Voice Breath Lift".to_string(),
+        enabled: true,
+        channel: TrackingChannel::AudioVolume,
+        target: TrackingTarget::Param1D {
+            param_id: ParamId(3),
+        },
+        input_min: 0.08,
+        input_max: 0.75,
+        output_min: 0.0,
+        output_max: 0.28,
+        attack_sec: 0.08,
+        release_sec: 0.24,
+        curve: 1.0,
+        blend_mode: ExpressionBlendMode::Add,
+    })?;
+
+    doc.add_tracking_binding(TrackingBinding {
+        id: TrackingBindingId(3),
+        name: "Live Head Yaw".to_string(),
+        enabled: true,
+        channel: TrackingChannel::HeadYaw,
+        target: TrackingTarget::Param2DX {
+            param_id: Param2DId(1),
+        },
+        input_min: -1.0,
+        input_max: 1.0,
+        output_min: -1.0,
+        output_max: 1.0,
+        attack_sec: 0.06,
+        release_sec: 0.09,
+        curve: 1.0,
+        blend_mode: ExpressionBlendMode::Add,
+    })?;
+
+    doc.add_tracking_binding(TrackingBinding {
+        id: TrackingBindingId(4),
+        name: "Live Head Pitch".to_string(),
+        enabled: true,
+        channel: TrackingChannel::HeadPitch,
+        target: TrackingTarget::Param2DY {
+            param_id: Param2DId(1),
+        },
+        input_min: -1.0,
+        input_max: 1.0,
+        output_min: -1.0,
+        output_max: 1.0,
+        attack_sec: 0.06,
+        release_sec: 0.09,
+        curve: 1.0,
+        blend_mode: ExpressionBlendMode::Add,
+    })?;
+
+    doc.add_tracking_binding(TrackingBinding {
+        id: TrackingBindingId(5),
+        name: "Live Eye Blink".to_string(),
+        enabled: true,
+        channel: TrackingChannel::EyeBlinkAverage,
+        target: TrackingTarget::Param1D {
+            param_id: ParamId(2),
+        },
+        input_min: 0.05,
+        input_max: 0.95,
+        output_min: 0.0,
+        output_max: 1.0,
+        attack_sec: 0.025,
+        release_sec: 0.07,
+        curve: 1.0,
+        blend_mode: ExpressionBlendMode::Add,
+    })?;
 
     Ok(doc)
 }

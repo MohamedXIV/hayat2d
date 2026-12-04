@@ -2,6 +2,7 @@ pub mod automesher;
 pub mod command;
 pub mod draw_list;
 pub mod error;
+pub mod expression;
 pub mod fixtures;
 pub mod format;
 pub mod ids;
@@ -13,6 +14,7 @@ pub mod physics;
 pub mod psd;
 pub mod scene;
 pub mod timeline;
+pub mod tracking;
 pub mod warp;
 
 pub use command::{
@@ -25,13 +27,19 @@ pub use draw_list::{
     MAX_MASK_THRESHOLD, MIN_MASK_THRESHOLD,
 };
 pub use error::CoreError;
+pub use expression::{
+    Expression, ExpressionBlendMode, ExpressionNodeOpacityEntry, ExpressionParam1DEntry,
+    ExpressionParam2DEntry, ExpressionRuntimeState, ExpressionSnapshot,
+    DEFAULT_EXPRESSION_FADE_SEC, EXPRESSION_WEIGHT_EPSILON, MAX_EXPRESSION_FADE_SEC,
+};
 pub use format::{
     base64_decode, base64_encode, HayatProjectFileV1, HayatRuntimeBundleV1, RuntimeExportStats,
     SerializedTexture, HAYAT_FORMAT_MAGIC, HAYAT_FORMAT_VERSION, HAYAT_RUNTIME_MAGIC,
     HAYAT_RUNTIME_VERSION,
 };
 pub use ids::{
-    ClipId, MeshId, NodeId, Param2DId, ParamId, PhysicsRigId, TextureId, WarpDeformerId,
+    ClipId, ExpressionId, MeshId, NodeId, Param2DId, ParamId, PhysicsRigId, TextureId,
+    TrackingBindingId, WarpDeformerId,
 };
 pub use math::{
     compose_world_matrix, linear_channel_to_srgb, linear_to_srgb_u8, premultiply_linear_rgba,
@@ -59,12 +67,20 @@ pub use scene::{
     MAX_TEXTURE_DIMENSION,
 };
 pub use timeline::{
-    AnimationClip, TimelineEasing, TimelineKeyframe, TimelineSnapshot, TimelineTarget,
-    TimelineTrack, TimelineTrackSnapshot,
+    solve_cubic_bezier_y, AnimationClip, AnimationClipSummary, TimelineEasing, TimelineKeyframe,
+    TimelineSnapshot, TimelineTarget, TimelineTrack, TimelineTrackSnapshot,
+    DEFAULT_BEZIER_IN_HANDLE, DEFAULT_BEZIER_OUT_HANDLE, MAX_CLIP_CROSSFADE_SEC,
+};
+pub use tracking::{
+    LiveTrackingFrame, TrackingBinding, TrackingBindingRuntimeState, TrackingBindingSnapshot,
+    TrackingChannel, TrackingTarget, DEFAULT_TRACKING_ATTACK_SEC, DEFAULT_TRACKING_RELEASE_SEC,
+    MAX_TRACKING_CURVE, MAX_TRACKING_SMOOTH_SEC, MIN_TRACKING_CURVE, TRACKING_SETTLE_EPSILON,
 };
 pub use warp::{
-    WarpDeformer, WarpDeformerSnapshot, WarpHandleEdit, DEFAULT_WARP_GRID_DIM, MAX_WARP_GRID_DIM,
-    MIN_WARP_GRID_DIM,
+    mirror_lattice_offsets, soft_brush_weight, WarpBindingTarget, WarpDeformer,
+    WarpDeformerSnapshot, WarpHandleEdit, WarpKeyform1D, WarpMirrorAxis, WarpParam1DBinding,
+    WarpParam1DBindingSummary, WarpParam2DBinding, WarpParam2DBindingSummary,
+    DEFAULT_WARP_GRID_DIM, MAX_WARP_GRID_DIM, MIN_WARP_GRID_DIM,
 };
 
 #[cfg(test)]
@@ -1130,7 +1146,7 @@ mod tests {
         // 1. Keyform sculpting: activate Hair Sway (ParamId 1) at +0.6, preview drag, then commit sculpt
         doc.set_parameter_preview(ParamId(1), 0.6).unwrap();
         let desired_world = [orig_world[0] + 0.14, orig_world[1] + 0.09];
-        doc.set_sculpt_preview_vertex(NodeId(5), target_v, desired_world)
+        doc.set_sculpt_preview_vertex(NodeId(5), target_v, desired_world, 0.0)
             .unwrap();
         let dl_prev = doc.evaluate_draw_list().unwrap();
         let hair_prev = dl_prev.items.iter().find(|i| i.node_id == NodeId(5)).unwrap();
@@ -1152,6 +1168,7 @@ mod tests {
                     vertex_index: target_v,
                     world_position: desired_world,
                 }],
+                brush_radius: 0.0,
             },
         })
         .unwrap();
@@ -1209,6 +1226,7 @@ mod tests {
                     vertex_index: 0,
                     world_position: arm_target,
                 }],
+                brush_radius: 0.0,
             },
         })
         .unwrap();
@@ -1232,6 +1250,7 @@ mod tests {
                         vertex_index: 0,
                         world_position: [arm_v0[0] + 10.0, arm_v0[1] + 10.0],
                     }],
+                    brush_radius: 0.0,
                 },
             })
             .unwrap_err();
@@ -1399,6 +1418,8 @@ mod tests {
                 time: 2.5,
                 value: 0.95,
                 easing: TimelineEasing::EaseInOut,
+                out_handle: None,
+                in_handle: None,
             },
         })
         .unwrap();
@@ -1561,10 +1582,10 @@ mod tests {
         assert_eq!(stats.mesh_count, 6);
         assert_eq!(stats.pruned_textures, 1);
         assert_eq!(stats.pruned_meshes, 1);
-        assert_eq!(stats.parameter_1d_count, 3);
+        assert_eq!(stats.parameter_1d_count, 4);
         assert_eq!(stats.parameter_2d_count, 1);
         assert_eq!(stats.physics_rig_count, 1);
-        assert_eq!(stats.clip_count, 1);
+        assert_eq!(stats.clip_count, 3);
 
         let bundle_json = doc.to_runtime_bundle_json().unwrap();
         let parsed: HayatRuntimeBundleV1 = serde_json::from_str(&bundle_json).unwrap();
@@ -1781,7 +1802,7 @@ mod tests {
         // 3. Transient preview deforms Head, Hair, and Eyes without bumping revision, leaves Torso untouched
         let rev0 = doc.document_revision();
         let dragged_target = [h7_world[0] + 0.35, h7_world[1] + 0.22];
-        doc.set_warp_handle_preview(WarpDeformerId(1), 7, dragged_target)
+        doc.set_warp_handle_preview(WarpDeformerId(1), 7, dragged_target, 0.0)
             .unwrap();
         assert_eq!(doc.document_revision(), rev0);
         let preview_dl = doc.evaluate_draw_list().unwrap();
@@ -1797,14 +1818,19 @@ mod tests {
 
         // Center handle (#4, row 1 col 1) sits directly across the face and strongly warps Head, Hair, and Eyes
         let h4_world = warps[0].evaluated_points_world[4];
-        doc.set_warp_handle_preview(WarpDeformerId(1), 4, [h4_world[0] + 0.28, h4_world[1] + 0.12])
-            .unwrap();
+        doc.set_warp_handle_preview(
+            WarpDeformerId(1),
+            4,
+            [h4_world[0] + 0.28, h4_world[1] + 0.12],
+            0.0,
+        )
+        .unwrap();
         let center_preview_dl = doc.evaluate_draw_list().unwrap();
         assert!(max_delta(&head_before, &part_positions(&center_preview_dl, NodeId(4))) > 0.15);
         assert!(max_delta(&hair_before, &part_positions(&center_preview_dl, NodeId(5))) > 0.15);
         assert!(max_delta(&eyes_before, &part_positions(&center_preview_dl, NodeId(6))) > 0.18);
         assert!(max_delta(&torso_before, &part_positions(&center_preview_dl, NodeId(1))) <= 1e-6);
-        doc.set_warp_handle_preview(WarpDeformerId(1), 7, dragged_target)
+        doc.set_warp_handle_preview(WarpDeformerId(1), 7, dragged_target, 0.0)
             .unwrap();
 
         // 4. Commit handle warp via canonical command + verify .hayat & HAYAT2D_RUNTIME round-trips
@@ -1820,6 +1846,8 @@ mod tests {
                     handle_index: 7,
                     world_position: dragged_target,
                 }],
+                binding_target: None,
+                brush_radius: 0.0,
             },
         })
         .unwrap();
@@ -1863,6 +1891,7 @@ mod tests {
             actor: CommandActor::human("Human"),
             payload: CommandPayload::ResetWarpDeformer {
                 deformer_id: WarpDeformerId(1),
+                binding_target: None,
             },
         })
         .unwrap();
@@ -1884,6 +1913,8 @@ mod tests {
                         handle_index: 99,
                         world_position: [0.0, 0.0],
                     }],
+                    binding_target: None,
+                    brush_radius: 0.0,
                 },
             })
             .unwrap_err();
@@ -1921,5 +1952,824 @@ mod tests {
         })
         .unwrap();
         assert_eq!(doc.warp_deformer_snapshots().len(), 1);
+    }
+
+    #[test]
+    fn slice11_parameter_driven_warp_deformers_keyform_authoring_undo_and_roundtrip() {
+        let mut doc = fixtures::coral_puppet_fixture().expect("coral-puppet valid");
+        let project_id = doc.project_id().to_string();
+
+        // 1. Coral Puppet Head & Hair Warp Cage starts bound to Head Angle XY (2D) & Breathing (1D)
+        let snap0 = doc.warp_deformer_snapshot(WarpDeformerId(1)).unwrap();
+        assert_eq!(snap0.param_2d_bindings.len(), 1);
+        assert_eq!(snap0.param_2d_bindings[0].param_id, 1);
+        assert_eq!(snap0.param_1d_bindings.len(), 1);
+        assert_eq!(snap0.param_1d_bindings[0].param_id, 3);
+        let h7_rest = snap0.evaluated_points_world[7];
+
+        // 2. Previewing Head Angle XY to (+1, 0) drives the Warp Cage lattice dynamically without bumping revision
+        doc.set_parameter_2d_preview(Param2DId(1), 1.0, 0.0).unwrap();
+        let snap_right = doc.warp_deformer_snapshot(WarpDeformerId(1)).unwrap();
+        assert!(snap_right.param_2d_bindings[0].on_exact_knot);
+        assert!(snap_right.param_2d_bindings[0].active_delta_norm > 0.02);
+        let h7_right = snap_right.evaluated_points_world[7];
+        assert!(
+            h7_right[0] > h7_rest[0] + 0.03,
+            "Head Angle X=+1 should drive cage handle #7 right: rest={h7_rest:?} right={h7_right:?}"
+        );
+
+        // 3. Authoring a handle edit on Head Angle XY (+1, 0) keyform changes (+1, 0) while keeping (0, 0) neutral!
+        let sculpted_target = [h7_right[0] + 0.25, h7_right[1] + 0.14];
+        doc.apply_command(CommandEnvelope {
+            version: COMMAND_SCHEMA_VERSION,
+            command_id: "s11-sculpt-2d-kf".to_string(),
+            project_id: project_id.clone(),
+            base_revision: doc.document_revision(),
+            actor: CommandActor::human("Human"),
+            payload: CommandPayload::SetWarpDeformerHandles {
+                deformer_id: WarpDeformerId(1),
+                edits: vec![WarpHandleEdit {
+                    handle_index: 7,
+                    world_position: sculpted_target,
+                }],
+                binding_target: Some(WarpBindingTarget::Param2D {
+                    param_id: Param2DId(1),
+                }),
+                brush_radius: 0.0,
+            },
+        })
+        .unwrap();
+        let after_right = doc.warp_deformer_snapshot(WarpDeformerId(1)).unwrap().evaluated_points_world[7];
+        assert_vec2_close(after_right, sculpted_target);
+
+        // Midpoint (+0.5, 0) smoothly bilinearly interpolates halfway between neutral and sculpted (+1, 0)
+        doc.set_parameter_2d_preview(Param2DId(1), 0.5, 0.0).unwrap();
+        let at_mid = doc.warp_deformer_snapshot(WarpDeformerId(1)).unwrap().evaluated_points_world[7];
+        assert_vec2_close(
+            at_mid,
+            [
+                (h7_rest[0] + sculpted_target[0]) * 0.5,
+                (h7_rest[1] + sculpted_target[1]) * 0.5,
+            ],
+        );
+
+        // Returning to neutral (0, 0) keeps the rest pose completely untouched!
+        doc.discard_parameter_2d_preview(Param2DId(1)).unwrap();
+        let back_neutral = doc.warp_deformer_snapshot(WarpDeformerId(1)).unwrap().evaluated_points_world[7];
+        assert_vec2_close(back_neutral, h7_rest);
+
+        // 4. Bind Hair Sway (1D ParamId 1), author keyform at +1.0, verify .hayat & HAYAT2D_RUNTIME round-trips, then Unbind + Undo
+        doc.apply_command(CommandEnvelope {
+            version: COMMAND_SCHEMA_VERSION,
+            command_id: "s11-bind-1d".to_string(),
+            project_id: project_id.clone(),
+            base_revision: doc.document_revision(),
+            actor: CommandActor::mcp_agent("MCP Agent"),
+            payload: CommandPayload::BindWarpDeformerParameter {
+                deformer_id: WarpDeformerId(1),
+                target: WarpBindingTarget::Param1D {
+                    param_id: ParamId(1),
+                },
+            },
+        })
+        .unwrap();
+        assert_eq!(doc.warp_deformer_snapshot(WarpDeformerId(1)).unwrap().param_1d_bindings.len(), 2);
+
+        doc.set_parameter_preview(ParamId(1), 1.0).unwrap();
+        let h8_before = doc.warp_deformer_snapshot(WarpDeformerId(1)).unwrap().evaluated_points_world[8];
+        let h8_target = [h8_before[0] + 0.22, h8_before[1] - 0.11];
+        doc.apply_command(CommandEnvelope {
+            version: COMMAND_SCHEMA_VERSION,
+            command_id: "s11-sculpt-1d-kf".to_string(),
+            project_id: project_id.clone(),
+            base_revision: doc.document_revision(),
+            actor: CommandActor::mcp_agent("MCP Agent"),
+            payload: CommandPayload::SetWarpDeformerHandles {
+                deformer_id: WarpDeformerId(1),
+                edits: vec![WarpHandleEdit {
+                    handle_index: 8,
+                    world_position: h8_target,
+                }],
+                binding_target: Some(WarpBindingTarget::Param1D {
+                    param_id: ParamId(1),
+                }),
+                brush_radius: 0.0,
+            },
+        })
+        .unwrap();
+        let dl_with_1d = doc.evaluate_draw_list().unwrap();
+
+        // Round-trip through .hayat v1 and HAYAT2D_RUNTIME v1
+        let mut loaded_hayat = CoreDocument::from_hayat_json(&doc.to_hayat_json().unwrap()).unwrap();
+        loaded_hayat.set_parameter_preview(ParamId(1), 1.0).unwrap();
+        assert_eq!(loaded_hayat.evaluate_draw_list().unwrap(), dl_with_1d);
+
+        let mut loaded_rt =
+            CoreDocument::from_runtime_bundle_json(&doc.to_runtime_bundle_json().unwrap()).unwrap();
+        loaded_rt.set_parameter_preview(ParamId(1), 1.0).unwrap();
+        assert_eq!(loaded_rt.evaluate_draw_list().unwrap(), dl_with_1d);
+
+        // Unbind & Undo restores binding cleanly
+        doc.apply_command(CommandEnvelope {
+            version: COMMAND_SCHEMA_VERSION,
+            command_id: "s11-unbind-1d".to_string(),
+            project_id: project_id.clone(),
+            base_revision: doc.document_revision(),
+            actor: CommandActor::human("Human"),
+            payload: CommandPayload::UnbindWarpDeformerParameter {
+                deformer_id: WarpDeformerId(1),
+                target: WarpBindingTarget::Param1D {
+                    param_id: ParamId(1),
+                },
+            },
+        })
+        .unwrap();
+        assert_eq!(doc.warp_deformer_snapshot(WarpDeformerId(1)).unwrap().param_1d_bindings.len(), 1);
+
+        doc.apply_command(CommandEnvelope {
+            version: COMMAND_SCHEMA_VERSION,
+            command_id: "s11-undo-unbind".to_string(),
+            project_id,
+            base_revision: doc.document_revision(),
+            actor: CommandActor::human("Human"),
+            payload: CommandPayload::Undo,
+        })
+        .unwrap();
+        assert_eq!(doc.warp_deformer_snapshot(WarpDeformerId(1)).unwrap().param_1d_bindings.len(), 2);
+    }
+
+    #[test]
+    fn slice12_corner_synthesis_keyform_mirroring_soft_brush_and_undo() {
+        let mut doc = fixtures::coral_puppet_fixture().expect("coral-puppet valid");
+        let project_id = doc.project_id().to_string();
+
+        // 1. Soft Brush on Warp Deformer (+1, 0): preview matches commit bit-for-bit, pulling anchor + neighbors smoothly
+        doc.set_parameter_2d_preview(Param2DId(1), 1.0, 0.0).unwrap();
+        let before_right = doc.warp_deformer_snapshot(WarpDeformerId(1)).unwrap();
+        let h7_before = before_right.evaluated_points_world[7];
+        let h6_before = before_right.evaluated_points_world[6];
+        let h8_before = before_right.evaluated_points_world[8];
+        let h4_before = before_right.evaluated_points_world[4];
+        let h7_target = [h7_before[0] + 0.24, h7_before[1] + 0.14];
+        let brush_r = 1.15;
+
+        doc.set_warp_handle_preview(WarpDeformerId(1), 7, h7_target, brush_r)
+            .unwrap();
+        let preview_dl = doc.evaluate_draw_list().unwrap();
+        let preview_snap = doc.warp_deformer_snapshot(WarpDeformerId(1)).unwrap();
+        assert_vec2_close(preview_snap.evaluated_points_world[7], h7_target);
+        // Neighbors inside brush radius moved partially in the same direction (0 < ratio < 1)
+        let d6_x = preview_snap.evaluated_points_world[6][0] - h6_before[0];
+        let d8_x = preview_snap.evaluated_points_world[8][0] - h8_before[0];
+        let d4_x = preview_snap.evaluated_points_world[4][0] - h4_before[0];
+        assert!(d6_x > 0.01 && d6_x < 0.23, "neighbor #6 soft falloff expected, got {d6_x}");
+        assert!(d8_x > 0.01 && d8_x < 0.23, "neighbor #8 soft falloff expected, got {d8_x}");
+        assert!(d4_x > 0.01 && d4_x < 0.23, "neighbor #4 soft falloff expected, got {d4_x}");
+
+        doc.apply_command(CommandEnvelope {
+            version: COMMAND_SCHEMA_VERSION,
+            command_id: "s12-soft-warp-right".to_string(),
+            project_id: project_id.clone(),
+            base_revision: doc.document_revision(),
+            actor: CommandActor::human("Human"),
+            payload: CommandPayload::SetWarpDeformerHandles {
+                deformer_id: WarpDeformerId(1),
+                edits: vec![WarpHandleEdit {
+                    handle_index: 7,
+                    world_position: h7_target,
+                }],
+                binding_target: Some(WarpBindingTarget::Param2D {
+                    param_id: Param2DId(1),
+                }),
+                brush_radius: brush_r,
+            },
+        })
+        .unwrap();
+        let committed_dl = doc.evaluate_draw_list().unwrap();
+        assert_eq!(committed_dl, preview_dl, "soft brush preview must equal committed DrawList exactly");
+
+        // 2. Horizontal Mirror on Head Angle XY (+1, 0) copies exact mirrored lattice into (-1, 0)
+        let right_after = doc.warp_deformer_snapshot(WarpDeformerId(1)).unwrap();
+        doc.apply_command(CommandEnvelope {
+            version: COMMAND_SCHEMA_VERSION,
+            command_id: "s12-mirror-right-to-left".to_string(),
+            project_id: project_id.clone(),
+            base_revision: doc.document_revision(),
+            actor: CommandActor::human("Human"),
+            payload: CommandPayload::MirrorWarpKeyform {
+                deformer_id: WarpDeformerId(1),
+                binding_target: Some(WarpBindingTarget::Param2D {
+                    param_id: Param2DId(1),
+                }),
+                axis: WarpMirrorAxis::Horizontal,
+            },
+        })
+        .unwrap();
+
+        // Check neutral (0, 0), (+1, 0), and mirrored (-1, 0) handle offsets
+        doc.set_parameter_2d_preview(Param2DId(1), 0.0, 0.0).unwrap();
+        let center_snap = doc.warp_deformer_snapshot(WarpDeformerId(1)).unwrap();
+        doc.set_parameter_2d_preview(Param2DId(1), -1.0, 0.0).unwrap();
+        let left_snap = doc.warp_deformer_snapshot(WarpDeformerId(1)).unwrap();
+        let right_h7_dx = right_after.evaluated_points_world[7][0] - center_snap.evaluated_points_world[7][0];
+        let right_h7_dy = right_after.evaluated_points_world[7][1] - center_snap.evaluated_points_world[7][1];
+        let left_h7_dx = left_snap.evaluated_points_world[7][0] - center_snap.evaluated_points_world[7][0];
+        let left_h7_dy = left_snap.evaluated_points_world[7][1] - center_snap.evaluated_points_world[7][1];
+        // Center column (col=1, handle #7): horizontal mirror flips dx and preserves dy!
+        assert!((left_h7_dx + right_h7_dx).abs() < 1e-3, "expected flipped dx: right={right_h7_dx} left={left_h7_dx}");
+        assert!((left_h7_dy - right_h7_dy).abs() < 1e-3, "expected preserved dy: right={right_h7_dy} left={left_h7_dy}");
+
+        // 3. Sculpt Up (0, +1) slightly, then Synthesize all 4 Corners on Head Angle XY
+        doc.set_parameter_2d_preview(Param2DId(1), 0.0, 1.0).unwrap();
+        let up_before = doc.warp_deformer_snapshot(WarpDeformerId(1)).unwrap();
+        let h7_up_target = [
+            up_before.evaluated_points_world[7][0],
+            up_before.evaluated_points_world[7][1] + 0.16,
+        ];
+        doc.apply_command(CommandEnvelope {
+            version: COMMAND_SCHEMA_VERSION,
+            command_id: "s12-warp-up".to_string(),
+            project_id: project_id.clone(),
+            base_revision: doc.document_revision(),
+            actor: CommandActor::mcp_agent("MCP Agent"),
+            payload: CommandPayload::SetWarpDeformerHandles {
+                deformer_id: WarpDeformerId(1),
+                edits: vec![WarpHandleEdit {
+                    handle_index: 7,
+                    world_position: h7_up_target,
+                }],
+                binding_target: Some(WarpBindingTarget::Param2D {
+                    param_id: Param2DId(1),
+                }),
+                brush_radius: 0.0,
+            },
+        })
+        .unwrap();
+
+        let rev_before_synth = doc.document_revision();
+        doc.apply_command(CommandEnvelope {
+            version: COMMAND_SCHEMA_VERSION,
+            command_id: "s12-synth-corners".to_string(),
+            project_id: project_id.clone(),
+            base_revision: rev_before_synth,
+            actor: CommandActor::mcp_agent("MCP Agent"),
+            payload: CommandPayload::SynthesizeWarp2DCorners {
+                deformer_id: WarpDeformerId(1),
+                param_id: Param2DId(1),
+            },
+        })
+        .unwrap();
+
+        // Top-Right (+1, +1) handle #7 must satisfy: corner = right + up - center (since parent_world changes with Head Angle XY, compare local offsets!)
+        // Specifically evaluate at (+1, +1) and verify round-trip + undo!
+        doc.set_parameter_2d_preview(Param2DId(1), 1.0, 1.0).unwrap();
+        let tr_dl = doc.evaluate_draw_list().unwrap();
+        let tr_snap = doc.warp_deformer_snapshot(WarpDeformerId(1)).unwrap();
+        assert!(tr_snap.param_2d_bindings[0].active_delta_norm > 0.15);
+
+        let mut loaded_hayat = CoreDocument::from_hayat_json(&doc.to_hayat_json().unwrap()).unwrap();
+        loaded_hayat.set_parameter_2d_preview(Param2DId(1), 1.0, 1.0).unwrap();
+        assert_eq!(loaded_hayat.evaluate_draw_list().unwrap(), tr_dl);
+
+        let mut loaded_rt =
+            CoreDocument::from_runtime_bundle_json(&doc.to_runtime_bundle_json().unwrap()).unwrap();
+        loaded_rt.set_parameter_2d_preview(Param2DId(1), 1.0, 1.0).unwrap();
+        assert_eq!(loaded_rt.evaluate_draw_list().unwrap(), tr_dl);
+
+        // Undo restores pre-synthesis state cleanly
+        doc.apply_command(CommandEnvelope {
+            version: COMMAND_SCHEMA_VERSION,
+            command_id: "s12-undo-synth".to_string(),
+            project_id: project_id.clone(),
+            base_revision: doc.document_revision(),
+            actor: CommandActor::human("Human"),
+            payload: CommandPayload::Undo,
+        })
+        .unwrap();
+        assert_ne!(doc.evaluate_draw_list().unwrap(), tr_dl);
+
+        // 4. Soft Brush on Mesh Vertex Sculpting (Hair Sway keyform on Node 5): preview == commit & pulls neighbors
+        doc.discard_parameter_2d_preview(Param2DId(1)).unwrap();
+        doc.set_parameter_preview(ParamId(1), 0.5).unwrap();
+        let dl_m0 = doc.evaluate_draw_list().unwrap();
+        let hair_m0 = dl_m0.items.iter().find(|i| i.node_id == NodeId(5)).unwrap();
+        let v_idx = 0usize;
+        let v0 = [hair_m0.positions[0], hair_m0.positions[1]];
+        let v_target = [v0[0] + 0.12, v0[1] + 0.08];
+        doc.set_sculpt_preview_vertex(NodeId(5), v_idx, v_target, 0.35)
+            .unwrap();
+        let sculpt_preview_dl = doc.evaluate_draw_list().unwrap();
+        doc.apply_command(CommandEnvelope {
+            version: COMMAND_SCHEMA_VERSION,
+            command_id: "s12-soft-sculpt-mesh".to_string(),
+            project_id,
+            base_revision: doc.document_revision(),
+            actor: CommandActor::human("Human"),
+            payload: CommandPayload::SculptMeshVertices {
+                node_id: NodeId(5),
+                param_id: Some(ParamId(1)),
+                edits: vec![VertexSculptEdit {
+                    vertex_index: v_idx,
+                    world_position: v_target,
+                }],
+                brush_radius: 0.35,
+            },
+        })
+        .unwrap();
+        let sculpt_commit_dl = doc.evaluate_draw_list().unwrap();
+        assert_eq!(sculpt_commit_dl, sculpt_preview_dl);
+        let hair_m1 = sculpt_commit_dl.items.iter().find(|i| i.node_id == NodeId(5)).unwrap();
+        let moved_vertices = hair_m0
+            .positions
+            .chunks_exact(2)
+            .zip(hair_m1.positions.chunks_exact(2))
+            .filter(|(a, b)| (a[0] - b[0]).hypot(a[1] - b[1]) > 1e-4)
+            .count();
+        assert!(
+            moved_vertices >= 2,
+            "soft brush mesh sculpt should move anchor + at least 1 neighbor, moved={moved_vertices}"
+        );
+    }
+
+    #[test]
+    fn slice13_expressions_smooth_blending_physics_persistence_and_undo() {
+        let mut doc = fixtures::coral_puppet_fixture().expect("coral puppet valid");
+        let project_id = doc.project_id().to_string();
+
+        // 1. Built-in 4 expressions start inactive (weight = 0) so rest pose is untouched
+        let initial_exprs = doc.expression_snapshots();
+        assert_eq!(initial_exprs.len(), 4);
+        assert!(initial_exprs.iter().all(|e| !e.is_active && e.current_weight == 0.0));
+        assert!(doc.is_physics_settled());
+
+        let rest_head_xy = doc.effective_parameter_2d_value(Param2DId(1)).unwrap();
+        assert_vec2_close(rest_head_xy, [0.0, 0.0]);
+
+        // 2. Trigger 'Happy' smoothly (0.25s fade_in) -> stays unsettled mid-fade and drives Head XY + Hair physics!
+        doc.trigger_expression(ExpressionId(1), true, false).unwrap();
+        assert!(!doc.are_expressions_settled());
+        assert!(!doc.is_physics_settled());
+
+        // Step halfway (0.125s = 5 steps @ 0.025s) -> weight == 0.50 (smoothstep(0.5) == 0.5)
+        for _ in 0..5 {
+            doc.step_simulation(0.025, false).unwrap();
+        }
+        let mid_happy = doc.expression_snapshot(ExpressionId(1)).unwrap();
+        assert!(
+            (mid_happy.current_weight - 0.5).abs() < 1e-4,
+            "expected weight 0.5 at mid-fade, got {}",
+            mid_happy.current_weight
+        );
+        let mid_xy = doc.effective_parameter_2d_value(Param2DId(1)).unwrap();
+        assert!((mid_xy[0] - 0.12).abs() < 1e-4 && (mid_xy[1] - 0.18).abs() < 1e-4);
+
+        // Step to completion (another 0.125s) -> weight == 1.0, Blink == 0.42, Hair physics reacts
+        for _ in 0..5 {
+            doc.step_simulation(0.025, false).unwrap();
+        }
+        assert!(doc.are_expressions_settled());
+        let full_xy = doc.effective_parameter_2d_value(Param2DId(1)).unwrap();
+        assert!((full_xy[0] - 0.24).abs() < 1e-4 && (full_xy[1] - 0.36).abs() < 1e-4);
+        let full_blink = doc.effective_parameter_value(ParamId(2)).unwrap();
+        assert!((full_blink - 0.42).abs() < 1e-4);
+
+        // 3. Additive mixing with 'Surprised' at instant 0.50 weight + node opacity expression via canonical command
+        doc.set_expression_weight(ExpressionId(2), 0.5, true).unwrap();
+        let mixed_blink = doc.effective_parameter_value(ParamId(2)).unwrap();
+        // Happy added 0.42, Surprised overrides toward 0.0 by 0.5 -> 0.42 * 0.5 = 0.21
+        assert!((mixed_blink - 0.21).abs() < 1e-4, "expected 0.21, got {mixed_blink}");
+
+        // 4. Create, Update, Persist (.hayat & HAYAT2D_RUNTIME), Delete, and Undo custom expression
+        doc.clear_expressions(true);
+        let create_res = doc
+            .apply_command(CommandEnvelope {
+                version: COMMAND_SCHEMA_VERSION,
+                command_id: "s13-create-expr".to_string(),
+                project_id: project_id.clone(),
+                base_revision: doc.document_revision(),
+                actor: CommandActor::human("Human"),
+                payload: CommandPayload::CreateExpression {
+                    name: "Wink Ghost".to_string(),
+                    fade_in_sec: 0.2,
+                    fade_out_sec: 0.2,
+                    param_1d_entries: vec![ExpressionParam1DEntry {
+                        param_id: ParamId(2),
+                        value: 0.75,
+                        blend_mode: ExpressionBlendMode::Override,
+                    }],
+                    param_2d_entries: vec![ExpressionParam2DEntry {
+                        param_id: Param2DId(1),
+                        x: 0.45,
+                        y: -0.25,
+                        blend_mode: ExpressionBlendMode::Add,
+                    }],
+                    node_opacity_entries: vec![ExpressionNodeOpacityEntry {
+                        node_id: NodeId(5), // Hair Crest semi-translucent ghost test
+                        opacity: 0.5,
+                        blend_mode: ExpressionBlendMode::Override,
+                    }],
+                },
+            })
+            .unwrap();
+        assert_eq!(create_res.kind, "create_expression");
+        assert_eq!(doc.expression_snapshots().len(), 5);
+
+        let custom_id = ExpressionId(5);
+        doc.set_expression_weight(custom_id, 1.0, true).unwrap();
+        assert!((doc.effective_parameter_value(ParamId(2)).unwrap() - 0.75).abs() < 1e-4);
+        assert!((doc.compute_effective_opacity(NodeId(5)).unwrap() - 0.5).abs() < 1e-4);
+
+        // Round-trip both .hayat v1 and HAYAT2D_RUNTIME v1
+        let mut loaded_hayat = CoreDocument::from_hayat_json(&doc.to_hayat_json().unwrap()).unwrap();
+        assert_eq!(loaded_hayat.expression_snapshots().len(), 5);
+        loaded_hayat.set_expression_weight(custom_id, 1.0, true).unwrap();
+        assert!((loaded_hayat.compute_effective_opacity(NodeId(5)).unwrap() - 0.5).abs() < 1e-4);
+
+        let rt_json = doc.to_runtime_bundle_json().unwrap();
+        let mut loaded_rt = CoreDocument::from_runtime_bundle_json(&rt_json).unwrap();
+        assert_eq!(loaded_rt.runtime_export_stats().expression_count, 5);
+        loaded_rt.set_expression_weight(custom_id, 1.0, true).unwrap();
+        assert!((loaded_rt.effective_parameter_value(ParamId(2)).unwrap() - 0.75).abs() < 1e-4);
+
+        // Undo removes the custom expression cleanly
+        doc.apply_command(CommandEnvelope {
+            version: COMMAND_SCHEMA_VERSION,
+            command_id: "s13-undo-create".to_string(),
+            project_id: project_id.clone(),
+            base_revision: doc.document_revision(),
+            actor: CommandActor::human("Human"),
+            payload: CommandPayload::Undo,
+        })
+        .unwrap();
+        assert_eq!(doc.expression_snapshots().len(), 4);
+        assert!((doc.compute_effective_opacity(NodeId(5)).unwrap() - 1.0).abs() < 1e-4);
+
+        // Redo brings it back, then Delete removes it
+        doc.apply_command(CommandEnvelope {
+            version: COMMAND_SCHEMA_VERSION,
+            command_id: "s13-redo-create".to_string(),
+            project_id: project_id.clone(),
+            base_revision: doc.document_revision(),
+            actor: CommandActor::human("Human"),
+            payload: CommandPayload::Redo,
+        })
+        .unwrap();
+        assert_eq!(doc.expression_snapshots().len(), 5);
+
+        doc.apply_command(CommandEnvelope {
+            version: COMMAND_SCHEMA_VERSION,
+            command_id: "s13-delete-expr".to_string(),
+            project_id,
+            base_revision: doc.document_revision(),
+            actor: CommandActor::human("Human"),
+            payload: CommandPayload::DeleteExpression {
+                expression_id: custom_id,
+            },
+        })
+        .unwrap();
+        assert_eq!(doc.expression_snapshots().len(), 4);
+    }
+
+    #[test]
+    fn slice14_lipsync_live_tracking_physics_persistence_and_undo() {
+        let mut doc = fixtures::coral_puppet_fixture().expect("coral puppet valid");
+        let project_id = doc.project_id().to_string();
+
+        // 5 built-in tracking bindings, settled & zero at rest
+        assert_eq!(doc.tracking_binding_snapshots().len(), 5);
+        assert!(!doc.is_live_tracking_enabled());
+        assert!(doc.is_tracking_settled());
+        assert!((doc.effective_parameter_value(ParamId(4)).unwrap() - 0.0).abs() < 1e-6);
+
+        let rest_head_positions = doc
+            .evaluate_draw_list()
+            .unwrap()
+            .items
+            .into_iter()
+            .find(|i| i.node_id == NodeId(4))
+            .unwrap()
+            .positions;
+
+        // Push a vocal speech + head turn + blink frame
+        doc.push_live_tracking_frame(LiveTrackingFrame {
+            audio_volume: 0.65,
+            audio_vowel_open: 0.80,
+            head_yaw: 0.70,
+            head_pitch: 0.25,
+            eye_blink_left: 0.50,
+            eye_blink_right: 0.50,
+            smile: 0.40,
+        })
+        .unwrap();
+        assert!(doc.is_live_tracking_enabled());
+        assert!(!doc.is_tracking_settled());
+        assert!(!doc.is_physics_settled());
+
+        // Step 0.35s so lip-sync opens fully and Hair Inertia spring responds to Live Head Yaw!
+        for _ in 0..14 {
+            doc.step_simulation(0.025, false).unwrap();
+        }
+        let mouth_val = doc.effective_parameter_value(ParamId(4)).unwrap();
+        assert!(
+            mouth_val > 0.92,
+            "Mouth Open should reach > 0.92 under peak voice (got {mouth_val})"
+        );
+        let head_xy = doc.effective_parameter_2d_value(Param2DId(1)).unwrap();
+        assert!(
+            (head_xy[0] - 0.70).abs() < 0.05,
+            "Live Head Yaw should drive Head Angle X near 0.70 (got {})",
+            head_xy[0]
+        );
+        let hair_phys = doc.physics_rig_snapshots()[0].current_output;
+        assert!(
+            hair_phys.abs() > 0.05,
+            "Live Head Yaw must excite Hair Inertia spring physics (got {hair_phys})"
+        );
+
+        // Mouth Open deformation visibly moves Head lower-center mesh vertices
+        let talking_head_positions = doc
+            .evaluate_draw_list()
+            .unwrap()
+            .items
+            .into_iter()
+            .find(|i| i.node_id == NodeId(4))
+            .unwrap()
+            .positions;
+        let max_vert_shift = rest_head_positions
+            .chunks_exact(2)
+            .zip(talking_head_positions.chunks_exact(2))
+            .map(|(a, b)| (a[0] - b[0]).hypot(a[1] - b[1]))
+            .fold(0.0f32, f32::max);
+        assert!(max_vert_shift > 0.05);
+
+        // Disabling live tracking smoothly releases back to 0.0 without snapping
+        doc.set_live_tracking_enabled(false);
+        assert!(!doc.is_tracking_settled());
+        for _ in 0..60 {
+            doc.step_simulation(0.03, false).unwrap();
+        }
+        assert!(doc.is_tracking_settled());
+        assert!(doc.effective_parameter_value(ParamId(4)).unwrap().abs() < 1e-3);
+
+        // Canonical UpsertTrackingBinding + persistence round-trip + Undo/Redo + Delete
+        let create_res = doc
+            .apply_command(CommandEnvelope {
+                version: COMMAND_SCHEMA_VERSION,
+                command_id: "s14-create-binding".to_string(),
+                project_id: project_id.clone(),
+                base_revision: doc.document_revision(),
+                actor: CommandActor::human("Human"),
+                payload: CommandPayload::UpsertTrackingBinding {
+                    binding_id: None,
+                    name: "Vowel Jaw Boost".to_string(),
+                    enabled: true,
+                    channel: TrackingChannel::AudioVowelOpen,
+                    target: TrackingTarget::Param1D {
+                        param_id: ParamId(4),
+                    },
+                    input_min: 0.0,
+                    input_max: 1.0,
+                    output_min: 0.0,
+                    output_max: 0.5,
+                    attack_sec: 0.02,
+                    release_sec: 0.08,
+                    curve: 1.0,
+                    blend_mode: ExpressionBlendMode::Add,
+                },
+            })
+            .unwrap();
+        assert_eq!(create_res.kind, "upsert_tracking_binding");
+        assert_eq!(doc.tracking_binding_snapshots().len(), 6);
+
+        // Round-trip both .hayat v1 and HAYAT2D_RUNTIME v1
+        let loaded_hayat = CoreDocument::from_hayat_json(&doc.to_hayat_json().unwrap()).unwrap();
+        assert_eq!(loaded_hayat.tracking_binding_snapshots().len(), 6);
+
+        let rt_json = doc.to_runtime_bundle_json().unwrap();
+        let loaded_rt = CoreDocument::from_runtime_bundle_json(&rt_json).unwrap();
+        assert_eq!(loaded_rt.runtime_export_stats().tracking_binding_count, 6);
+        assert_eq!(loaded_rt.tracking_binding_snapshots().len(), 6);
+
+        // Undo removes the 6th binding
+        doc.apply_command(CommandEnvelope {
+            version: COMMAND_SCHEMA_VERSION,
+            command_id: "s14-undo".to_string(),
+            project_id: project_id.clone(),
+            base_revision: doc.document_revision(),
+            actor: CommandActor::human("Human"),
+            payload: CommandPayload::Undo,
+        })
+        .unwrap();
+        assert_eq!(doc.tracking_binding_snapshots().len(), 5);
+
+        // Redo restores it, then Delete removes it cleanly
+        doc.apply_command(CommandEnvelope {
+            version: COMMAND_SCHEMA_VERSION,
+            command_id: "s14-redo".to_string(),
+            project_id: project_id.clone(),
+            base_revision: doc.document_revision(),
+            actor: CommandActor::human("Human"),
+            payload: CommandPayload::Redo,
+        })
+        .unwrap();
+        assert_eq!(doc.tracking_binding_snapshots().len(), 6);
+
+        doc.apply_command(CommandEnvelope {
+            version: COMMAND_SCHEMA_VERSION,
+            command_id: "s14-delete".to_string(),
+            project_id,
+            base_revision: doc.document_revision(),
+            actor: CommandActor::human("Human"),
+            payload: CommandPayload::DeleteTrackingBinding {
+                binding_id: TrackingBindingId(6),
+            },
+        })
+        .unwrap();
+        assert_eq!(doc.tracking_binding_snapshots().len(), 5);
+    }
+
+    #[test]
+    fn slice15_bezier_step_curves_and_sampling() {
+        // Linear cubic Bezier matches identity y == x
+        for i in 0..=10 {
+            let x = i as f32 / 10.0;
+            let y = solve_cubic_bezier_y(x, DEFAULT_BEZIER_OUT_HANDLE, DEFAULT_BEZIER_IN_HANDLE);
+            assert!((y - x).abs() < 1e-4, "linear bezier mismatch at x={x}: y={y}");
+        }
+
+        // Overshoot cubic Bezier exceeds 1.0 mid-segment before landing at 1.0
+        let overshoot_y = solve_cubic_bezier_y(0.55, [0.34, 1.55], [0.64, 1.0]);
+        assert!(overshoot_y > 1.03, "expected overshoot > 1.03, got {overshoot_y}");
+        assert!((solve_cubic_bezier_y(0.0, [0.34, 1.55], [0.64, 1.0])).abs() < 1e-6);
+        assert!((solve_cubic_bezier_y(1.0, [0.34, 1.55], [0.64, 1.0]) - 1.0).abs() < 1e-6);
+
+        // Step easing holds previous keyframe until the next keyframe time
+        let track = TimelineTrack {
+            id: "step_test".to_string(),
+            label: "Step Test".to_string(),
+            target: TimelineTarget::Param1D {
+                param_id: ParamId(2),
+            },
+            keyframes: vec![
+                TimelineKeyframe::new(0.0, 0.0, TimelineEasing::Step),
+                TimelineKeyframe::new(1.0, 1.0, TimelineEasing::CubicBezier),
+                TimelineKeyframe::new(2.0, 0.2, TimelineEasing::Linear),
+            ],
+        };
+        assert!((track.evaluate(0.0).unwrap() - 0.0).abs() < 1e-6);
+        assert!((track.evaluate(0.95).unwrap() - 0.0).abs() < 1e-6);
+        assert!((track.evaluate(1.0).unwrap() - 1.0).abs() < 1e-6);
+
+        let samples = track.sample_curve_points(2.0, 0.0, 1.0);
+        assert!(samples.len() >= 14);
+        assert!((samples[0][0] - 0.0).abs() < 1e-6);
+        // Step produces a crisp vertical corner at t=1.0 (0.0 -> 1.0)
+        assert!(samples.iter().any(|p| (p[0] - 1.0).abs() < 1e-5 && (p[1] - 0.0).abs() < 1e-5));
+        assert!(samples.iter().any(|p| (p[0] - 1.0).abs() < 1e-5 && (p[1] - 1.0).abs() < 1e-5));
+    }
+
+    #[test]
+    fn slice15_multi_clip_crossfade_crud_persistence_and_undo() {
+        let mut doc = fixtures::coral_puppet_fixture().unwrap();
+        let project_id = doc.project_id().to_string();
+
+        // Built-in Coral Puppet now includes 3 distinct animation clips
+        let tl1 = doc.timeline_snapshot().unwrap();
+        assert_eq!(tl1.clip_id, 1);
+        assert_eq!(tl1.clips.len(), 3);
+        assert_eq!(tl1.clips[1].name, "Cheerful Wave & Nod");
+        assert_eq!(tl1.clips[2].name, "Quick Double-Take");
+        assert!(tl1.tracks.iter().all(|t| !t.curve_samples.is_empty()));
+
+        // Scrub clip 1 to 1.0s (head_x = +0.72), then crossfade to clip 2 (0.4s crossfade)
+        doc.scrub_timeline(1.0).unwrap();
+        let before_x = doc.parameter_2d_snapshots()[0].effective_x;
+        assert!(before_x > 0.65);
+
+        let blended = doc.set_active_clip(ClipId(2), 0.4).unwrap();
+        assert_eq!(blended.clip_id, 2);
+        assert_eq!(blended.blending_from_clip_id, Some(1));
+        assert!(blended.blend_progress < 0.01);
+        assert!(!doc.is_physics_settled());
+
+        // Mid-crossfade (0.2s elapsed) blends smoothly between clip 1 and clip 2
+        for _ in 0..10 {
+            doc.step_simulation(0.02, true).unwrap();
+        }
+        let mid_tl = doc.timeline_snapshot().unwrap();
+        assert!(mid_tl.blend_progress > 0.4 && mid_tl.blend_progress < 0.6);
+
+        // Finishing crossfade settles clip_blend to None
+        for _ in 0..12 {
+            doc.step_simulation(0.02, true).unwrap();
+        }
+        let done_tl = doc.timeline_snapshot().unwrap();
+        assert_eq!(done_tl.blending_from_clip_id, None);
+        assert!((done_tl.blend_progress - 1.0).abs() < 1e-6);
+
+        // Author CubicBezier handles via canonical UpsertTimelineKeyframe
+        doc.apply_command(CommandEnvelope {
+            version: COMMAND_SCHEMA_VERSION,
+            command_id: "s15-bezier-kf".to_string(),
+            project_id: project_id.clone(),
+            base_revision: doc.document_revision(),
+            actor: CommandActor::human("Human"),
+            payload: CommandPayload::UpsertTimelineKeyframe {
+                clip_id: ClipId(2),
+                track_id: "head_x".to_string(),
+                time: 0.7,
+                value: 0.75,
+                easing: TimelineEasing::CubicBezier,
+                out_handle: Some([0.25, 1.4]),
+                in_handle: Some([0.75, 0.9]),
+            },
+        })
+        .unwrap();
+        let updated_kf = doc
+            .timeline_snapshot()
+            .unwrap()
+            .tracks
+            .into_iter()
+            .find(|t| t.id == "head_x")
+            .unwrap()
+            .keyframes
+            .into_iter()
+            .find(|k| (k.time - 0.7).abs() < 1e-3)
+            .unwrap();
+        assert_eq!(updated_kf.easing, TimelineEasing::CubicBezier);
+        assert!((updated_kf.out_handle[1] - 1.4).abs() < 1e-5);
+
+        // Create a 4th custom clip, update it, round-trip .hayat & runtime bundle, then undo/delete
+        let create_res = doc
+            .apply_command(CommandEnvelope {
+                version: COMMAND_SCHEMA_VERSION,
+                command_id: "s15-create-clip".to_string(),
+                project_id: project_id.clone(),
+                base_revision: doc.document_revision(),
+                actor: CommandActor::mcp_agent("MCP Agent"),
+                payload: CommandPayload::CreateAnimationClip {
+                    name: "Victory Bounce".to_string(),
+                    duration: 3.0,
+                    fps: 30.0,
+                    looping: false,
+                },
+            })
+            .unwrap();
+        assert_eq!(create_res.kind, "create_animation_clip");
+        let tl4 = doc.timeline_snapshot().unwrap();
+        assert_eq!(tl4.clip_id, 4);
+        assert_eq!(tl4.clips.len(), 4);
+        assert!(!tl4.looping);
+
+        doc.apply_command(CommandEnvelope {
+            version: COMMAND_SCHEMA_VERSION,
+            command_id: "s15-update-clip".to_string(),
+            project_id: project_id.clone(),
+            base_revision: doc.document_revision(),
+            actor: CommandActor::human("Human"),
+            payload: CommandPayload::UpdateAnimationClip {
+                clip_id: ClipId(4),
+                name: "Victory Loop".to_string(),
+                duration: 3.5,
+                fps: 30.0,
+                looping: true,
+            },
+        })
+        .unwrap();
+        let tl4_upd = doc.timeline_snapshot().unwrap();
+        assert_eq!(tl4_upd.name, "Victory Loop");
+        assert!(tl4_upd.looping);
+
+        // Round-trip both .hayat v1 and HAYAT2D_RUNTIME v1 preserving 4 clips & Bezier handles
+        let loaded_hayat = CoreDocument::from_hayat_json(&doc.to_hayat_json().unwrap()).unwrap();
+        assert_eq!(loaded_hayat.timeline_snapshot().unwrap().clips.len(), 4);
+        let loaded_rt =
+            CoreDocument::from_runtime_bundle_json(&doc.to_runtime_bundle_json().unwrap()).unwrap();
+        assert_eq!(loaded_rt.runtime_export_stats().clip_count, 4);
+
+        // Delete clip 4 and undo to verify restoration
+        doc.apply_command(CommandEnvelope {
+            version: COMMAND_SCHEMA_VERSION,
+            command_id: "s15-delete-clip".to_string(),
+            project_id: project_id.clone(),
+            base_revision: doc.document_revision(),
+            actor: CommandActor::human("Human"),
+            payload: CommandPayload::DeleteAnimationClip {
+                clip_id: ClipId(4),
+            },
+        })
+        .unwrap();
+        assert_eq!(doc.timeline_snapshot().unwrap().clips.len(), 3);
+
+        doc.apply_command(CommandEnvelope {
+            version: COMMAND_SCHEMA_VERSION,
+            command_id: "s15-undo-delete".to_string(),
+            project_id,
+            base_revision: doc.document_revision(),
+            actor: CommandActor::human("Human"),
+            payload: CommandPayload::Undo,
+        })
+        .unwrap();
+        assert_eq!(doc.timeline_snapshot().unwrap().clips.len(), 4);
     }
 }

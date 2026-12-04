@@ -580,6 +580,494 @@ test('Slice 10: MCP agent warps, resets, creates, and undoes Warp Deformer cages
   }
 });
 
+test('Slice 11: 4-tool MCP server binds/unbinds warp deformer parameters, authors keyforms, and undoes cleanly', async () => {
+  const engine = await HayatEngine.createFixture('coral-puppet');
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  const target = new DirectWasmTarget(engine, {
+    expectedToken: 's11-token',
+    providedToken: 's11-token',
+  });
+  const server = createHayatMcpServer(target, { agentLabel: 'Warp Binding MCP Agent' });
+  const client = new Client({ name: 's11-mcp-client', version: '0.1.0' });
+  try {
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+    const tools = await client.listTools();
+    assert.equal(tools.tools.length, 4, 'MCP surface must remain strictly 4 tools');
+
+    const initial = parseToolJson(await client.callTool({ name: 'inspect_scene', arguments: {} })) as {
+      ok: boolean;
+      snapshot: {
+        documentRevision: number;
+        warpDeformers: Array<{
+          deformerId: number;
+          evaluatedPointsWorld: [number, number][];
+          param1DBindings: Array<{ paramId: number }>;
+          param2DBindings: Array<{ paramId: number }>;
+        }>;
+      };
+    };
+    assert.equal(initial.ok, true);
+    assert.equal(initial.snapshot.warpDeformers[0].param1DBindings.length, 1);
+    assert.equal(initial.snapshot.warpDeformers[0].param2DBindings.length, 1);
+
+    // 1. Bind Hair Sway (param_id 1) via apply_parameter_command
+    const bindRes = parseToolJson(
+      await client.callTool({
+        name: 'apply_parameter_command',
+        arguments: {
+          action: 'bind_warp_deformer_parameter',
+          base_revision: initial.snapshot.documentRevision,
+          deformer_id: 1,
+          binding_target: { kind: 'param_1d', param_id: 1 },
+        },
+      })
+    ) as { ok: boolean; result: { revisionAfter: number } };
+    assert.equal(bindRes.ok, true);
+
+    // 2. Sculpt handle #7 into Breathing (param_id 3) keyform via binding_target
+    const h7 = initial.snapshot.warpDeformers[0].evaluatedPointsWorld[7];
+    const sculptRes = parseToolJson(
+      await client.callTool({
+        name: 'apply_parameter_command',
+        arguments: {
+          action: 'set_warp_deformer_handles',
+          base_revision: bindRes.result.revisionAfter,
+          deformer_id: 1,
+          binding_target: { kind: 'param_1d', param_id: 3 },
+          warp_edits: [{ handle_index: 7, world_position: [h7[0] + 0.05, h7[1] + 0.06] }],
+        },
+      })
+    ) as { ok: boolean; result: { revisionAfter: number } };
+    assert.equal(sculptRes.ok, true);
+
+    // 3. Reset that specific binding keyform
+    const resetRes = parseToolJson(
+      await client.callTool({
+        name: 'apply_parameter_command',
+        arguments: {
+          action: 'reset_warp_deformer',
+          base_revision: sculptRes.result.revisionAfter,
+          deformer_id: 1,
+          binding_target: { kind: 'param_1d', param_id: 3 },
+        },
+      })
+    ) as { ok: boolean; result: { revisionAfter: number } };
+    assert.equal(resetRes.ok, true);
+
+    // 4. Unbind Hair Sway & Undo
+    const unbindRes = parseToolJson(
+      await client.callTool({
+        name: 'apply_parameter_command',
+        arguments: {
+          action: 'unbind_warp_deformer_parameter',
+          base_revision: resetRes.result.revisionAfter,
+          deformer_id: 1,
+          binding_target: { kind: 'param_1d', param_id: 1 },
+        },
+      })
+    ) as { ok: boolean; result: { revisionAfter: number } };
+    assert.equal(unbindRes.ok, true);
+
+    const afterUnbind = parseToolJson(
+      await client.callTool({ name: 'inspect_scene', arguments: {} })
+    ) as { snapshot: { warpDeformers: Array<{ param1DBindings: Array<{ paramId: number }> }> } };
+    assert.equal(afterUnbind.snapshot.warpDeformers[0].param1DBindings.length, 1);
+
+    const undoRes = parseToolJson(
+      await client.callTool({
+        name: 'undo_command',
+        arguments: { base_revision: unbindRes.result.revisionAfter },
+      })
+    ) as { ok: boolean };
+    assert.equal(undoRes.ok, true);
+
+    const afterUndo = parseToolJson(
+      await client.callTool({ name: 'inspect_scene', arguments: {} })
+    ) as { snapshot: { warpDeformers: Array<{ param1DBindings: Array<{ paramId: number }> }> } };
+    assert.equal(afterUndo.snapshot.warpDeformers[0].param1DBindings.length, 2);
+  } finally {
+    await client.close();
+    await server.close();
+    engine.dispose();
+  }
+});
+
+test('Slice 12: 4-tool MCP server performs soft-brush warp, horizontal mirror, 2D corner synthesis, and undo cleanly', async () => {
+  const engine = await HayatEngine.createFixture('coral-puppet');
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  const target = new DirectWasmTarget(engine, {
+    expectedToken: 's12-token',
+    providedToken: 's12-token',
+  });
+  const server = createHayatMcpServer(target, { agentLabel: 'Pro Rigging MCP Agent' });
+  const client = new Client({ name: 's12-mcp-client', version: '0.1.0' });
+  try {
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+    const tools = await client.listTools();
+    assert.equal(tools.tools.length, 4, 'MCP surface must remain strictly 4 tools');
+
+    // Preview Head Angle XY (+1, 0) to sculpt Right pose with Soft Brush
+    engine.setParameter2DPreview(1, 1.0, 0.0);
+    const snap0 = engine.getWarpDeformers()[0];
+    const h7 = snap0.evaluatedPointsWorld[7];
+    const h6Before = snap0.evaluatedPointsWorld[6][0];
+
+    const softWarp = parseToolJson(
+      await client.callTool({
+        name: 'apply_parameter_command',
+        arguments: {
+          action: 'set_warp_deformer_handles',
+          base_revision: engine.getDocumentRevision(),
+          deformer_id: 1,
+          binding_target: { kind: 'param_2d', param_id: 1 },
+          brush_radius: 1.15,
+          warp_edits: [{ handle_index: 7, world_position: [h7[0] + 0.22, h7[1] + 0.1] }],
+        },
+      })
+    ) as { ok: boolean; result: { revisionAfter: number; summary: string } };
+    assert.equal(softWarp.ok, true);
+    assert.match(softWarp.result.summary, /Soft-warp/);
+    assert.ok(
+      engine.getWarpDeformers()[0].evaluatedPointsWorld[6][0] > h6Before + 0.01,
+      'soft brush via MCP must smoothly pull adjacent handle #6'
+    );
+
+    const mirrorRes = parseToolJson(
+      await client.callTool({
+        name: 'apply_parameter_command',
+        arguments: {
+          action: 'mirror_warp_keyform',
+          base_revision: softWarp.result.revisionAfter,
+          deformer_id: 1,
+          binding_target: { kind: 'param_2d', param_id: 1 },
+          mirror_axis: 'horizontal',
+        },
+      })
+    ) as { ok: boolean; result: { revisionAfter: number } };
+    assert.equal(mirrorRes.ok, true);
+
+    const synthRes = parseToolJson(
+      await client.callTool({
+        name: 'apply_parameter_command',
+        arguments: {
+          action: 'synthesize_warp_2d_corners',
+          base_revision: mirrorRes.result.revisionAfter,
+          deformer_id: 1,
+          param_id: 1,
+        },
+      })
+    ) as { ok: boolean; result: { revisionAfter: number; summary: string } };
+    assert.equal(synthRes.ok, true);
+    assert.match(synthRes.result.summary, /Synthesize 4 corner/);
+
+    const undoRes = parseToolJson(
+      await client.callTool({
+        name: 'undo_command',
+        arguments: { base_revision: synthRes.result.revisionAfter },
+      })
+    ) as { ok: boolean };
+    assert.equal(undoRes.ok, true);
+  } finally {
+    await client.close();
+    await server.close();
+    engine.dispose();
+  }
+});
+
+test('Slice 13: 4-tool MCP server inspects, creates, updates, deletes, and undoes named Expressions', async () => {
+  const engine = await HayatEngine.createFixture('coral-puppet');
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  const target = new DirectWasmTarget(engine, {
+    expectedToken: 's13-token',
+    providedToken: 's13-token',
+  });
+  const server = createHayatMcpServer(target, { agentLabel: 'Expression MCP Agent' });
+  const client = new Client({ name: 's13-mcp-client', version: '0.1.0' });
+  try {
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+    const tools = await client.listTools();
+    assert.equal(tools.tools.length, 4, 'MCP surface must remain strictly 4 tools');
+
+    const inspected = parseToolJson(
+      await client.callTool({ name: 'inspect_scene', arguments: {} })
+    ) as {
+      ok: boolean;
+      snapshot: { documentRevision: number; expressions: Array<{ expressionId: number; name: string }> };
+    };
+    assert.equal(inspected.ok, true);
+    assert.equal(inspected.snapshot.expressions.length, 4);
+
+    const createRes = parseToolJson(
+      await client.callTool({
+        name: 'apply_parameter_command',
+        arguments: {
+          action: 'create_expression',
+          base_revision: inspected.snapshot.documentRevision,
+          name: 'Focused',
+          fade_in_sec: 0.2,
+          fade_out_sec: 0.2,
+          param_1d_entries: [{ param_id: 2, value: 0.15, blend_mode: 'add' }],
+          param_2d_entries: [{ param_id: 1, x: 0.3, y: 0.1, blend_mode: 'add' }],
+        },
+      })
+    ) as { ok: boolean; result: { revisionAfter: number; summary: string } };
+    assert.equal(createRes.ok, true);
+    assert.match(createRes.result.summary, /Focused/);
+    assert.equal(engine.getExpressions().length, 5);
+
+    const updateRes = parseToolJson(
+      await client.callTool({
+        name: 'apply_parameter_command',
+        arguments: {
+          action: 'update_expression',
+          base_revision: createRes.result.revisionAfter,
+          expression_id: 5,
+          name: 'Hyper Focused',
+          fade_in_sec: 0.15,
+          fade_out_sec: 0.2,
+          param_1d_entries: [{ param_id: 2, value: 0.25, blend_mode: 'override' }],
+        },
+      })
+    ) as { ok: boolean; result: { revisionAfter: number } };
+    assert.equal(updateRes.ok, true);
+    assert.equal(engine.getExpressions().find((e) => e.expressionId === 5)!.name, 'Hyper Focused');
+
+    const delRes = parseToolJson(
+      await client.callTool({
+        name: 'apply_parameter_command',
+        arguments: {
+          action: 'delete_expression',
+          base_revision: updateRes.result.revisionAfter,
+          expression_id: 5,
+        },
+      })
+    ) as { ok: boolean; result: { revisionAfter: number } };
+    assert.equal(delRes.ok, true);
+    assert.equal(engine.getExpressions().length, 4);
+
+    const undoRes = parseToolJson(
+      await client.callTool({
+        name: 'undo_command',
+        arguments: { base_revision: delRes.result.revisionAfter },
+      })
+    ) as { ok: boolean };
+    assert.equal(undoRes.ok, true);
+    assert.equal(engine.getExpressions().length, 5);
+  } finally {
+    await client.close();
+    await server.close();
+    engine.dispose();
+  }
+});
+
+test('Slice 14: 4-tool MCP server inspects, upserts, deletes, and undoes live tracking & lip-sync bindings', async () => {
+  const engine = await HayatEngine.createFixture('coral-puppet');
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  const target = new DirectWasmTarget(engine, {
+    expectedToken: 's14-token',
+    providedToken: 's14-token',
+  });
+  const server = createHayatMcpServer(target, { agentLabel: 'Tracking MCP Agent' });
+  const client = new Client({ name: 's14-mcp-client', version: '0.1.0' });
+  try {
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+    const tools = await client.listTools();
+    assert.equal(tools.tools.length, 4, 'MCP surface must remain strictly 4 tools');
+
+    const inspected = parseToolJson(
+      await client.callTool({ name: 'inspect_scene', arguments: {} })
+    ) as {
+      ok: boolean;
+      snapshot: {
+        documentRevision: number;
+        trackingBindings: Array<{ bindingId: number; name: string; enabled: boolean }>;
+      };
+    };
+    assert.equal(inspected.ok, true);
+    assert.equal(inspected.snapshot.trackingBindings.length, 5);
+
+    const createRes = parseToolJson(
+      await client.callTool({
+        name: 'apply_parameter_command',
+        arguments: {
+          action: 'upsert_tracking_binding',
+          base_revision: inspected.snapshot.documentRevision,
+          name: 'Smile Cheek Lift',
+          enabled: true,
+          channel: 'smile',
+          tracking_target: { kind: 'param_1d', param_id: 3 },
+          input_min: 0.05,
+          input_max: 0.9,
+          output_min: 0.0,
+          output_max: 0.35,
+          attack_sec: 0.05,
+          release_sec: 0.15,
+          curve: 1.0,
+          tracking_blend_mode: 'add',
+        },
+      })
+    ) as { ok: boolean; result: { revisionAfter: number; summary: string } };
+    assert.equal(createRes.ok, true);
+    assert.match(createRes.result.summary, /Smile Cheek Lift/);
+    assert.equal(engine.getTrackingBindings().length, 6);
+
+    const disableRes = parseToolJson(
+      await client.callTool({
+        name: 'apply_parameter_command',
+        arguments: {
+          action: 'upsert_tracking_binding',
+          base_revision: createRes.result.revisionAfter,
+          binding_id: 6,
+          name: 'Smile Cheek Lift',
+          enabled: false,
+          channel: 'smile',
+          tracking_target: { kind: 'param_1d', param_id: 3 },
+          input_min: 0.05,
+          input_max: 0.9,
+          output_min: 0.0,
+          output_max: 0.35,
+        },
+      })
+    ) as { ok: boolean; result: { revisionAfter: number } };
+    assert.equal(disableRes.ok, true);
+    assert.equal(engine.getTrackingBindings().find((b) => b.bindingId === 6)!.enabled, false);
+
+    const delRes = parseToolJson(
+      await client.callTool({
+        name: 'apply_parameter_command',
+        arguments: {
+          action: 'delete_tracking_binding',
+          base_revision: disableRes.result.revisionAfter,
+          binding_id: 6,
+        },
+      })
+    ) as { ok: boolean; result: { revisionAfter: number } };
+    assert.equal(delRes.ok, true);
+    assert.equal(engine.getTrackingBindings().length, 5);
+
+    const undoRes = parseToolJson(
+      await client.callTool({
+        name: 'undo_command',
+        arguments: { base_revision: delRes.result.revisionAfter },
+      })
+    ) as { ok: boolean };
+    assert.equal(undoRes.ok, true);
+    assert.equal(engine.getTrackingBindings().length, 6);
+  } finally {
+    await client.close();
+    await server.close();
+    engine.dispose();
+  }
+});
+
+test('Slice 15: 4-tool MCP server authors CubicBezier keyframe handles and creates, updates, deletes, and undoes animation clips', async () => {
+  const engine = await HayatEngine.createFixture('coral-puppet');
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  const target = new DirectWasmTarget(engine, {
+    expectedToken: 's15-token',
+    providedToken: 's15-token',
+  });
+  const server = createHayatMcpServer(target, { agentLabel: 'Timeline MCP Agent' });
+  const client = new Client({ name: 's15-mcp-client', version: '0.1.0' });
+  try {
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+    const tools = await client.listTools();
+    assert.equal(tools.tools.length, 4, 'MCP surface must remain strictly 4 tools');
+
+    const inspected = parseToolJson(
+      await client.callTool({ name: 'inspect_scene', arguments: {} })
+    ) as {
+      ok: boolean;
+      snapshot: {
+        documentRevision: number;
+        timeline: { clipId: number; clips: Array<{ clipId: number; name: string }> };
+      };
+    };
+    assert.equal(inspected.ok, true);
+    assert.equal(inspected.snapshot.timeline.clips.length, 3);
+
+    const createRes = parseToolJson(
+      await client.callTool({
+        name: 'apply_parameter_command',
+        arguments: {
+          action: 'create_animation_clip',
+          base_revision: inspected.snapshot.documentRevision,
+          name: 'Agent Emote',
+          duration: 2.4,
+          fps: 30,
+          looping: true,
+        },
+      })
+    ) as { ok: boolean; result: { revisionAfter: number; summary: string } };
+    assert.equal(createRes.ok, true);
+    assert.match(createRes.result.summary, /Agent Emote/);
+    assert.equal(engine.getTimeline()!.clips.length, 4);
+
+    const bezierRes = parseToolJson(
+      await client.callTool({
+        name: 'apply_parameter_command',
+        arguments: {
+          action: 'upsert_timeline_keyframe',
+          base_revision: createRes.result.revisionAfter,
+          clip_id: 4,
+          track_id: 'p2d_1_x',
+          time: 1.2,
+          value: 0.78,
+          easing: 'cubic_bezier',
+          out_handle: [0.3, 1.4],
+          in_handle: [0.7, 1.0],
+        },
+      })
+    ) as { ok: boolean; result: { revisionAfter: number } };
+    assert.equal(bezierRes.ok, true);
+
+    const updRes = parseToolJson(
+      await client.callTool({
+        name: 'apply_parameter_command',
+        arguments: {
+          action: 'update_animation_clip',
+          base_revision: bezierRes.result.revisionAfter,
+          clip_id: 4,
+          name: 'Agent Emote Fast',
+          duration: 3.2,
+          fps: 60,
+          looping: false,
+        },
+      })
+    ) as { ok: boolean; result: { revisionAfter: number } };
+    assert.equal(updRes.ok, true);
+    assert.equal(engine.getTimeline()!.name, 'Agent Emote Fast');
+
+    const delRes = parseToolJson(
+      await client.callTool({
+        name: 'apply_parameter_command',
+        arguments: {
+          action: 'delete_animation_clip',
+          base_revision: updRes.result.revisionAfter,
+          clip_id: 4,
+        },
+      })
+    ) as { ok: boolean; result: { revisionAfter: number } };
+    assert.equal(delRes.ok, true);
+    assert.equal(engine.getTimeline()!.clips.length, 3);
+
+    const undoRes = parseToolJson(
+      await client.callTool({
+        name: 'undo_command',
+        arguments: { base_revision: delRes.result.revisionAfter },
+      })
+    ) as { ok: boolean };
+    assert.equal(undoRes.ok, true);
+    assert.equal(engine.getTimeline()!.clips.length, 4);
+  } finally {
+    await client.close();
+    await server.close();
+    engine.dispose();
+  }
+});
+
+
+
 
 
 

@@ -14,8 +14,14 @@ import {
   type CoordinateConventions,
   type DrawItemSnapshot,
   type DrawListSnapshot,
+  type ExpressionBlendMode,
+  type ExpressionNodeOpacityEntry,
+  type ExpressionParam1DEntry,
+  type ExpressionParam2DEntry,
+  type ExpressionSnapshot,
   type FixtureName,
   type HistoryStateSnapshot,
+  type LiveTrackingFrame,
   type MaskMode,
   type Parameter2DSnapshot,
   type ParameterSnapshot,
@@ -30,6 +36,9 @@ import {
   type TimelineSnapshot,
   type TimelineTarget,
   type TimelineTrackSnapshot,
+  type TrackingBindingSnapshot,
+  type TrackingChannel,
+  type TrackingTarget,
   type Transform2DInput,
   type WarpDeformerSnapshot,
   type WasmArtifactMeta,
@@ -118,6 +127,16 @@ interface RawPhysicsRigSnapshot {
   is_settled: boolean;
 }
 
+interface RawAnimationClipSummary {
+  clip_id: number;
+  name: string;
+  duration: number;
+  fps: number;
+  looping: boolean;
+  track_count: number;
+  is_active: boolean;
+}
+
 interface RawTimelineTrackSnapshot {
   id: string;
   label: string;
@@ -126,6 +145,7 @@ interface RawTimelineTrackSnapshot {
   max: number;
   current_value: number;
   keyframes: TimelineKeyframe[];
+  curve_samples?: [number, number][];
 }
 
 interface RawTimelineSnapshot {
@@ -139,6 +159,31 @@ interface RawTimelineSnapshot {
   physics_enabled: boolean;
   is_physics_settled: boolean;
   tracks: RawTimelineTrackSnapshot[];
+  clips?: RawAnimationClipSummary[];
+  blend_progress?: number;
+  blending_from_clip_id?: number | null;
+}
+
+interface RawWarpParam1DBindingSummary {
+  param_id: number;
+  param_name: string;
+  key_values: number[];
+  effective_value: number;
+  matched_keyform_index: number | null;
+  active_delta_norm: number;
+}
+
+interface RawWarpParam2DBindingSummary {
+  param_id: number;
+  param_name: string;
+  x_knots: number[];
+  y_knots: number[];
+  effective_x: number;
+  effective_y: number;
+  nearest_knot_x: number;
+  nearest_knot_y: number;
+  on_exact_knot: boolean;
+  active_delta_norm: number;
 }
 
 interface RawWarpDeformerSnapshot {
@@ -153,6 +198,40 @@ interface RawWarpDeformerSnapshot {
   rest_points_world: [number, number][];
   evaluated_points_world: [number, number][];
   base_offsets: [number, number][];
+  param_1d_bindings?: RawWarpParam1DBindingSummary[];
+  param_2d_bindings?: RawWarpParam2DBindingSummary[];
+}
+
+interface RawExpressionSnapshot {
+  expression_id: number;
+  name: string;
+  fade_in_sec: number;
+  fade_out_sec: number;
+  current_weight: number;
+  target_weight: number;
+  is_active: boolean;
+  param_1d_entries?: ExpressionParam1DEntry[];
+  param_2d_entries?: ExpressionParam2DEntry[];
+  node_opacity_entries?: ExpressionNodeOpacityEntry[];
+}
+
+interface RawTrackingBindingSnapshot {
+  binding_id: number;
+  name: string;
+  enabled: boolean;
+  channel: TrackingChannel;
+  target: TrackingTarget;
+  input_min: number;
+  input_max: number;
+  output_min: number;
+  output_max: number;
+  attack_sec: number;
+  release_sec: number;
+  curve: number;
+  blend_mode: ExpressionBlendMode;
+  raw_input: number;
+  target_output: number;
+  smoothed_output: number;
 }
 
 interface RawSceneNodeSummary {
@@ -290,6 +369,7 @@ function mapTimelineTrackSnapshot(raw: RawTimelineTrackSnapshot): TimelineTrackS
     max: raw.max,
     currentValue: raw.current_value,
     keyframes: raw.keyframes,
+    curveSamples: raw.curve_samples ?? [],
   };
 }
 
@@ -305,6 +385,17 @@ function mapTimelineSnapshot(raw: RawTimelineSnapshot): TimelineSnapshot {
     physicsEnabled: raw.physics_enabled,
     isPhysicsSettled: raw.is_physics_settled,
     tracks: raw.tracks.map(mapTimelineTrackSnapshot),
+    clips: (raw.clips ?? []).map((c) => ({
+      clipId: c.clip_id,
+      name: c.name,
+      duration: c.duration,
+      fps: c.fps,
+      looping: c.looping,
+      trackCount: c.track_count,
+      isActive: c.is_active,
+    })),
+    blendProgress: raw.blend_progress ?? 1,
+    blendingFromClipId: raw.blending_from_clip_id ?? null,
   };
 }
 
@@ -321,6 +412,62 @@ function mapWarpDeformerSnapshot(raw: RawWarpDeformerSnapshot): WarpDeformerSnap
     restPointsWorld: raw.rest_points_world,
     evaluatedPointsWorld: raw.evaluated_points_world,
     baseOffsets: raw.base_offsets,
+    param1DBindings: (raw.param_1d_bindings ?? []).map((b) => ({
+      paramId: b.param_id,
+      paramName: b.param_name,
+      keyValues: b.key_values,
+      effectiveValue: b.effective_value,
+      matchedKeyformIndex: b.matched_keyform_index,
+      activeDeltaNorm: b.active_delta_norm,
+    })),
+    param2DBindings: (raw.param_2d_bindings ?? []).map((b) => ({
+      paramId: b.param_id,
+      paramName: b.param_name,
+      xKnots: b.x_knots,
+      yKnots: b.y_knots,
+      effectiveX: b.effective_x,
+      effectiveY: b.effective_y,
+      nearestKnotX: b.nearest_knot_x,
+      nearestKnotY: b.nearest_knot_y,
+      onExactKnot: b.on_exact_knot,
+      activeDeltaNorm: b.active_delta_norm,
+    })),
+  };
+}
+
+function mapExpressionSnapshot(raw: RawExpressionSnapshot): ExpressionSnapshot {
+  return {
+    expressionId: raw.expression_id,
+    name: raw.name,
+    fadeInSec: raw.fade_in_sec,
+    fadeOutSec: raw.fade_out_sec,
+    currentWeight: raw.current_weight,
+    targetWeight: raw.target_weight,
+    isActive: raw.is_active,
+    param1DEntries: raw.param_1d_entries ?? [],
+    param2DEntries: raw.param_2d_entries ?? [],
+    nodeOpacityEntries: raw.node_opacity_entries ?? [],
+  };
+}
+
+function mapTrackingBindingSnapshot(raw: RawTrackingBindingSnapshot): TrackingBindingSnapshot {
+  return {
+    bindingId: raw.binding_id,
+    name: raw.name,
+    enabled: raw.enabled,
+    channel: raw.channel,
+    target: raw.target,
+    inputMin: raw.input_min,
+    inputMax: raw.input_max,
+    outputMin: raw.output_min,
+    outputMax: raw.output_max,
+    attackSec: raw.attack_sec,
+    releaseSec: raw.release_sec,
+    curve: raw.curve,
+    blendMode: raw.blend_mode ?? 'add',
+    rawInput: raw.raw_input,
+    targetOutput: raw.target_output,
+    smoothedOutput: raw.smoothed_output,
   };
 }
 
@@ -706,7 +853,121 @@ export class HayatEngine {
     }
   }
 
-  /** True when all enabled spring physics rigs are settled at equilibrium (safe to auto-sleep rAF). */
+  /** Returns immutable snapshots of all authored Expressions / Blend Shapes and their live weights. */
+  getExpressions(): ExpressionSnapshot[] {
+    const handle = this.requireHandle();
+    try {
+      const raw = JSON.parse(handle.expressions_json()) as RawExpressionSnapshot[];
+      return raw.map(mapExpressionSnapshot);
+    } catch (err) {
+      throw normalizeCoreError(err);
+    }
+  }
+
+  /** Sets a transient runtime target weight [0, 1] for an expression (instant or smoothstep fade). */
+  setExpressionWeight(
+    expressionId: number,
+    weight: number,
+    instant = false
+  ): ExpressionSnapshot {
+    const handle = this.requireHandle();
+    try {
+      const raw = JSON.parse(
+        handle.set_expression_weight(expressionId, weight, instant)
+      ) as RawExpressionSnapshot;
+      return mapExpressionSnapshot(raw);
+    } catch (err) {
+      throw normalizeCoreError(err);
+    }
+  }
+
+  /** Toggles an expression on/off (optionally fading out other expressions when exclusive=true). */
+  triggerExpression(
+    expressionId: number,
+    exclusive = true,
+    instant = false
+  ): ExpressionSnapshot[] {
+    const handle = this.requireHandle();
+    try {
+      const raw = JSON.parse(
+        handle.trigger_expression(expressionId, exclusive, instant)
+      ) as RawExpressionSnapshot[];
+      return raw.map(mapExpressionSnapshot);
+    } catch (err) {
+      throw normalizeCoreError(err);
+    }
+  }
+
+  /** Clears all active expressions back to weight 0 (smooth fade or instant). */
+  clearExpressions(instant = false): void {
+    const handle = this.requireHandle();
+    try {
+      handle.clear_expressions(instant);
+    } catch (err) {
+      throw normalizeCoreError(err);
+    }
+  }
+
+  /** True when all runtime expression fades have finished transitioning to their targets. */
+  areExpressionsSettled(): boolean {
+    return this.requireHandle().are_expressions_settled();
+  }
+
+  /** Returns immutable snapshots of all authored live tracking / audio lip-sync bindings. */
+  getTrackingBindings(): TrackingBindingSnapshot[] {
+    const handle = this.requireHandle();
+    try {
+      const raw = JSON.parse(handle.tracking_bindings_json()) as RawTrackingBindingSnapshot[];
+      return raw.map(mapTrackingBindingSnapshot);
+    } catch (err) {
+      throw normalizeCoreError(err);
+    }
+  }
+
+  /** True when live tracking / audio lip-sync input is currently active. */
+  isLiveTrackingEnabled(): boolean {
+    return this.requireHandle().is_live_tracking_enabled();
+  }
+
+  /** Enables or disables transient live tracking / audio lip-sync without bumping documentRevision. */
+  setLiveTrackingEnabled(enabled: boolean): void {
+    const handle = this.requireHandle();
+    try {
+      handle.set_live_tracking_enabled(enabled);
+    } catch (err) {
+      throw normalizeCoreError(err);
+    }
+  }
+
+  /**
+   * Pushes a normalized live audio / face tracking frame into Rust core and re-evaluates geometry.
+   * Rust owns 100% of noise gating, gamma curve shaping, attack/release smoothing, and parameter composition.
+   */
+  pushLiveTrackingFrame(frame: LiveTrackingFrame): void {
+    const handle = this.requireHandle();
+    try {
+      handle.push_live_tracking_frame_json(JSON.stringify(frame));
+    } catch (err) {
+      throw normalizeCoreError(err);
+    }
+  }
+
+  /** Immediately clears all live tracking inputs and smoothed envelopes back to 0. */
+  clearLiveTracking(): void {
+    const handle = this.requireHandle();
+    try {
+      handle.clear_live_tracking();
+    } catch (err) {
+      throw normalizeCoreError(err);
+    }
+  }
+
+  /** True when all live tracking attack/release envelopes have settled. */
+  isTrackingSettled(): boolean {
+    return this.requireHandle().is_tracking_settled();
+  }
+
+  /** True when all enabled spring physics rigs and expression fades are settled at equilibrium (safe to auto-sleep rAF). */
   isPhysicsSettled(): boolean {
     return this.requireHandle().is_physics_settled();
   }
@@ -736,6 +997,17 @@ export class HayatEngine {
     const handle = this.requireHandle();
     try {
       const raw = JSON.parse(handle.scrub_timeline(timeSeconds)) as RawTimelineSnapshot;
+      return mapTimelineSnapshot(raw);
+    } catch (err) {
+      throw normalizeCoreError(err);
+    }
+  }
+
+  /** Switches the active runtime animation clip with optional smoothstep crossfade (seconds). */
+  setActiveClip(clipId: number, crossfadeSec = 0): TimelineSnapshot {
+    const handle = this.requireHandle();
+    try {
+      const raw = JSON.parse(handle.set_active_clip(clipId, crossfadeSec)) as RawTimelineSnapshot;
       return mapTimelineSnapshot(raw);
     } catch (err) {
       throw normalizeCoreError(err);
@@ -833,6 +1105,8 @@ export class HayatEngine {
       physicsRigs: this.getPhysicsRigs(),
       timeline: this.getTimeline(),
       warpDeformers: this.getWarpDeformers(),
+      expressions: this.getExpressions(),
+      trackingBindings: this.getTrackingBindings(),
       history: this.getHistory(),
     };
   }
@@ -913,6 +1187,8 @@ export class HayatEngine {
         physics_rig_count: number;
         clip_count: number;
         warp_deformer_count?: number;
+        expression_count?: number;
+        tracking_binding_count?: number;
         pruned_textures: number;
         pruned_meshes: number;
       };
@@ -927,6 +1203,8 @@ export class HayatEngine {
         physicsRigCount: raw.physics_rig_count,
         clipCount: raw.clip_count,
         warpDeformerCount: raw.warp_deformer_count ?? 0,
+        expressionCount: raw.expression_count ?? 0,
+        trackingBindingCount: raw.tracking_binding_count ?? 0,
         prunedTextures: raw.pruned_textures,
         prunedMeshes: raw.pruned_meshes,
       };
@@ -1153,16 +1431,17 @@ export class HayatEngine {
     }
   }
 
-  /** Applies a live world-space drag preview for a single vertex without mutating document revision. */
+  /** Applies a live world-space drag preview for sculpting a vertex (with optional Soft Brush falloff). */
   setSculptPreviewVertex(
     nodeId: number,
     vertexIndex: number,
     worldX: number,
-    worldY: number
+    worldY: number,
+    brushRadius = 0
   ): void {
     const handle = this.requireHandle();
     try {
-      handle.set_sculpt_preview_vertex(nodeId, vertexIndex, worldX, worldY);
+      handle.set_sculpt_preview_vertex(nodeId, vertexIndex, worldX, worldY, brushRadius);
     } catch (err) {
       throw normalizeCoreError(err);
     }
@@ -1199,16 +1478,17 @@ export class HayatEngine {
     }
   }
 
-  /** Applies a live world-space drag preview for a single Warp Deformer handle without bumping revision. */
+  /** Applies a live world-space drag preview for a Warp Deformer handle (with optional Soft Brush falloff). */
   setWarpHandlePreview(
     deformerId: number,
     handleIndex: number,
     worldX: number,
-    worldY: number
+    worldY: number,
+    brushRadius = 0
   ): void {
     const handle = this.requireHandle();
     try {
-      handle.set_warp_handle_preview(deformerId, handleIndex, worldX, worldY);
+      handle.set_warp_handle_preview(deformerId, handleIndex, worldX, worldY, brushRadius);
     } catch (err) {
       throw normalizeCoreError(err);
     }

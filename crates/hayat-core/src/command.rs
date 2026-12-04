@@ -1,9 +1,19 @@
 use crate::draw_list::{BlendMode, MaskMode, DEFAULT_MASK_THRESHOLD};
-use crate::ids::{ClipId, NodeId, Param2DId, ParamId, PhysicsRigId, TextureId, WarpDeformerId};
+use crate::expression::{
+    ExpressionBlendMode, ExpressionNodeOpacityEntry, ExpressionParam1DEntry,
+    ExpressionParam2DEntry, DEFAULT_EXPRESSION_FADE_SEC,
+};
+use crate::ids::{
+    ClipId, ExpressionId, NodeId, Param2DId, ParamId, PhysicsRigId, TextureId, TrackingBindingId,
+    WarpDeformerId,
+};
 use crate::math::Transform2D;
 use crate::param::ParameterSnapshot;
 use crate::timeline::TimelineEasing;
-use crate::warp::WarpHandleEdit;
+use crate::tracking::{
+    TrackingChannel, TrackingTarget, DEFAULT_TRACKING_ATTACK_SEC, DEFAULT_TRACKING_RELEASE_SEC,
+};
+use crate::warp::{WarpBindingTarget, WarpHandleEdit, WarpMirrorAxis};
 use serde::{Deserialize, Serialize};
 
 pub const COMMAND_SCHEMA_VERSION: u32 = 1;
@@ -135,6 +145,8 @@ pub enum CommandPayload {
         #[serde(default)]
         param_id: Option<ParamId>,
         edits: Vec<VertexSculptEdit>,
+        #[serde(default)]
+        brush_radius: f32,
     },
     SetPhysicsRigConfig {
         rig_id: PhysicsRigId,
@@ -150,11 +162,31 @@ pub enum CommandPayload {
         time: f32,
         value: f32,
         easing: TimelineEasing,
+        #[serde(default)]
+        out_handle: Option<[f32; 2]>,
+        #[serde(default)]
+        in_handle: Option<[f32; 2]>,
     },
     DeleteTimelineKeyframe {
         clip_id: ClipId,
         track_id: String,
         time: f32,
+    },
+    CreateAnimationClip {
+        name: String,
+        duration: f32,
+        fps: f32,
+        looping: bool,
+    },
+    UpdateAnimationClip {
+        clip_id: ClipId,
+        name: String,
+        duration: f32,
+        fps: f32,
+        looping: bool,
+    },
+    DeleteAnimationClip {
+        clip_id: ClipId,
     },
     SetNodeBlendMode {
         node_id: NodeId,
@@ -181,20 +213,124 @@ pub enum CommandPayload {
     SetWarpDeformerHandles {
         deformer_id: WarpDeformerId,
         edits: Vec<WarpHandleEdit>,
+        #[serde(default)]
+        binding_target: Option<WarpBindingTarget>,
+        #[serde(default)]
+        brush_radius: f32,
     },
     SetWarpDeformerConfig {
         deformer_id: WarpDeformerId,
         enabled: bool,
         target_node_ids: Vec<NodeId>,
     },
+    BindWarpDeformerParameter {
+        deformer_id: WarpDeformerId,
+        target: WarpBindingTarget,
+    },
+    UnbindWarpDeformerParameter {
+        deformer_id: WarpDeformerId,
+        target: WarpBindingTarget,
+    },
+    #[serde(rename = "synthesize_warp_2d_corners")]
+    SynthesizeWarp2DCorners {
+        deformer_id: WarpDeformerId,
+        param_id: Param2DId,
+    },
+    MirrorWarpKeyform {
+        deformer_id: WarpDeformerId,
+        #[serde(default)]
+        binding_target: Option<WarpBindingTarget>,
+        #[serde(default = "default_warp_mirror_axis")]
+        axis: WarpMirrorAxis,
+    },
     ResetWarpDeformer {
         deformer_id: WarpDeformerId,
+        #[serde(default)]
+        binding_target: Option<WarpBindingTarget>,
     },
     DeleteWarpDeformer {
         deformer_id: WarpDeformerId,
     },
+    CreateExpression {
+        name: String,
+        #[serde(default = "default_expression_fade_cmd")]
+        fade_in_sec: f32,
+        #[serde(default = "default_expression_fade_cmd")]
+        fade_out_sec: f32,
+        #[serde(default)]
+        param_1d_entries: Vec<ExpressionParam1DEntry>,
+        #[serde(default)]
+        param_2d_entries: Vec<ExpressionParam2DEntry>,
+        #[serde(default)]
+        node_opacity_entries: Vec<ExpressionNodeOpacityEntry>,
+    },
+    UpdateExpression {
+        expression_id: ExpressionId,
+        name: String,
+        #[serde(default = "default_expression_fade_cmd")]
+        fade_in_sec: f32,
+        #[serde(default = "default_expression_fade_cmd")]
+        fade_out_sec: f32,
+        #[serde(default)]
+        param_1d_entries: Vec<ExpressionParam1DEntry>,
+        #[serde(default)]
+        param_2d_entries: Vec<ExpressionParam2DEntry>,
+        #[serde(default)]
+        node_opacity_entries: Vec<ExpressionNodeOpacityEntry>,
+    },
+    DeleteExpression {
+        expression_id: ExpressionId,
+    },
+    UpsertTrackingBinding {
+        #[serde(default)]
+        binding_id: Option<TrackingBindingId>,
+        name: String,
+        #[serde(default = "default_tracking_enabled_cmd")]
+        enabled: bool,
+        channel: TrackingChannel,
+        target: TrackingTarget,
+        input_min: f32,
+        input_max: f32,
+        output_min: f32,
+        output_max: f32,
+        #[serde(default = "default_tracking_attack_cmd")]
+        attack_sec: f32,
+        #[serde(default = "default_tracking_release_cmd")]
+        release_sec: f32,
+        #[serde(default = "default_tracking_curve_cmd")]
+        curve: f32,
+        #[serde(default)]
+        blend_mode: ExpressionBlendMode,
+    },
+    DeleteTrackingBinding {
+        binding_id: TrackingBindingId,
+    },
     Undo,
     Redo,
+}
+
+fn default_tracking_enabled_cmd() -> bool {
+    true
+}
+
+fn default_tracking_attack_cmd() -> f32 {
+    DEFAULT_TRACKING_ATTACK_SEC
+}
+
+fn default_tracking_release_cmd() -> f32 {
+    DEFAULT_TRACKING_RELEASE_SEC
+}
+
+fn default_tracking_curve_cmd() -> f32 {
+    1.0
+}
+
+fn default_expression_fade_cmd() -> f32 {
+    DEFAULT_EXPRESSION_FADE_SEC
+}
+
+fn default_warp_mirror_axis() -> WarpMirrorAxis {
+    WarpMirrorAxis::Horizontal
 }
 
 fn default_mask_threshold_cmd() -> f32 {
@@ -231,13 +367,25 @@ impl CommandPayload {
             Self::SetPhysicsRigConfig { .. } => "set_physics_rig_config",
             Self::UpsertTimelineKeyframe { .. } => "upsert_timeline_keyframe",
             Self::DeleteTimelineKeyframe { .. } => "delete_timeline_keyframe",
+            Self::CreateAnimationClip { .. } => "create_animation_clip",
+            Self::UpdateAnimationClip { .. } => "update_animation_clip",
+            Self::DeleteAnimationClip { .. } => "delete_animation_clip",
             Self::SetNodeBlendMode { .. } => "set_node_blend_mode",
             Self::SetNodeMasking { .. } => "set_node_masking",
             Self::CreateWarpDeformer { .. } => "create_warp_deformer",
             Self::SetWarpDeformerHandles { .. } => "set_warp_deformer_handles",
             Self::SetWarpDeformerConfig { .. } => "set_warp_deformer_config",
+            Self::BindWarpDeformerParameter { .. } => "bind_warp_deformer_parameter",
+            Self::UnbindWarpDeformerParameter { .. } => "unbind_warp_deformer_parameter",
+            Self::SynthesizeWarp2DCorners { .. } => "synthesize_warp_2d_corners",
+            Self::MirrorWarpKeyform { .. } => "mirror_warp_keyform",
             Self::ResetWarpDeformer { .. } => "reset_warp_deformer",
             Self::DeleteWarpDeformer { .. } => "delete_warp_deformer",
+            Self::CreateExpression { .. } => "create_expression",
+            Self::UpdateExpression { .. } => "update_expression",
+            Self::DeleteExpression { .. } => "delete_expression",
+            Self::UpsertTrackingBinding { .. } => "upsert_tracking_binding",
+            Self::DeleteTrackingBinding { .. } => "delete_tracking_binding",
             Self::Undo => "undo",
             Self::Redo => "redo",
         }

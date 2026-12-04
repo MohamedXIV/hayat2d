@@ -336,6 +336,31 @@ export class HayatWasmEngine {
         }
     }
     /**
+     * Switches the active runtime animation clip with optional smoothstep crossfade (seconds)
+     * and re-evaluates the DrawList without mutating persisted document_revision.
+     * @param {number} clip_id
+     * @param {number} crossfade_sec
+     * @returns {string}
+     */
+    set_active_clip(clip_id, crossfade_sec) {
+        let deferred2_0;
+        let deferred2_1;
+        try {
+            const ret = wasm.hayatwasmengine_set_active_clip(this.__wbg_ptr, clip_id, crossfade_sec);
+            var ptr1 = ret[0];
+            var len1 = ret[1];
+            if (ret[3]) {
+                ptr1 = 0; len1 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred2_0 = ptr1;
+            deferred2_1 = len1;
+            return getStringFromWasm0(ptr1, len1);
+        } finally {
+            wasm.__wbindgen_free(deferred2_0, deferred2_1, 1);
+        }
+    }
+    /**
      * Deterministically steps transient timeline playback (optional) and spring physics integration,
      * then re-evaluates the canonical DrawList. Never bumps document_revision.
      * @param {number} dt_seconds
@@ -356,6 +381,28 @@ export class HayatWasmEngine {
         let deferred2_1;
         try {
             const ret = wasm.hayatwasmengine_conventions_json(this.__wbg_ptr);
+            var ptr1 = ret[0];
+            var len1 = ret[1];
+            if (ret[3]) {
+                ptr1 = 0; len1 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred2_0 = ptr1;
+            deferred2_1 = len1;
+            return getStringFromWasm0(ptr1, len1);
+        } finally {
+            wasm.__wbindgen_free(deferred2_0, deferred2_1, 1);
+        }
+    }
+    /**
+     * Returns JSON array of ExpressionSnapshot entries for all authored expressions/blend shapes.
+     * @returns {string}
+     */
+    expressions_json() {
+        let deferred2_0;
+        let deferred2_1;
+        try {
+            const ret = wasm.hayatwasmengine_expressions_json(this.__wbg_ptr);
             var ptr1 = ret[0];
             var len1 = ret[1];
             if (ret[3]) {
@@ -398,6 +445,16 @@ export class HayatWasmEngine {
      */
     set_node_opacity(node_id, opacity) {
         const ret = wasm.hayatwasmengine_set_node_opacity(this.__wbg_ptr, node_id, opacity);
+        if (ret[1]) {
+            throw takeFromExternrefTable0(ret[0]);
+        }
+    }
+    /**
+     * Clears all active expressions back to 0 weight (smooth fade or instant).
+     * @param {boolean} instant
+     */
+    clear_expressions(instant) {
+        const ret = wasm.hayatwasmengine_clear_expressions(this.__wbg_ptr, instant);
         if (ret[1]) {
             throw takeFromExternrefTable0(ret[0]);
         }
@@ -533,7 +590,7 @@ export class HayatWasmEngine {
         return HayatWasmEngine.__wrap(ret[0]);
     }
     /**
-     * Returns true when all enabled spring physics rigs are settled at equilibrium so callers can auto-sleep.
+     * Returns true when all enabled spring physics rigs and expression fades are settled so callers can auto-sleep.
      * @returns {boolean}
      */
     is_physics_settled() {
@@ -578,6 +635,40 @@ export class HayatWasmEngine {
         }
     }
     /**
+     * Triggers an expression on/off (optionally exclusively) with smooth fade or instant apply.
+     * @param {number} expression_id
+     * @param {boolean} exclusive
+     * @param {boolean} instant
+     * @returns {string}
+     */
+    trigger_expression(expression_id, exclusive, instant) {
+        let deferred2_0;
+        let deferred2_1;
+        try {
+            const ret = wasm.hayatwasmengine_trigger_expression(this.__wbg_ptr, expression_id, exclusive, instant);
+            var ptr1 = ret[0];
+            var len1 = ret[1];
+            if (ret[3]) {
+                ptr1 = 0; len1 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred2_0 = ptr1;
+            deferred2_1 = len1;
+            return getStringFromWasm0(ptr1, len1);
+        } finally {
+            wasm.__wbindgen_free(deferred2_0, deferred2_1, 1);
+        }
+    }
+    /**
+     * Immediately clears all live tracking inputs and smoothed envelope outputs back to 0.
+     */
+    clear_live_tracking() {
+        const ret = wasm.hayatwasmengine_clear_live_tracking(this.__wbg_ptr);
+        if (ret[1]) {
+            throw takeFromExternrefTable0(ret[0]);
+        }
+    }
+    /**
      * JSON metadata for draw item at `index`. Geometry buffers are retrieved via typed-array copies.
      * @param {number} index
      * @returns {string}
@@ -599,6 +690,14 @@ export class HayatWasmEngine {
         } finally {
             wasm.__wbindgen_free(deferred2_0, deferred2_1, 1);
         }
+    }
+    /**
+     * Returns true when all live tracking attack/release envelopes have settled.
+     * @returns {boolean}
+     */
+    is_tracking_settled() {
+        const ret = wasm.hayatwasmengine_is_tracking_settled(this.__wbg_ptr);
+        return ret !== 0;
     }
     /**
      * Toggles runtime spring physics evaluation globally without mutating persisted document_revision.
@@ -665,6 +764,31 @@ export class HayatWasmEngine {
         return ret[0] === 0x100000001 ? undefined : ret[0];
     }
     /**
+     * Sets the transient target weight [0, 1] for an expression (instant or smoothstep fade).
+     * @param {number} expression_id
+     * @param {number} weight
+     * @param {boolean} instant
+     * @returns {string}
+     */
+    set_expression_weight(expression_id, weight, instant) {
+        let deferred2_0;
+        let deferred2_1;
+        try {
+            const ret = wasm.hayatwasmengine_set_expression_weight(this.__wbg_ptr, expression_id, weight, instant);
+            var ptr1 = ret[0];
+            var len1 = ret[1];
+            if (ret[3]) {
+                ptr1 = 0; len1 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred2_0 = ptr1;
+            deferred2_1 = len1;
+            return getStringFromWasm0(ptr1, len1);
+        } finally {
+            wasm.__wbindgen_free(deferred2_0, deferred2_1, 1);
+        }
+    }
+    /**
      * Sets a transient runtime preview value for a 1D parameter and re-evaluates the DrawList.
      * Does NOT mutate persisted defaults, keyforms, or document revision.
      * @param {number} param_id
@@ -702,6 +826,36 @@ export class HayatWasmEngine {
         var v1 = getArrayU32FromWasm0(ret[0], ret[1]).slice();
         wasm.__wbindgen_free(ret[0], ret[1] * 4, 4);
         return v1;
+    }
+    /**
+     * Returns JSON array of TrackingBindingSnapshot entries for all live tracking / lip-sync bindings.
+     * @returns {string}
+     */
+    tracking_bindings_json() {
+        let deferred2_0;
+        let deferred2_1;
+        try {
+            const ret = wasm.hayatwasmengine_tracking_bindings_json(this.__wbg_ptr);
+            var ptr1 = ret[0];
+            var len1 = ret[1];
+            if (ret[3]) {
+                ptr1 = 0; len1 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred2_0 = ptr1;
+            deferred2_1 = len1;
+            return getStringFromWasm0(ptr1, len1);
+        } finally {
+            wasm.__wbindgen_free(deferred2_0, deferred2_1, 1);
+        }
+    }
+    /**
+     * Returns true when all runtime expression fade transitions have reached their targets.
+     * @returns {boolean}
+     */
+    are_expressions_settled() {
+        const ret = wasm.hayatwasmengine_are_expressions_settled(this.__wbg_ptr);
+        return ret !== 0;
     }
     /**
      * Stops transient timeline override, resets spring states, and re-evaluates the DrawList.
@@ -794,14 +948,15 @@ export class HayatWasmEngine {
         }
     }
     /**
-     * Sets a live world-space drag preview for a single Warp Deformer handle without bumping revision.
+     * Sets a live world-space drag preview for a Warp Deformer handle (with optional soft-brush radius).
      * @param {number} deformer_id
      * @param {number} handle_index
      * @param {number} world_x
      * @param {number} world_y
+     * @param {number | null} [brush_radius]
      */
-    set_warp_handle_preview(deformer_id, handle_index, world_x, world_y) {
-        const ret = wasm.hayatwasmengine_set_warp_handle_preview(this.__wbg_ptr, deformer_id, handle_index, world_x, world_y);
+    set_warp_handle_preview(deformer_id, handle_index, world_x, world_y, brush_radius) {
+        const ret = wasm.hayatwasmengine_set_warp_handle_preview(this.__wbg_ptr, deformer_id, handle_index, world_x, world_y, isLikeNone(brush_radius) ? 0x100000001 : Math.fround(brush_radius));
         if (ret[1]) {
             throw takeFromExternrefTable0(ret[0]);
         }
@@ -879,6 +1034,14 @@ export class HayatWasmEngine {
             throw takeFromExternrefTable0(ret[1]);
         }
         return HayatWasmEngine.__wrap(ret[0]);
+    }
+    /**
+     * Returns true when live tracking / audio lip-sync input is currently active.
+     * @returns {boolean}
+     */
+    is_live_tracking_enabled() {
+        const ret = wasm.hayatwasmengine_is_live_tracking_enabled(this.__wbg_ptr);
+        return ret !== 0;
     }
     /**
      * JSON metadata for hidden mask-only source item at `index`.
@@ -1010,14 +1173,25 @@ export class HayatWasmEngine {
         }
     }
     /**
-     * Sets a live world-space drag preview for a single mesh vertex without bumping revision.
+     * Enables or disables transient live tracking / audio lip-sync input without bumping document_revision.
+     * @param {boolean} enabled
+     */
+    set_live_tracking_enabled(enabled) {
+        const ret = wasm.hayatwasmengine_set_live_tracking_enabled(this.__wbg_ptr, enabled);
+        if (ret[1]) {
+            throw takeFromExternrefTable0(ret[0]);
+        }
+    }
+    /**
+     * Sets a live world-space drag preview for sculpting a mesh vertex (with optional soft-brush radius).
      * @param {number} node_id
      * @param {number} vertex_index
      * @param {number} world_x
      * @param {number} world_y
+     * @param {number | null} [brush_radius]
      */
-    set_sculpt_preview_vertex(node_id, vertex_index, world_x, world_y) {
-        const ret = wasm.hayatwasmengine_set_sculpt_preview_vertex(this.__wbg_ptr, node_id, vertex_index, world_x, world_y);
+    set_sculpt_preview_vertex(node_id, vertex_index, world_x, world_y, brush_radius) {
+        const ret = wasm.hayatwasmengine_set_sculpt_preview_vertex(this.__wbg_ptr, node_id, vertex_index, world_x, world_y, isLikeNone(brush_radius) ? 0x100000001 : Math.fround(brush_radius));
         if (ret[1]) {
             throw takeFromExternrefTable0(ret[0]);
         }
@@ -1154,6 +1328,19 @@ export class HayatWasmEngine {
         var v1 = getArrayF32FromWasm0(ret[0], ret[1]).slice();
         wasm.__wbindgen_free(ret[0], ret[1] * 4, 4);
         return v1;
+    }
+    /**
+     * Pushes a normalized LiveTrackingFrame JSON payload into Rust core (enabling live tracking if off)
+     * and re-evaluates the DrawList without mutating persisted document_revision.
+     * @param {string} frame_json
+     */
+    push_live_tracking_frame_json(frame_json) {
+        const ptr0 = passStringToWasm0(frame_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.hayatwasmengine_push_live_tracking_frame_json(this.__wbg_ptr, ptr0, len0);
+        if (ret[1]) {
+            throw takeFromExternrefTable0(ret[0]);
+        }
     }
     /**
      * Applies an atomic, undoable `ImportPartLayer` command with binary RGBA bytes and Rust

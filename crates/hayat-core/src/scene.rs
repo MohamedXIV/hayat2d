@@ -8,8 +8,13 @@ use crate::draw_list::{
     MAX_MASK_THRESHOLD, MIN_MASK_THRESHOLD,
 };
 use crate::error::CoreError;
+use crate::expression::{
+    Expression, ExpressionBlendMode, ExpressionNodeOpacityEntry, ExpressionParam1DEntry,
+    ExpressionParam2DEntry, ExpressionRuntimeState, ExpressionSnapshot, EXPRESSION_WEIGHT_EPSILON,
+};
 use crate::ids::{
-    ClipId, MeshId, NodeId, Param2DId, ParamId, PhysicsRigId, TextureId, WarpDeformerId,
+    ClipId, ExpressionId, MeshId, NodeId, Param2DId, ParamId, PhysicsRigId, TextureId,
+    TrackingBindingId, WarpDeformerId,
 };
 use crate::math::{
     compose_world_matrix, signed_triangle_area_2d, transform_point_2d, Transform2D,
@@ -23,9 +28,19 @@ use crate::physics::{
     PhysicsDriverSource, PhysicsRigSnapshot, SpringPhysicsRig, SpringRuntimeState,
 };
 use crate::timeline::{
-    AnimationClip, TimelineEasing, TimelineSnapshot, TimelineTarget, TimelineTrackSnapshot,
+    AnimationClip, AnimationClipSummary, TimelineEasing, TimelineKeyframe, TimelineSnapshot,
+    TimelineTarget, TimelineTrack, TimelineTrackSnapshot, MAX_CLIP_CROSSFADE_SEC,
 };
-use crate::warp::{WarpDeformer, WarpDeformerSnapshot, WarpHandleEdit};
+use crate::tracking::{
+    LiveTrackingFrame, TrackingBinding, TrackingBindingRuntimeState, TrackingBindingSnapshot,
+    TrackingChannel, TrackingTarget, TRACKING_SETTLE_EPSILON,
+};
+use crate::warp::{
+    max_offset_norm, mirror_lattice_offsets, nearest_knot_index, soft_brush_weight,
+    WarpBindingTarget, WarpDeformer, WarpDeformerSnapshot, WarpHandleEdit, WarpKeyform1D,
+    WarpMirrorAxis, WarpParam1DBinding, WarpParam1DBindingSummary, WarpParam2DBinding,
+    WarpParam2DBindingSummary,
+};
 use glam::Mat4;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet, VecDeque};
@@ -188,6 +203,8 @@ struct PersistedSnapshot {
     physics_rigs: BTreeMap<PhysicsRigId, SpringPhysicsRig>,
     animation_clips: BTreeMap<ClipId, AnimationClip>,
     warp_deformers: BTreeMap<WarpDeformerId, WarpDeformer>,
+    expressions: BTreeMap<ExpressionId, Expression>,
+    tracking_bindings: BTreeMap<TrackingBindingId, TrackingBinding>,
 }
 
 #[derive(Debug, Clone)]
@@ -206,6 +223,14 @@ struct PhysicsRigPreview {
     velocity_gain: f32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ClipBlendState {
+    from_clip_id: ClipId,
+    from_time: f32,
+    elapsed: f32,
+    duration: f32,
+}
+
 /// Canonical Hayat2D document owning stable resources, scene nodes, persisted 1D & 2D
 /// parameters, spring physics rigs, keyframe animation clips (`document_revision`), separated
 /// transient runtime simulation/preview state, and canonical shared command/undo history.
@@ -222,15 +247,22 @@ pub struct CoreDocument {
     physics_enabled: bool,
     animation_clips: BTreeMap<ClipId, AnimationClip>,
     warp_deformers: BTreeMap<WarpDeformerId, WarpDeformer>,
+    expressions: BTreeMap<ExpressionId, Expression>,
+    expression_states: BTreeMap<ExpressionId, ExpressionRuntimeState>,
+    tracking_bindings: BTreeMap<TrackingBindingId, TrackingBinding>,
+    tracking_states: BTreeMap<TrackingBindingId, TrackingBindingRuntimeState>,
+    live_tracking_enabled: bool,
+    live_tracking_frame: LiveTrackingFrame,
     active_clip_id: Option<ClipId>,
     timeline_time: f32,
     timeline_active: bool,
+    clip_blend: Option<ClipBlendState>,
     preview_parameters: BTreeMap<ParamId, f32>,
     preview_parameters_2d: BTreeMap<Param2DId, [f32; 2]>,
     preview_node_opacities: BTreeMap<NodeId, f32>,
     preview_physics_configs: BTreeMap<PhysicsRigId, PhysicsRigPreview>,
-    sculpt_preview: Option<(NodeId, usize, [f32; 2])>,
-    warp_preview: Option<(WarpDeformerId, usize, [f32; 2])>,
+    sculpt_preview: Option<(NodeId, usize, [f32; 2], f32)>,
+    warp_preview: Option<(WarpDeformerId, usize, [f32; 2], f32)>,
     document_revision: u32,
     max_undo_depth: usize,
     undo_stack: VecDeque<UndoRecord>,
@@ -254,9 +286,16 @@ impl Default for CoreDocument {
             physics_enabled: true,
             animation_clips: BTreeMap::new(),
             warp_deformers: BTreeMap::new(),
+            expressions: BTreeMap::new(),
+            expression_states: BTreeMap::new(),
+            tracking_bindings: BTreeMap::new(),
+            tracking_states: BTreeMap::new(),
+            live_tracking_enabled: false,
+            live_tracking_frame: LiveTrackingFrame::default(),
             active_clip_id: None,
             timeline_time: 0.0,
             timeline_active: false,
+            clip_blend: None,
             preview_parameters: BTreeMap::new(),
             preview_parameters_2d: BTreeMap::new(),
             preview_node_opacities: BTreeMap::new(),
@@ -507,6 +546,508 @@ impl CoreDocument {
         self.warp_deformers.get(&id)
     }
 
+    pub fn expressions_iter(&self) -> impl Iterator<Item = &Expression> {
+        self.expressions.values()
+    }
+
+    pub fn expression(&self, id: ExpressionId) -> Option<&Expression> {
+        self.expressions.get(&id)
+    }
+
+    fn next_expression_id(&self) -> ExpressionId {
+        ExpressionId(
+            self.expressions
+                .keys()
+                .map(|id| id.0)
+                .max()
+                .unwrap_or(0)
+                .saturating_add(1),
+        )
+    }
+
+    fn validate_expression_refs(&self, expr: &Expression) -> Result<(), CoreError> {
+        expr.validate()?;
+        for e in &expr.param_1d_entries {
+            if !self.parameters.contains_key(&e.param_id) {
+                return Err(CoreError::UnknownParameter {
+                    param_id: e.param_id,
+                });
+            }
+        }
+        for e in &expr.param_2d_entries {
+            if !self.parameters_2d.contains_key(&e.param_id) {
+                return Err(CoreError::UnknownParameter2D {
+                    param_id: e.param_id,
+                });
+            }
+        }
+        for e in &expr.node_opacity_entries {
+            if !self.nodes.contains_key(&e.node_id) {
+                return Err(CoreError::UnknownNode { node_id: e.node_id });
+            }
+        }
+        Ok(())
+    }
+
+    pub fn add_expression(&mut self, mut expr: Expression) -> Result<(), CoreError> {
+        expr.name = expr.name.trim().to_string();
+        self.validate_expression_refs(&expr)?;
+        if self.expressions.contains_key(&expr.id) {
+            return Err(CoreError::DuplicateId {
+                kind: "expression",
+                id: expr.id.0,
+            });
+        }
+        let id = expr.id;
+        self.expressions.insert(id, expr);
+        self.expression_states.entry(id).or_default();
+        Ok(())
+    }
+
+    pub fn create_expression(
+        &mut self,
+        name: String,
+        fade_in_sec: f32,
+        fade_out_sec: f32,
+        param_1d_entries: Vec<ExpressionParam1DEntry>,
+        param_2d_entries: Vec<ExpressionParam2DEntry>,
+        node_opacity_entries: Vec<ExpressionNodeOpacityEntry>,
+    ) -> Result<ExpressionSnapshot, CoreError> {
+        let id = self.next_expression_id();
+        let expr = Expression {
+            id,
+            name: name.trim().to_string(),
+            fade_in_sec,
+            fade_out_sec,
+            param_1d_entries,
+            param_2d_entries,
+            node_opacity_entries,
+        };
+        self.add_expression(expr)?;
+        self.expression_snapshot(id)
+    }
+
+    pub fn update_expression(
+        &mut self,
+        expression_id: ExpressionId,
+        name: String,
+        fade_in_sec: f32,
+        fade_out_sec: f32,
+        param_1d_entries: Vec<ExpressionParam1DEntry>,
+        param_2d_entries: Vec<ExpressionParam2DEntry>,
+        node_opacity_entries: Vec<ExpressionNodeOpacityEntry>,
+    ) -> Result<ExpressionSnapshot, CoreError> {
+        if !self.expressions.contains_key(&expression_id) {
+            return Err(CoreError::UnknownExpression { expression_id });
+        }
+        let updated = Expression {
+            id: expression_id,
+            name: name.trim().to_string(),
+            fade_in_sec,
+            fade_out_sec,
+            param_1d_entries,
+            param_2d_entries,
+            node_opacity_entries,
+        };
+        self.validate_expression_refs(&updated)?;
+        self.expressions.insert(expression_id, updated);
+        self.expression_snapshot(expression_id)
+    }
+
+    pub fn delete_expression(&mut self, expression_id: ExpressionId) -> Result<String, CoreError> {
+        let removed = self
+            .expressions
+            .remove(&expression_id)
+            .ok_or(CoreError::UnknownExpression { expression_id })?;
+        self.expression_states.remove(&expression_id);
+        Ok(removed.name)
+    }
+
+    /// Sets the transient target weight `[0.0, 1.0]` for an expression without bumping `document_revision`.
+    /// When `instant` is false, `step_simulation(dt, ...)` smoothly fades using `fade_in_sec` / `fade_out_sec`.
+    pub fn set_expression_weight(
+        &mut self,
+        expression_id: ExpressionId,
+        weight: f32,
+        instant: bool,
+    ) -> Result<ExpressionSnapshot, CoreError> {
+        if !weight.is_finite() {
+            return Err(CoreError::NonFiniteValue {
+                field: "expression.weight",
+            });
+        }
+        let expr = self
+            .expressions
+            .get(&expression_id)
+            .ok_or(CoreError::UnknownExpression { expression_id })?;
+        let fade_in = expr.fade_in_sec;
+        let fade_out = expr.fade_out_sec;
+        let state = self.expression_states.entry(expression_id).or_default();
+        state.set_target(weight, fade_in, fade_out, instant);
+        self.expression_snapshot(expression_id)
+    }
+
+    /// Triggers a single expression exclusively (fading out all others) or toggles it off if already active.
+    pub fn trigger_expression(
+        &mut self,
+        expression_id: ExpressionId,
+        exclusive: bool,
+        instant: bool,
+    ) -> Result<Vec<ExpressionSnapshot>, CoreError> {
+        if !self.expressions.contains_key(&expression_id) {
+            return Err(CoreError::UnknownExpression { expression_id });
+        }
+        let currently_active = self
+            .expression_states
+            .get(&expression_id)
+            .map(|s| s.target_weight > 0.5)
+            .unwrap_or(false);
+        let next_target = if currently_active { 0.0 } else { 1.0 };
+
+        let ids_fades: Vec<(ExpressionId, f32, f32)> = self
+            .expressions
+            .values()
+            .map(|e| (e.id, e.fade_in_sec, e.fade_out_sec))
+            .collect();
+
+        for (id, fade_in, fade_out) in ids_fades {
+            if id == expression_id {
+                let st = self.expression_states.entry(id).or_default();
+                st.set_target(next_target, fade_in, fade_out, instant);
+            } else if exclusive && next_target > 0.5 {
+                let st = self.expression_states.entry(id).or_default();
+                st.set_target(0.0, fade_in, fade_out, instant);
+            }
+        }
+        Ok(self.expression_snapshots())
+    }
+
+    /// Clears all active expression weights smoothly (or immediately when `instant` is true).
+    pub fn clear_expressions(&mut self, instant: bool) {
+        let ids_fades: Vec<(ExpressionId, f32, f32)> = self
+            .expressions
+            .values()
+            .map(|e| (e.id, e.fade_in_sec, e.fade_out_sec))
+            .collect();
+        for (id, fade_in, fade_out) in ids_fades {
+            let st = self.expression_states.entry(id).or_default();
+            st.set_target(0.0, fade_in, fade_out, instant);
+        }
+    }
+
+    pub fn expression_snapshot(
+        &self,
+        expression_id: ExpressionId,
+    ) -> Result<ExpressionSnapshot, CoreError> {
+        let expr = self
+            .expressions
+            .get(&expression_id)
+            .ok_or(CoreError::UnknownExpression { expression_id })?;
+        let state = self
+            .expression_states
+            .get(&expression_id)
+            .copied()
+            .unwrap_or_default();
+        Ok(ExpressionSnapshot {
+            expression_id: expr.id.0,
+            name: expr.name.clone(),
+            fade_in_sec: expr.fade_in_sec,
+            fade_out_sec: expr.fade_out_sec,
+            current_weight: state.current_weight,
+            target_weight: state.target_weight,
+            is_active: state.target_weight > EXPRESSION_WEIGHT_EPSILON
+                || state.current_weight > EXPRESSION_WEIGHT_EPSILON,
+            param_1d_entries: expr.param_1d_entries.clone(),
+            param_2d_entries: expr.param_2d_entries.clone(),
+            node_opacity_entries: expr.node_opacity_entries.clone(),
+        })
+    }
+
+    pub fn expression_snapshots(&self) -> Vec<ExpressionSnapshot> {
+        self.expressions
+            .keys()
+            .filter_map(|&id| self.expression_snapshot(id).ok())
+            .collect()
+    }
+
+    pub fn are_expressions_settled(&self) -> bool {
+        self.expression_states.values().all(|st| st.is_settled())
+    }
+
+    pub fn tracking_bindings_iter(&self) -> impl Iterator<Item = &TrackingBinding> {
+        self.tracking_bindings.values()
+    }
+
+    fn next_tracking_binding_id(&self) -> TrackingBindingId {
+        TrackingBindingId(
+            self.tracking_bindings
+                .keys()
+                .map(|id| id.0)
+                .max()
+                .unwrap_or(0)
+                .saturating_add(1),
+        )
+    }
+
+    fn validate_tracking_target(&self, target: TrackingTarget) -> Result<(), CoreError> {
+        match target {
+            TrackingTarget::Param1D { param_id } => {
+                if !self.parameters.contains_key(&param_id) {
+                    return Err(CoreError::UnknownParameter { param_id });
+                }
+            }
+            TrackingTarget::Param2DX { param_id } | TrackingTarget::Param2DY { param_id } => {
+                if !self.parameters_2d.contains_key(&param_id) {
+                    return Err(CoreError::UnknownParameter2D { param_id });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn add_tracking_binding(&mut self, mut binding: TrackingBinding) -> Result<(), CoreError> {
+        binding.name = binding.name.trim().to_string();
+        binding.validate()?;
+        if self.tracking_bindings.contains_key(&binding.id) {
+            return Err(CoreError::DuplicateId {
+                kind: "tracking_binding",
+                id: binding.id.0,
+            });
+        }
+        self.validate_tracking_target(binding.target)?;
+        let id = binding.id;
+        self.tracking_bindings.insert(id, binding);
+        self.tracking_states.entry(id).or_default();
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_tracking_binding(
+        &mut self,
+        binding_id: Option<TrackingBindingId>,
+        name: String,
+        enabled: bool,
+        channel: TrackingChannel,
+        target: TrackingTarget,
+        input_min: f32,
+        input_max: f32,
+        output_min: f32,
+        output_max: f32,
+        attack_sec: f32,
+        release_sec: f32,
+        curve: f32,
+        blend_mode: ExpressionBlendMode,
+    ) -> Result<TrackingBindingSnapshot, CoreError> {
+        let id = match binding_id {
+            Some(existing) => {
+                if !self.tracking_bindings.contains_key(&existing) {
+                    return Err(CoreError::UnknownTrackingBinding {
+                        binding_id: existing,
+                    });
+                }
+                existing
+            }
+            None => self.next_tracking_binding_id(),
+        };
+        let mut binding = TrackingBinding {
+            id,
+            name: name.trim().to_string(),
+            enabled,
+            channel,
+            target,
+            input_min,
+            input_max,
+            output_min,
+            output_max,
+            attack_sec,
+            release_sec,
+            curve,
+            blend_mode,
+        };
+        binding.name = binding.name.trim().to_string();
+        binding.validate()?;
+        self.validate_tracking_target(binding.target)?;
+        self.tracking_bindings.insert(id, binding);
+        self.tracking_states.entry(id).or_default();
+        self.tracking_binding_snapshot(id)
+    }
+
+    pub fn delete_tracking_binding(
+        &mut self,
+        binding_id: TrackingBindingId,
+    ) -> Result<String, CoreError> {
+        let removed = self
+            .tracking_bindings
+            .remove(&binding_id)
+            .ok_or(CoreError::UnknownTrackingBinding { binding_id })?;
+        self.tracking_states.remove(&binding_id);
+        Ok(removed.name)
+    }
+
+    pub fn is_live_tracking_enabled(&self) -> bool {
+        self.live_tracking_enabled
+    }
+
+    /// Enables or disables transient live tracking input. Disabling lets active outputs
+    /// smoothly release back to 0.0 during `step_simulation` without snapping.
+    pub fn set_live_tracking_enabled(&mut self, enabled: bool) {
+        self.live_tracking_enabled = enabled;
+        if !enabled {
+            self.live_tracking_frame = LiveTrackingFrame::default();
+            for st in self.tracking_states.values_mut() {
+                st.raw_input = 0.0;
+                st.target_output = 0.0;
+            }
+        }
+    }
+
+    /// Pushes a raw normalized live tracking / audio lip-sync frame into the Rust core.
+    /// Does not mutate persisted defaults or `document_revision`.
+    pub fn push_live_tracking_frame(&mut self, frame: LiveTrackingFrame) -> Result<(), CoreError> {
+        frame.validate()?;
+        self.live_tracking_enabled = true;
+        self.live_tracking_frame = frame;
+        for (id, binding) in &self.tracking_bindings {
+            let st = self.tracking_states.entry(*id).or_default();
+            if binding.enabled {
+                let raw = frame.sample_channel(binding.channel);
+                st.raw_input = raw;
+                st.target_output = binding.map_raw_value(raw);
+            } else {
+                st.raw_input = 0.0;
+                st.target_output = 0.0;
+            }
+        }
+        Ok(())
+    }
+
+    /// Immediately clears all live tracking inputs and smoothed outputs to zero.
+    pub fn clear_live_tracking(&mut self) {
+        self.live_tracking_enabled = false;
+        self.live_tracking_frame = LiveTrackingFrame::default();
+        for st in self.tracking_states.values_mut() {
+            *st = TrackingBindingRuntimeState::default();
+        }
+    }
+
+    pub fn is_tracking_settled(&self) -> bool {
+        for (id, binding) in &self.tracking_bindings {
+            let Some(st) = self.tracking_states.get(id) else {
+                continue;
+            };
+            if self.live_tracking_enabled && binding.enabled {
+                if !st.is_settled() {
+                    return false;
+                }
+            } else if st.smoothed_output.abs() > TRACKING_SETTLE_EPSILON {
+                return false;
+            }
+        }
+        true
+    }
+
+    pub fn tracking_binding_snapshot(
+        &self,
+        binding_id: TrackingBindingId,
+    ) -> Result<TrackingBindingSnapshot, CoreError> {
+        let binding = self
+            .tracking_bindings
+            .get(&binding_id)
+            .ok_or(CoreError::UnknownTrackingBinding { binding_id })?;
+        let st = self
+            .tracking_states
+            .get(&binding_id)
+            .copied()
+            .unwrap_or_default();
+        Ok(TrackingBindingSnapshot {
+            binding_id: binding.id.0,
+            name: binding.name.clone(),
+            enabled: binding.enabled,
+            channel: binding.channel,
+            target: binding.target,
+            input_min: binding.input_min,
+            input_max: binding.input_max,
+            output_min: binding.output_min,
+            output_max: binding.output_max,
+            attack_sec: binding.attack_sec,
+            release_sec: binding.release_sec,
+            curve: binding.curve,
+            blend_mode: binding.blend_mode,
+            raw_input: st.raw_input,
+            target_output: st.target_output,
+            smoothed_output: st.smoothed_output,
+        })
+    }
+
+    pub fn tracking_binding_snapshots(&self) -> Vec<TrackingBindingSnapshot> {
+        self.tracking_bindings
+            .keys()
+            .filter_map(|&id| self.tracking_binding_snapshot(id).ok())
+            .collect()
+    }
+
+    fn apply_tracking_to_param_1d(&self, param_id: ParamId, base: f32) -> f32 {
+        let mut val = base;
+        for (id, binding) in &self.tracking_bindings {
+            if !binding.enabled {
+                continue;
+            }
+            if binding.target != (TrackingTarget::Param1D { param_id }) {
+                continue;
+            }
+            let Some(st) = self.tracking_states.get(id) else {
+                continue;
+            };
+            if !self.live_tracking_enabled && st.smoothed_output.abs() <= TRACKING_SETTLE_EPSILON {
+                continue;
+            }
+            match binding.blend_mode {
+                ExpressionBlendMode::Add => {
+                    val += st.smoothed_output;
+                }
+                ExpressionBlendMode::Multiply => {
+                    val *= st.smoothed_output;
+                }
+                ExpressionBlendMode::Override => {
+                    val = st.smoothed_output;
+                }
+            }
+        }
+        val
+    }
+
+    fn apply_tracking_to_param_2d(&self, param_id: Param2DId, base: [f32; 2]) -> [f32; 2] {
+        let mut out = base;
+        for (id, binding) in &self.tracking_bindings {
+            if !binding.enabled {
+                continue;
+            }
+            let axis = match binding.target {
+                TrackingTarget::Param2DX { param_id: pid } if pid == param_id => 0usize,
+                TrackingTarget::Param2DY { param_id: pid } if pid == param_id => 1usize,
+                _ => continue,
+            };
+            let Some(st) = self.tracking_states.get(id) else {
+                continue;
+            };
+            if !self.live_tracking_enabled && st.smoothed_output.abs() <= TRACKING_SETTLE_EPSILON {
+                continue;
+            }
+            match binding.blend_mode {
+                ExpressionBlendMode::Add => {
+                    out[axis] += st.smoothed_output;
+                }
+                ExpressionBlendMode::Multiply => {
+                    out[axis] *= st.smoothed_output;
+                }
+                ExpressionBlendMode::Override => {
+                    out[axis] = st.smoothed_output;
+                }
+            }
+        }
+        out
+    }
+
     fn next_warp_deformer_id(&self) -> WarpDeformerId {
         WarpDeformerId(
             self.warp_deformers
@@ -542,8 +1083,40 @@ impl CoreDocument {
             }
         }
         deformer.target_node_ids = deduped;
+        for b1 in &deformer.param_1d_bindings {
+            if !self.parameters.contains_key(&b1.param_id) {
+                return Err(CoreError::UnknownParameter {
+                    param_id: b1.param_id,
+                });
+            }
+        }
+        for b2 in &deformer.param_2d_bindings {
+            let p2 = self
+                .parameters_2d
+                .get(&b2.param_id)
+                .ok_or(CoreError::UnknownParameter2D {
+                    param_id: b2.param_id,
+                })?;
+            let expected_cells = p2.x_knots.len() * p2.y_knots.len();
+            if b2.grid.len() != expected_cells {
+                return Err(CoreError::InvalidWarpDeformer {
+                    deformer_id: deformer.id,
+                    message: format!(
+                        "param_2d binding {} grid len {} does not match {}x{} ({expected_cells})",
+                        b2.param_id.0,
+                        b2.grid.len(),
+                        p2.x_knots.len(),
+                        p2.y_knots.len()
+                    ),
+                });
+            }
+        }
         self.warp_deformers.insert(deformer.id, deformer);
         Ok(())
+    }
+
+    pub fn warp_deformer_mut(&mut self, id: WarpDeformerId) -> Option<&mut WarpDeformer> {
+        self.warp_deformers.get_mut(&id)
     }
 
     fn compute_warp_parent_world_matrix(
@@ -556,18 +1129,103 @@ impl CoreDocument {
         }
     }
 
-    fn evaluated_warp_control_points_local(
+    fn evaluated_warp_control_points_components(
         &self,
         deformer: &WarpDeformer,
+        parent_world: Mat4,
         parent_world_inv: Mat4,
+        include_base: bool,
+        exclude_binding: Option<WarpBindingTarget>,
+        include_preview: bool,
     ) -> Vec<[f32; 2]> {
-        let mut ctrl = deformer.evaluated_control_points_local();
-        if let Some((preview_id, preview_idx, world_override)) = self.warp_preview {
-            if preview_id == deformer.id && preview_idx < ctrl.len() {
-                ctrl[preview_idx] = transform_point_2d(parent_world_inv, world_override);
+        let handle_count = deformer.handle_count();
+        let mut ctrl = deformer.rest_control_points();
+        if include_base {
+            for (pt, off) in ctrl.iter_mut().zip(deformer.base_offsets.iter()) {
+                pt[0] += off[0];
+                pt[1] += off[1];
+            }
+        }
+        for b1 in &deformer.param_1d_bindings {
+            if matches!(
+                exclude_binding,
+                Some(WarpBindingTarget::Param1D { param_id }) if param_id == b1.param_id
+            ) {
+                continue;
+            }
+            if let Ok(val) = self.effective_parameter_value(b1.param_id) {
+                let offsets = b1.evaluate_offsets(val, handle_count);
+                for (pt, off) in ctrl.iter_mut().zip(offsets.iter()) {
+                    pt[0] += off[0];
+                    pt[1] += off[1];
+                }
+            }
+        }
+        for b2 in &deformer.param_2d_bindings {
+            if matches!(
+                exclude_binding,
+                Some(WarpBindingTarget::Param2D { param_id }) if param_id == b2.param_id
+            ) {
+                continue;
+            }
+            if let Some(p2) = self.parameters_2d.get(&b2.param_id) {
+                if let Ok([ex, ey]) = self.effective_parameter_2d_value(b2.param_id) {
+                    let offsets =
+                        b2.evaluate_offsets(&p2.x_knots, &p2.y_knots, ex, ey, handle_count);
+                    for (pt, off) in ctrl.iter_mut().zip(offsets.iter()) {
+                        pt[0] += off[0];
+                        pt[1] += off[1];
+                    }
+                }
+            }
+        }
+        if include_preview {
+            if let Some((preview_id, preview_idx, world_override, brush_radius)) = self.warp_preview
+            {
+                if preview_id == deformer.id && preview_idx < ctrl.len() {
+                    let local_target = transform_point_2d(parent_world_inv, world_override);
+                    if brush_radius <= 1e-6 {
+                        ctrl[preview_idx] = local_target;
+                    } else {
+                        let before_world: Vec<[f32; 2]> = ctrl
+                            .iter()
+                            .map(|&p| transform_point_2d(parent_world, p))
+                            .collect();
+                        let anchor_world = before_world[preview_idx];
+                        let delta_local = [
+                            local_target[0] - ctrl[preview_idx][0],
+                            local_target[1] - ctrl[preview_idx][1],
+                        ];
+                        for (i, pt) in ctrl.iter_mut().enumerate() {
+                            let d = (before_world[i][0] - anchor_world[0])
+                                .hypot(before_world[i][1] - anchor_world[1]);
+                            let w = soft_brush_weight(d, brush_radius);
+                            if w > 0.0 {
+                                pt[0] += delta_local[0] * w;
+                                pt[1] += delta_local[1] * w;
+                            }
+                        }
+                    }
+                }
             }
         }
         ctrl
+    }
+
+    fn evaluated_warp_control_points_local(
+        &self,
+        deformer: &WarpDeformer,
+        parent_world: Mat4,
+        parent_world_inv: Mat4,
+    ) -> Vec<[f32; 2]> {
+        self.evaluated_warp_control_points_components(
+            deformer,
+            parent_world,
+            parent_world_inv,
+            true,
+            None,
+            true,
+        )
     }
 
     pub fn warp_deformer_snapshot(
@@ -584,8 +1242,9 @@ impl CoreDocument {
         } else {
             Mat4::IDENTITY
         };
+        let handle_count = deformer.handle_count();
         let rest_local = deformer.rest_control_points();
-        let eval_local = self.evaluated_warp_control_points_local(deformer, parent_inv);
+        let eval_local = self.evaluated_warp_control_points_local(deformer, parent_world, parent_inv);
         let rest_points_world = rest_local
             .iter()
             .map(|&p| transform_point_2d(parent_world, p))
@@ -594,6 +1253,58 @@ impl CoreDocument {
             .iter()
             .map(|&p| transform_point_2d(parent_world, p))
             .collect();
+
+        let param_1d_bindings = deformer
+            .param_1d_bindings
+            .iter()
+            .filter_map(|b1| {
+                let param = self.parameters.get(&b1.param_id)?;
+                let eff = self
+                    .effective_parameter_value(b1.param_id)
+                    .unwrap_or(param.default_value);
+                let offsets = b1.evaluate_offsets(eff, handle_count);
+                Some(WarpParam1DBindingSummary {
+                    param_id: b1.param_id.0,
+                    param_name: param.name.clone(),
+                    key_values: b1.keyforms.iter().map(|k| k.key_value).collect(),
+                    effective_value: eff,
+                    matched_keyform_index: b1.matched_keyform_index(eff),
+                    active_delta_norm: max_offset_norm(&offsets),
+                })
+            })
+            .collect();
+
+        let param_2d_bindings = deformer
+            .param_2d_bindings
+            .iter()
+            .filter_map(|b2| {
+                let p2 = self.parameters_2d.get(&b2.param_id)?;
+                let [ex, ey] = self
+                    .effective_parameter_2d_value(b2.param_id)
+                    .unwrap_or([p2.default_x, p2.default_y]);
+                let ix = nearest_knot_index(&p2.x_knots, ex);
+                let iy = nearest_knot_index(&p2.y_knots, ey);
+                let kx = p2.x_knots[ix];
+                let ky = p2.y_knots[iy];
+                let on_exact_knot =
+                    (ex - kx).abs() <= crate::param::KEYFORM_MATCH_EPSILON
+                        && (ey - ky).abs() <= crate::param::KEYFORM_MATCH_EPSILON;
+                let offsets = b2.evaluate_offsets(&p2.x_knots, &p2.y_knots, ex, ey, handle_count);
+                Some(WarpParam2DBindingSummary {
+                    param_id: b2.param_id.0,
+                    param_name: p2.name.clone(),
+                    x_knots: p2.x_knots.clone(),
+                    y_knots: p2.y_knots.clone(),
+                    effective_x: ex,
+                    effective_y: ey,
+                    nearest_knot_x: kx,
+                    nearest_knot_y: ky,
+                    on_exact_knot,
+                    active_delta_norm: max_offset_norm(&offsets),
+                })
+            })
+            .collect();
+
         Ok(WarpDeformerSnapshot {
             deformer_id: deformer.id.0,
             name: deformer.name.clone(),
@@ -606,6 +1317,8 @@ impl CoreDocument {
             rest_points_world,
             evaluated_points_world,
             base_offsets: deformer.base_offsets.clone(),
+            param_1d_bindings,
+            param_2d_bindings,
         })
     }
 
@@ -621,10 +1334,16 @@ impl CoreDocument {
         deformer_id: WarpDeformerId,
         handle_index: usize,
         world_position: [f32; 2],
+        brush_radius: f32,
     ) -> Result<(), CoreError> {
         if !world_position[0].is_finite() || !world_position[1].is_finite() {
             return Err(CoreError::NonFiniteValue {
                 field: "warp_preview.world_position",
+            });
+        }
+        if !brush_radius.is_finite() || brush_radius < 0.0 {
+            return Err(CoreError::NonFiniteValue {
+                field: "warp_preview.brush_radius",
             });
         }
         let deformer = self
@@ -639,7 +1358,7 @@ impl CoreDocument {
                 handle_count: count,
             });
         }
-        self.warp_preview = Some((deformer_id, handle_index, world_position));
+        self.warp_preview = Some((deformer_id, handle_index, world_position, brush_radius));
         Ok(())
     }
 
@@ -757,15 +1476,115 @@ impl CoreDocument {
         self.warp_deformer_snapshot(deformer_id)
     }
 
+    pub fn bind_warp_deformer_parameter(
+        &mut self,
+        deformer_id: WarpDeformerId,
+        target: WarpBindingTarget,
+    ) -> Result<WarpDeformerSnapshot, CoreError> {
+        let handle_count = self
+            .warp_deformers
+            .get(&deformer_id)
+            .ok_or(CoreError::UnknownWarpDeformer { deformer_id })?
+            .handle_count();
+
+        match target {
+            WarpBindingTarget::Param1D { param_id } => {
+                let param = self
+                    .parameters
+                    .get(&param_id)
+                    .ok_or(CoreError::UnknownParameter { param_id })?
+                    .clone();
+                let deformer = self
+                    .warp_deformers
+                    .get_mut(&deformer_id)
+                    .ok_or(CoreError::UnknownWarpDeformer { deformer_id })?;
+                if !deformer
+                    .param_1d_bindings
+                    .iter()
+                    .any(|b| b.param_id == param_id)
+                {
+                    let mut key_values: Vec<f32> =
+                        param.keyforms.iter().map(|k| k.key_value).collect();
+                    if key_values.is_empty() {
+                        key_values = vec![param.min, param.default_value, param.max];
+                    }
+                    key_values.sort_by(|a, b| a.total_cmp(b));
+                    key_values.dedup_by(|a, b| (*a - *b).abs() <= 1e-5);
+                    let keyforms = key_values
+                        .into_iter()
+                        .map(|kv| WarpKeyform1D {
+                            key_value: kv,
+                            handle_offsets: vec![[0.0, 0.0]; handle_count],
+                        })
+                        .collect();
+                    deformer.param_1d_bindings.push(WarpParam1DBinding {
+                        param_id,
+                        keyforms,
+                    });
+                }
+            }
+            WarpBindingTarget::Param2D { param_id } => {
+                let p2 = self
+                    .parameters_2d
+                    .get(&param_id)
+                    .ok_or(CoreError::UnknownParameter2D { param_id })?
+                    .clone();
+                let cell_count = p2.x_knots.len() * p2.y_knots.len();
+                let deformer = self
+                    .warp_deformers
+                    .get_mut(&deformer_id)
+                    .ok_or(CoreError::UnknownWarpDeformer { deformer_id })?;
+                if !deformer
+                    .param_2d_bindings
+                    .iter()
+                    .any(|b| b.param_id == param_id)
+                {
+                    deformer.param_2d_bindings.push(WarpParam2DBinding {
+                        param_id,
+                        grid: vec![vec![[0.0, 0.0]; handle_count]; cell_count],
+                    });
+                }
+            }
+        }
+        self.warp_deformer_snapshot(deformer_id)
+    }
+
+    pub fn unbind_warp_deformer_parameter(
+        &mut self,
+        deformer_id: WarpDeformerId,
+        target: WarpBindingTarget,
+    ) -> Result<WarpDeformerSnapshot, CoreError> {
+        let deformer = self
+            .warp_deformers
+            .get_mut(&deformer_id)
+            .ok_or(CoreError::UnknownWarpDeformer { deformer_id })?;
+        match target {
+            WarpBindingTarget::Param1D { param_id } => {
+                deformer.param_1d_bindings.retain(|b| b.param_id != param_id);
+            }
+            WarpBindingTarget::Param2D { param_id } => {
+                deformer.param_2d_bindings.retain(|b| b.param_id != param_id);
+            }
+        }
+        self.warp_deformer_snapshot(deformer_id)
+    }
+
     pub fn set_warp_deformer_handles(
         &mut self,
         deformer_id: WarpDeformerId,
         edits: &[WarpHandleEdit],
+        binding_target: Option<WarpBindingTarget>,
+        brush_radius: f32,
     ) -> Result<WarpDeformerSnapshot, CoreError> {
         if edits.is_empty() {
             return Err(CoreError::InvalidWarpDeformer {
                 deformer_id,
                 message: "set_warp_deformer_handles requires at least one handle edit".to_string(),
+            });
+        }
+        if !brush_radius.is_finite() || brush_radius < 0.0 {
+            return Err(CoreError::NonFiniteValue {
+                field: "warp.brush_radius",
             });
         }
         let deformer = self
@@ -796,17 +1615,151 @@ impl CoreDocument {
             });
         }
         let parent_inv = parent_world.inverse();
-        let rest_local = deformer.rest_control_points();
 
-        let deformer_mut = self
-            .warp_deformers
-            .get_mut(&deformer_id)
-            .ok_or(CoreError::UnknownWarpDeformer { deformer_id })?;
+        // Compute pre-preview evaluated control points so soft-brush commit matches live preview 100%.
+        let before_local = self.evaluated_warp_control_points_components(
+            &deformer,
+            parent_world,
+            parent_inv,
+            true,
+            None,
+            false,
+        );
+        let before_world: Vec<[f32; 2]> = before_local
+            .iter()
+            .map(|&p| transform_point_2d(parent_world, p))
+            .collect();
+        let mut target_local = before_local.clone();
+        let mut touched = vec![false; handle_count];
         for edit in edits {
-            let local_target = transform_point_2d(parent_inv, edit.world_position);
-            let rest = rest_local[edit.handle_index];
-            deformer_mut.base_offsets[edit.handle_index] =
-                [local_target[0] - rest[0], local_target[1] - rest[1]];
+            let local_edit_target = transform_point_2d(parent_inv, edit.world_position);
+            if brush_radius <= 1e-6 {
+                target_local[edit.handle_index] = local_edit_target;
+                touched[edit.handle_index] = true;
+            } else {
+                let anchor_world = before_world[edit.handle_index];
+                let delta_local = [
+                    local_edit_target[0] - before_local[edit.handle_index][0],
+                    local_edit_target[1] - before_local[edit.handle_index][1],
+                ];
+                for i in 0..handle_count {
+                    let d = (before_world[i][0] - anchor_world[0])
+                        .hypot(before_world[i][1] - anchor_world[1]);
+                    let w = soft_brush_weight(d, brush_radius);
+                    if w > 0.0 {
+                        target_local[i][0] += delta_local[0] * w;
+                        target_local[i][1] += delta_local[1] * w;
+                        touched[i] = true;
+                    }
+                }
+            }
+        }
+
+        match binding_target {
+            None => {
+                let other_local = self.evaluated_warp_control_points_components(
+                    &deformer,
+                    parent_world,
+                    parent_inv,
+                    false,
+                    None,
+                    false,
+                );
+                let deformer_mut = self
+                    .warp_deformers
+                    .get_mut(&deformer_id)
+                    .ok_or(CoreError::UnknownWarpDeformer { deformer_id })?;
+                for i in 0..handle_count {
+                    if touched[i] {
+                        let other = other_local[i];
+                        deformer_mut.base_offsets[i] =
+                            [target_local[i][0] - other[0], target_local[i][1] - other[1]];
+                    }
+                }
+            }
+            Some(WarpBindingTarget::Param1D { param_id }) => {
+                if !deformer
+                    .param_1d_bindings
+                    .iter()
+                    .any(|b| b.param_id == param_id)
+                {
+                    return Err(CoreError::InvalidWarpDeformer {
+                        deformer_id,
+                        message: format!("warp deformer is not bound to param_1d {}", param_id.0),
+                    });
+                }
+                let eff_val = self.effective_parameter_value(param_id)?;
+                let other_local = self.evaluated_warp_control_points_components(
+                    &deformer,
+                    parent_world,
+                    parent_inv,
+                    true,
+                    Some(WarpBindingTarget::Param1D { param_id }),
+                    false,
+                );
+                let deformer_mut = self
+                    .warp_deformers
+                    .get_mut(&deformer_id)
+                    .ok_or(CoreError::UnknownWarpDeformer { deformer_id })?;
+                let binding = deformer_mut
+                    .param_1d_bindings
+                    .iter_mut()
+                    .find(|b| b.param_id == param_id)
+                    .unwrap();
+                let kf = binding.upsert_keyform_at(eff_val, handle_count);
+                for i in 0..handle_count {
+                    if touched[i] {
+                        let other = other_local[i];
+                        kf.handle_offsets[i] =
+                            [target_local[i][0] - other[0], target_local[i][1] - other[1]];
+                    }
+                }
+            }
+            Some(WarpBindingTarget::Param2D { param_id }) => {
+                if !deformer
+                    .param_2d_bindings
+                    .iter()
+                    .any(|b| b.param_id == param_id)
+                {
+                    return Err(CoreError::InvalidWarpDeformer {
+                        deformer_id,
+                        message: format!("warp deformer is not bound to param_2d {}", param_id.0),
+                    });
+                }
+                let p2 = self
+                    .parameters_2d
+                    .get(&param_id)
+                    .ok_or(CoreError::UnknownParameter2D { param_id })?
+                    .clone();
+                let [ex, ey] = self.effective_parameter_2d_value(param_id)?;
+                let ix = nearest_knot_index(&p2.x_knots, ex);
+                let iy = nearest_knot_index(&p2.y_knots, ey);
+                let cell_idx = iy * p2.x_knots.len() + ix;
+                let other_local = self.evaluated_warp_control_points_components(
+                    &deformer,
+                    parent_world,
+                    parent_inv,
+                    true,
+                    Some(WarpBindingTarget::Param2D { param_id }),
+                    false,
+                );
+                let deformer_mut = self
+                    .warp_deformers
+                    .get_mut(&deformer_id)
+                    .ok_or(CoreError::UnknownWarpDeformer { deformer_id })?;
+                let binding = deformer_mut
+                    .param_2d_bindings
+                    .iter_mut()
+                    .find(|b| b.param_id == param_id)
+                    .unwrap();
+                let cell = &mut binding.grid[cell_idx];
+                for i in 0..handle_count {
+                    if touched[i] {
+                        let other = other_local[i];
+                        cell[i] = [target_local[i][0] - other[0], target_local[i][1] - other[1]];
+                    }
+                }
+            }
         }
         self.warp_preview = None;
         self.warp_deformer_snapshot(deformer_id)
@@ -842,18 +1795,226 @@ impl CoreDocument {
     pub fn reset_warp_deformer(
         &mut self,
         deformer_id: WarpDeformerId,
+        binding_target: Option<WarpBindingTarget>,
     ) -> Result<WarpDeformerSnapshot, CoreError> {
+        let handle_count = self
+            .warp_deformers
+            .get(&deformer_id)
+            .ok_or(CoreError::UnknownWarpDeformer { deformer_id })?
+            .handle_count();
+
+        match binding_target {
+            None => {
+                let deformer_mut = self
+                    .warp_deformers
+                    .get_mut(&deformer_id)
+                    .ok_or(CoreError::UnknownWarpDeformer { deformer_id })?;
+                for off in &mut deformer_mut.base_offsets {
+                    *off = [0.0, 0.0];
+                }
+            }
+            Some(WarpBindingTarget::Param1D { param_id }) => {
+                let eff_val = self.effective_parameter_value(param_id)?;
+                let deformer_mut = self
+                    .warp_deformers
+                    .get_mut(&deformer_id)
+                    .ok_or(CoreError::UnknownWarpDeformer { deformer_id })?;
+                let binding = deformer_mut
+                    .param_1d_bindings
+                    .iter_mut()
+                    .find(|b| b.param_id == param_id)
+                    .ok_or(CoreError::InvalidWarpDeformer {
+                        deformer_id,
+                        message: format!("warp deformer is not bound to param_1d {}", param_id.0),
+                    })?;
+                if let Some(idx) = binding.matched_keyform_index(eff_val) {
+                    binding.keyforms[idx].handle_offsets = vec![[0.0, 0.0]; handle_count];
+                } else {
+                    for kf in &mut binding.keyforms {
+                        kf.handle_offsets = vec![[0.0, 0.0]; handle_count];
+                    }
+                }
+            }
+            Some(WarpBindingTarget::Param2D { param_id }) => {
+                let p2 = self
+                    .parameters_2d
+                    .get(&param_id)
+                    .ok_or(CoreError::UnknownParameter2D { param_id })?
+                    .clone();
+                let [ex, ey] = self.effective_parameter_2d_value(param_id)?;
+                let ix = nearest_knot_index(&p2.x_knots, ex);
+                let iy = nearest_knot_index(&p2.y_knots, ey);
+                let cell_idx = iy * p2.x_knots.len() + ix;
+                let deformer_mut = self
+                    .warp_deformers
+                    .get_mut(&deformer_id)
+                    .ok_or(CoreError::UnknownWarpDeformer { deformer_id })?;
+                let binding = deformer_mut
+                    .param_2d_bindings
+                    .iter_mut()
+                    .find(|b| b.param_id == param_id)
+                    .ok_or(CoreError::InvalidWarpDeformer {
+                        deformer_id,
+                        message: format!("warp deformer is not bound to param_2d {}", param_id.0),
+                    })?;
+                binding.grid[cell_idx] = vec![[0.0, 0.0]; handle_count];
+            }
+        }
+        if matches!(self.warp_preview, Some((id, _, _, _)) if id == deformer_id) {
+            self.warp_preview = None;
+        }
+        self.warp_deformer_snapshot(deformer_id)
+    }
+
+    pub fn synthesize_warp_2d_corners(
+        &mut self,
+        deformer_id: WarpDeformerId,
+        param_id: Param2DId,
+    ) -> Result<(WarpDeformerSnapshot, usize), CoreError> {
+        let p2 = self
+            .parameters_2d
+            .get(&param_id)
+            .ok_or(CoreError::UnknownParameter2D { param_id })?
+            .clone();
         let deformer_mut = self
             .warp_deformers
             .get_mut(&deformer_id)
             .ok_or(CoreError::UnknownWarpDeformer { deformer_id })?;
-        for off in &mut deformer_mut.base_offsets {
-            *off = [0.0, 0.0];
-        }
-        if matches!(self.warp_preview, Some((id, _, _)) if id == deformer_id) {
+        let handle_count = deformer_mut.handle_count();
+        let binding = deformer_mut
+            .param_2d_bindings
+            .iter_mut()
+            .find(|b| b.param_id == param_id)
+            .ok_or(CoreError::InvalidWarpDeformer {
+                deformer_id,
+                message: format!("warp deformer is not bound to param_2d {}", param_id.0),
+            })?;
+        let synthesized = binding.synthesize_corners(&p2.x_knots, &p2.y_knots, handle_count)?;
+        if matches!(self.warp_preview, Some((id, _, _, _)) if id == deformer_id) {
             self.warp_preview = None;
         }
-        self.warp_deformer_snapshot(deformer_id)
+        let snap = self.warp_deformer_snapshot(deformer_id)?;
+        Ok((snap, synthesized))
+    }
+
+    pub fn mirror_warp_keyform(
+        &mut self,
+        deformer_id: WarpDeformerId,
+        binding_target: Option<WarpBindingTarget>,
+        axis: WarpMirrorAxis,
+    ) -> Result<(WarpDeformerSnapshot, String), CoreError> {
+        let deformer_ro = self
+            .warp_deformers
+            .get(&deformer_id)
+            .ok_or(CoreError::UnknownWarpDeformer { deformer_id })?
+            .clone();
+        let cols = deformer_ro.cols;
+        let rows = deformer_ro.rows;
+        let handle_count = deformer_ro.handle_count();
+
+        let detail = match binding_target {
+            None => {
+                let mirrored =
+                    mirror_lattice_offsets(&deformer_ro.base_offsets, cols, rows, axis);
+                let deformer_mut = self
+                    .warp_deformers
+                    .get_mut(&deformer_id)
+                    .ok_or(CoreError::UnknownWarpDeformer { deformer_id })?;
+                deformer_mut.base_offsets = mirrored;
+                "base pose".to_string()
+            }
+            Some(WarpBindingTarget::Param1D { param_id }) => {
+                let param = self
+                    .parameters
+                    .get(&param_id)
+                    .ok_or(CoreError::UnknownParameter { param_id })?
+                    .clone();
+                let eff_val = self.effective_parameter_value(param_id)?;
+                let binding_ro = deformer_ro
+                    .param_1d_bindings
+                    .iter()
+                    .find(|b| b.param_id == param_id)
+                    .ok_or(CoreError::InvalidWarpDeformer {
+                        deformer_id,
+                        message: format!("warp deformer is not bound to param_1d {}", param_id.0),
+                    })?;
+                let src_offsets = binding_ro.evaluate_offsets(eff_val, handle_count);
+                let mirrored = mirror_lattice_offsets(&src_offsets, cols, rows, axis);
+                let opposite_val = -eff_val;
+                let mirror_to_opposite = param.min < 0.0
+                    && param.max > 0.0
+                    && eff_val.abs() > crate::param::KEYFORM_MATCH_EPSILON
+                    && opposite_val >= param.min - crate::param::KEYFORM_MATCH_EPSILON
+                    && opposite_val <= param.max + crate::param::KEYFORM_MATCH_EPSILON;
+                let dst_val = if mirror_to_opposite {
+                    opposite_val.clamp(param.min, param.max)
+                } else {
+                    eff_val
+                };
+                let deformer_mut = self
+                    .warp_deformers
+                    .get_mut(&deformer_id)
+                    .ok_or(CoreError::UnknownWarpDeformer { deformer_id })?;
+                let binding = deformer_mut
+                    .param_1d_bindings
+                    .iter_mut()
+                    .find(|b| b.param_id == param_id)
+                    .unwrap();
+                let kf = binding.upsert_keyform_at(dst_val, handle_count);
+                kf.handle_offsets = mirrored;
+                if mirror_to_opposite {
+                    format!("{} ({eff_val:+.2} -> {dst_val:+.2})", param.name)
+                } else {
+                    format!("{} ({dst_val:+.2} in-place)", param.name)
+                }
+            }
+            Some(WarpBindingTarget::Param2D { param_id }) => {
+                let p2 = self
+                    .parameters_2d
+                    .get(&param_id)
+                    .ok_or(CoreError::UnknownParameter2D { param_id })?
+                    .clone();
+                let [ex, ey] = self.effective_parameter_2d_value(param_id)?;
+                let nx = p2.x_knots.len();
+                let ny = p2.y_knots.len();
+                let ix = nearest_knot_index(&p2.x_knots, ex);
+                let iy = nearest_knot_index(&p2.y_knots, ey);
+                let (dst_ix, dst_iy) = match axis {
+                    WarpMirrorAxis::Horizontal => (nx - 1 - ix, iy),
+                    WarpMirrorAxis::Vertical => (ix, ny - 1 - iy),
+                };
+                let binding_ro = deformer_ro
+                    .param_2d_bindings
+                    .iter()
+                    .find(|b| b.param_id == param_id)
+                    .ok_or(CoreError::InvalidWarpDeformer {
+                        deformer_id,
+                        message: format!("warp deformer is not bound to param_2d {}", param_id.0),
+                    })?;
+                let src_cell = &binding_ro.grid[iy * nx + ix];
+                let mirrored = mirror_lattice_offsets(src_cell, cols, rows, axis);
+                let deformer_mut = self
+                    .warp_deformers
+                    .get_mut(&deformer_id)
+                    .ok_or(CoreError::UnknownWarpDeformer { deformer_id })?;
+                let binding = deformer_mut
+                    .param_2d_bindings
+                    .iter_mut()
+                    .find(|b| b.param_id == param_id)
+                    .unwrap();
+                binding.grid[dst_iy * nx + dst_ix] = mirrored;
+                format!(
+                    "{} ({:+.0},{:+.0}) -> ({:+.0},{:+.0})",
+                    p2.name, p2.x_knots[ix], p2.y_knots[iy], p2.x_knots[dst_ix], p2.y_knots[dst_iy]
+                )
+            }
+        };
+
+        if matches!(self.warp_preview, Some((id, _, _, _)) if id == deformer_id) {
+            self.warp_preview = None;
+        }
+        let snap = self.warp_deformer_snapshot(deformer_id)?;
+        Ok((snap, detail))
     }
 
     pub fn delete_warp_deformer(
@@ -864,7 +2025,7 @@ impl CoreDocument {
             .warp_deformers
             .remove(&deformer_id)
             .ok_or(CoreError::UnknownWarpDeformer { deformer_id })?;
-        if matches!(self.warp_preview, Some((id, _, _)) if id == deformer_id) {
+        if matches!(self.warp_preview, Some((id, _, _, _)) if id == deformer_id) {
             self.warp_preview = None;
         }
         Ok(removed.name)
@@ -1085,20 +2246,71 @@ impl CoreDocument {
         }
     }
 
-    fn evaluate_timeline_target(&self, target: &TimelineTarget) -> Option<f32> {
-        if !self.timeline_active {
-            return None;
-        }
-        let clip_id = self.active_clip_id?;
+    fn evaluate_clip_target(
+        &self,
+        clip_id: ClipId,
+        time: f32,
+        target: &TimelineTarget,
+    ) -> Option<f32> {
         let clip = self.animation_clips.get(&clip_id)?;
         for track in &clip.tracks {
             if &track.target == target {
-                if let Some(val) = track.evaluate(self.timeline_time) {
+                if let Some(val) = track.evaluate(time) {
                     return Some(val);
                 }
             }
         }
         None
+    }
+
+    fn evaluate_timeline_target(&self, target: &TimelineTarget) -> Option<f32> {
+        if !self.timeline_active {
+            return None;
+        }
+        let clip_id = self.active_clip_id?;
+        let to_val = self.evaluate_clip_target(clip_id, self.timeline_time, target);
+        if let Some(blend) = self.clip_blend {
+            let from_val = self.evaluate_clip_target(blend.from_clip_id, blend.from_time, target);
+            let raw_t = if blend.duration <= 1e-6 {
+                1.0
+            } else {
+                (blend.elapsed / blend.duration).clamp(0.0, 1.0)
+            };
+            let w = raw_t * raw_t * (3.0 - 2.0 * raw_t);
+            return match (from_val, to_val) {
+                (Some(a), Some(b)) => Some(a + (b - a) * w),
+                (Some(a), None) => {
+                    let rest = self.default_value_for_timeline_target(target);
+                    Some(a + (rest - a) * w)
+                }
+                (None, Some(b)) => {
+                    let rest = self.default_value_for_timeline_target(target);
+                    Some(rest + (b - rest) * w)
+                }
+                (None, None) => None,
+            };
+        }
+        to_val
+    }
+
+    fn default_value_for_timeline_target(&self, target: &TimelineTarget) -> f32 {
+        match *target {
+            TimelineTarget::Param1D { param_id } => self
+                .parameters
+                .get(&param_id)
+                .map(|p| p.default_value)
+                .unwrap_or(0.0),
+            TimelineTarget::Param2DX { param_id } => self
+                .parameters_2d
+                .get(&param_id)
+                .map(|p| p.default_x)
+                .unwrap_or(0.0),
+            TimelineTarget::Param2DY { param_id } => self
+                .parameters_2d
+                .get(&param_id)
+                .map(|p| p.default_y)
+                .unwrap_or(0.0),
+        }
     }
 
     fn base_parameter_1d_value(&self, param_id: ParamId) -> Result<f32, CoreError> {
@@ -1137,18 +2349,85 @@ impl CoreDocument {
         Ok([x, y])
     }
 
+    fn apply_expressions_to_param_1d(&self, param_id: ParamId, mut value: f32) -> f32 {
+        for (expr_id, expr) in &self.expressions {
+            let weight = self
+                .expression_states
+                .get(expr_id)
+                .map(|s| s.current_weight)
+                .unwrap_or(0.0);
+            if weight <= EXPRESSION_WEIGHT_EPSILON {
+                continue;
+            }
+            for entry in &expr.param_1d_entries {
+                if entry.param_id == param_id {
+                    value = entry.blend_mode.apply(value, entry.value, weight);
+                }
+            }
+        }
+        value
+    }
+
+    fn apply_expressions_to_param_2d(&self, param_id: Param2DId, mut xy: [f32; 2]) -> [f32; 2] {
+        for (expr_id, expr) in &self.expressions {
+            let weight = self
+                .expression_states
+                .get(expr_id)
+                .map(|s| s.current_weight)
+                .unwrap_or(0.0);
+            if weight <= EXPRESSION_WEIGHT_EPSILON {
+                continue;
+            }
+            for entry in &expr.param_2d_entries {
+                if entry.param_id == param_id {
+                    xy[0] = entry.blend_mode.apply(xy[0], entry.x, weight);
+                    xy[1] = entry.blend_mode.apply(xy[1], entry.y, weight);
+                }
+            }
+        }
+        xy
+    }
+
+    fn apply_expressions_to_node_opacity(&self, node_id: NodeId, mut opacity: f32) -> f32 {
+        for (expr_id, expr) in &self.expressions {
+            let weight = self
+                .expression_states
+                .get(expr_id)
+                .map(|s| s.current_weight)
+                .unwrap_or(0.0);
+            if weight <= EXPRESSION_WEIGHT_EPSILON {
+                continue;
+            }
+            for entry in &expr.node_opacity_entries {
+                if entry.node_id == node_id {
+                    opacity = entry.blend_mode.apply(opacity, entry.opacity, weight);
+                }
+            }
+        }
+        opacity.clamp(0.0, 1.0)
+    }
+
     fn sample_driver_value(&self, driver: &PhysicsDriverSource) -> f32 {
         match *driver {
             PhysicsDriverSource::Param2DX { param_id } => self
-                .base_parameter_2d_value(param_id)
+                .effective_parameter_2d_value(param_id)
                 .map(|xy| xy[0])
                 .unwrap_or(0.0),
             PhysicsDriverSource::Param2DY { param_id } => self
-                .base_parameter_2d_value(param_id)
+                .effective_parameter_2d_value(param_id)
                 .map(|xy| xy[1])
                 .unwrap_or(0.0),
             PhysicsDriverSource::Param1D { param_id } => {
-                self.base_parameter_1d_value(param_id).unwrap_or(0.0)
+                if let (Ok(base), Some(param)) = (
+                    self.base_parameter_1d_value(param_id),
+                    self.parameters.get(&param_id),
+                ) {
+                    let with_expr = self.apply_expressions_to_param_1d(param_id, base);
+                    self.apply_tracking_to_param_1d(param_id, with_expr)
+                        .clamp(param.min, param.max)
+                } else {
+                    0.0
+                }
             }
         }
     }
@@ -1204,6 +2483,12 @@ impl CoreDocument {
     }
 
     pub fn is_physics_settled(&self) -> bool {
+        if !self.are_expressions_settled()
+            || !self.is_tracking_settled()
+            || self.clip_blend.is_some()
+        {
+            return false;
+        }
         if !self.physics_enabled {
             return true;
         }
@@ -1225,8 +2510,9 @@ impl CoreDocument {
         true
     }
 
-    /// Deterministically advances transient runtime timeline playback (optional) and
-    /// spring/pendulum physics integration by `dt_seconds`. Never bumps `document_revision`.
+    /// Deterministically advances transient runtime expression fades, live tracking/lip-sync
+    /// envelopes, clip crossfade transitions, timeline playback (optional), and spring/pendulum
+    /// physics integration by `dt_seconds`. Never bumps `document_revision`.
     pub fn step_simulation(
         &mut self,
         dt_seconds: f32,
@@ -1238,6 +2524,35 @@ impl CoreDocument {
             });
         }
         let clamped_dt = dt_seconds.min(crate::physics::PHYSICS_MAX_STEP_DT);
+        if clamped_dt > 0.0 {
+            for st in self.expression_states.values_mut() {
+                st.step(clamped_dt);
+            }
+            let frame = self.live_tracking_frame;
+            let live_on = self.live_tracking_enabled;
+            for (id, binding) in &self.tracking_bindings {
+                let st = self.tracking_states.entry(*id).or_default();
+                if live_on && binding.enabled {
+                    let raw = frame.sample_channel(binding.channel);
+                    st.step(binding, raw, clamped_dt);
+                } else {
+                    st.decay_to_zero(binding, clamped_dt);
+                }
+            }
+            if let Some(mut blend) = self.clip_blend {
+                blend.elapsed += clamped_dt;
+                if advance_timeline {
+                    if let Some(from_clip) = self.animation_clips.get(&blend.from_clip_id) {
+                        blend.from_time = from_clip.wrap_or_clamp_time(blend.from_time + clamped_dt);
+                    }
+                }
+                if blend.elapsed >= blend.duration {
+                    self.clip_blend = None;
+                } else {
+                    self.clip_blend = Some(blend);
+                }
+            }
+        }
         if advance_timeline {
             if let Some(clip_id) = self.active_clip_id {
                 if let Some(clip) = self.animation_clips.get(&clip_id) {
@@ -1284,8 +2599,47 @@ impl CoreDocument {
             .duration;
         self.preview_parameters.clear();
         self.preview_parameters_2d.clear();
+        self.clip_blend = None;
         self.timeline_active = true;
         self.timeline_time = time_seconds.clamp(0.0, duration);
+        self.timeline_snapshot()
+            .ok_or(CoreError::UnknownClip { clip_id })
+    }
+
+    /// Switches the active runtime animation clip with an optional smoothstep crossfade
+    /// (`crossfade_sec` clamped to `[0.0, 2.0]`). Never bumps `document_revision`.
+    pub fn set_active_clip(
+        &mut self,
+        clip_id: ClipId,
+        crossfade_sec: f32,
+    ) -> Result<TimelineSnapshot, CoreError> {
+        if !crossfade_sec.is_finite() || crossfade_sec < 0.0 {
+            return Err(CoreError::NonFiniteValue {
+                field: "timeline.crossfade_sec",
+            });
+        }
+        if !self.animation_clips.contains_key(&clip_id) {
+            return Err(CoreError::UnknownClip { clip_id });
+        }
+        let clamped_fade = crossfade_sec.clamp(0.0, MAX_CLIP_CROSSFADE_SEC);
+        if let Some(prev_id) = self.active_clip_id {
+            if prev_id != clip_id && clamped_fade > 1e-4 && self.timeline_active {
+                self.clip_blend = Some(ClipBlendState {
+                    from_clip_id: prev_id,
+                    from_time: self.timeline_time,
+                    elapsed: 0.0,
+                    duration: clamped_fade,
+                });
+            } else {
+                self.clip_blend = None;
+            }
+        } else {
+            self.clip_blend = None;
+        }
+        self.active_clip_id = Some(clip_id);
+        self.timeline_time = 0.0;
+        self.preview_parameters.clear();
+        self.preview_parameters_2d.clear();
         self.timeline_snapshot()
             .ok_or(CoreError::UnknownClip { clip_id })
     }
@@ -1294,6 +2648,7 @@ impl CoreDocument {
     pub fn clear_timeline_playback(&mut self) {
         self.timeline_active = false;
         self.timeline_time = 0.0;
+        self.clip_blend = None;
         self.reset_physics();
     }
 
@@ -1372,6 +2727,7 @@ impl CoreDocument {
         self.preview_physics_configs.remove(&rig_id);
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn upsert_timeline_keyframe(
         &mut self,
         clip_id: ClipId,
@@ -1379,6 +2735,8 @@ impl CoreDocument {
         time: f32,
         value: f32,
         easing: TimelineEasing,
+        out_handle: Option<[f32; 2]>,
+        in_handle: Option<[f32; 2]>,
     ) -> Result<TimelineSnapshot, CoreError> {
         let target = {
             let clip = self
@@ -1404,7 +2762,9 @@ impl CoreDocument {
         if value < min || value > max {
             return Err(CoreError::InvalidClip {
                 clip_id,
-                message: format!("keyframe value ({value}) outside track target range [{min}, {max}]"),
+                message: format!(
+                    "keyframe value ({value}) outside track target range [{min}, {max}]"
+                ),
             });
         }
         let clip = self
@@ -1420,7 +2780,7 @@ impl CoreDocument {
                 clip_id,
                 message: format!("unknown timeline track '{track_id}'"),
             })?;
-        track.upsert_keyframe(clip_id, duration, time, value, easing)?;
+        track.upsert_keyframe(clip_id, duration, time, value, easing, out_handle, in_handle)?;
         self.active_clip_id = Some(clip_id);
         self.timeline_snapshot()
             .ok_or(CoreError::UnknownClip { clip_id })
@@ -1447,6 +2807,124 @@ impl CoreDocument {
         track.delete_keyframe(clip_id, time)?;
         self.timeline_snapshot()
             .ok_or(CoreError::UnknownClip { clip_id })
+    }
+
+    pub fn create_animation_clip(
+        &mut self,
+        name: String,
+        duration: f32,
+        fps: f32,
+        looping: bool,
+    ) -> Result<TimelineSnapshot, CoreError> {
+        let next_id = ClipId(
+            self.animation_clips
+                .keys()
+                .next_back()
+                .map(|id| id.0 + 1)
+                .unwrap_or(1),
+        );
+        let physics_targets: HashSet<ParamId> = self
+            .physics_rigs
+            .values()
+            .map(|r| r.target_param_id)
+            .collect();
+        let mut tracks = Vec::new();
+        for p2d in self.parameters_2d.values() {
+            tracks.push(TimelineTrack {
+                id: format!("p2d_{}_x", p2d.id.0),
+                label: p2d.x_name.clone(),
+                target: TimelineTarget::Param2DX { param_id: p2d.id },
+                keyframes: vec![
+                    TimelineKeyframe::new(0.0, p2d.default_x, TimelineEasing::EaseInOut),
+                    TimelineKeyframe::new(duration, p2d.default_x, TimelineEasing::Linear),
+                ],
+            });
+            tracks.push(TimelineTrack {
+                id: format!("p2d_{}_y", p2d.id.0),
+                label: p2d.y_name.clone(),
+                target: TimelineTarget::Param2DY { param_id: p2d.id },
+                keyframes: vec![
+                    TimelineKeyframe::new(0.0, p2d.default_y, TimelineEasing::EaseInOut),
+                    TimelineKeyframe::new(duration, p2d.default_y, TimelineEasing::Linear),
+                ],
+            });
+        }
+        for param in self.parameters.values() {
+            if physics_targets.contains(&param.id) {
+                continue;
+            }
+            tracks.push(TimelineTrack {
+                id: format!("p1d_{}", param.id.0),
+                label: param.name.clone(),
+                target: TimelineTarget::Param1D { param_id: param.id },
+                keyframes: vec![
+                    TimelineKeyframe::new(0.0, param.default_value, TimelineEasing::EaseInOut),
+                    TimelineKeyframe::new(duration, param.default_value, TimelineEasing::Linear),
+                ],
+            });
+        }
+        let clip = AnimationClip {
+            id: next_id,
+            name: name.trim().to_string(),
+            duration,
+            fps,
+            looping,
+            tracks,
+        };
+        clip.validate()?;
+        self.animation_clips.insert(next_id, clip);
+        self.active_clip_id = Some(next_id);
+        self.timeline_time = 0.0;
+        self.clip_blend = None;
+        self.timeline_snapshot()
+            .ok_or(CoreError::UnknownClip { clip_id: next_id })
+    }
+
+    pub fn update_animation_clip(
+        &mut self,
+        clip_id: ClipId,
+        name: String,
+        duration: f32,
+        fps: f32,
+        looping: bool,
+    ) -> Result<TimelineSnapshot, CoreError> {
+        let mut updated = self
+            .animation_clips
+            .get(&clip_id)
+            .ok_or(CoreError::UnknownClip { clip_id })?
+            .clone();
+        updated.name = name.trim().to_string();
+        updated.duration = duration;
+        updated.fps = fps;
+        updated.looping = looping;
+        updated.validate()?;
+        self.animation_clips.insert(clip_id, updated);
+        if self.active_clip_id == Some(clip_id) && self.timeline_time > duration {
+            self.timeline_time = duration;
+        }
+        self.timeline_snapshot()
+            .ok_or(CoreError::UnknownClip { clip_id })
+    }
+
+    pub fn delete_animation_clip(&mut self, clip_id: ClipId) -> Result<String, CoreError> {
+        let removed = self
+            .animation_clips
+            .remove(&clip_id)
+            .ok_or(CoreError::UnknownClip { clip_id })?;
+        if let Some(blend) = self.clip_blend {
+            if blend.from_clip_id == clip_id {
+                self.clip_blend = None;
+            }
+        }
+        if self.active_clip_id == Some(clip_id) {
+            self.active_clip_id = self.animation_clips.keys().next().copied();
+            self.timeline_time = 0.0;
+            self.clip_blend = None;
+            if self.active_clip_id.is_none() {
+                self.timeline_active = false;
+            }
+        }
+        Ok(removed.name)
     }
 
     pub fn physics_rig_snapshot(&self, rig_id: PhysicsRigId) -> Result<PhysicsRigSnapshot, CoreError> {
@@ -1522,6 +3000,7 @@ impl CoreDocument {
                         .map(|xy| xy[1])
                         .unwrap_or(0.0),
                 };
+                let curve_samples = track.sample_curve_points(clip.duration, min, max);
                 TimelineTrackSnapshot {
                     id: track.id.clone(),
                     label: track.label.clone(),
@@ -1530,9 +3009,34 @@ impl CoreDocument {
                     max,
                     current_value,
                     keyframes: track.keyframes.clone(),
+                    curve_samples,
                 }
             })
             .collect();
+        let clips = self
+            .animation_clips
+            .values()
+            .map(|c| AnimationClipSummary {
+                clip_id: c.id.0,
+                name: c.name.clone(),
+                duration: c.duration,
+                fps: c.fps,
+                looping: c.looping,
+                track_count: c.tracks.len(),
+                is_active: c.id == clip.id,
+            })
+            .collect();
+        let (blend_progress, blending_from_clip_id) = match self.clip_blend {
+            Some(blend) => {
+                let raw = if blend.duration <= 1e-6 {
+                    1.0
+                } else {
+                    (blend.elapsed / blend.duration).clamp(0.0, 1.0)
+                };
+                (raw, Some(blend.from_clip_id.0))
+            }
+            None => (1.0, None),
+        };
         Some(TimelineSnapshot {
             clip_id: clip.id.0,
             name: clip.name.clone(),
@@ -1544,6 +3048,9 @@ impl CoreDocument {
             physics_enabled: self.physics_enabled,
             is_physics_settled: self.is_physics_settled(),
             tracks,
+            clips,
+            blend_progress,
+            blending_from_clip_id,
         })
     }
 
@@ -1860,8 +3367,10 @@ impl CoreDocument {
             .get(&param_id)
             .ok_or(CoreError::UnknownParameter { param_id })?;
         let base = self.base_parameter_1d_value(param_id)?;
+        let with_expr = self.apply_expressions_to_param_1d(param_id, base);
+        let with_tracking = self.apply_tracking_to_param_1d(param_id, with_expr);
         let physics = self.physics_offset_for_param(param_id);
-        Ok((base + physics).clamp(param.min, param.max))
+        Ok((with_tracking + physics).clamp(param.min, param.max))
     }
 
     pub fn parameter_snapshot(&self, param_id: ParamId) -> Result<ParameterSnapshot, CoreError> {
@@ -1959,7 +3468,17 @@ impl CoreDocument {
     }
 
     pub fn effective_parameter_2d_value(&self, param_id: Param2DId) -> Result<[f32; 2], CoreError> {
-        self.base_parameter_2d_value(param_id)
+        let param = self
+            .parameters_2d
+            .get(&param_id)
+            .ok_or(CoreError::UnknownParameter2D { param_id })?;
+        let base = self.base_parameter_2d_value(param_id)?;
+        let with_expr = self.apply_expressions_to_param_2d(param_id, base);
+        let blended = self.apply_tracking_to_param_2d(param_id, with_expr);
+        Ok([
+            blended[0].clamp(param.min_x, param.max_x),
+            blended[1].clamp(param.min_y, param.max_y),
+        ])
     }
 
     pub fn parameter_2d_snapshot(
@@ -1988,16 +3507,22 @@ impl CoreDocument {
             .collect()
     }
 
-    /// Sets a transient live-drag world-space preview for a single sculpted mesh vertex.
+    /// Sets a transient live-drag world-space preview for sculpting a mesh vertex (with optional Soft Brush falloff).
     pub fn set_sculpt_preview_vertex(
         &mut self,
         node_id: NodeId,
         vertex_index: usize,
         world_position: [f32; 2],
+        brush_radius: f32,
     ) -> Result<(), CoreError> {
         if !world_position[0].is_finite() || !world_position[1].is_finite() {
             return Err(CoreError::NonFiniteValue {
                 field: "sculpt_preview.world_position",
+            });
+        }
+        if !brush_radius.is_finite() || brush_radius < 0.0 {
+            return Err(CoreError::NonFiniteValue {
+                field: "sculpt_preview.brush_radius",
             });
         }
         let node = self
@@ -2017,7 +3542,7 @@ impl CoreDocument {
                 vertex_count: mesh.positions.len(),
             });
         }
-        self.sculpt_preview = Some((node_id, vertex_index, world_position));
+        self.sculpt_preview = Some((node_id, vertex_index, world_position, brush_radius));
         Ok(())
     }
 
@@ -2064,10 +3589,16 @@ impl CoreDocument {
         node_id: NodeId,
         param_id: Option<ParamId>,
         edits: &[VertexSculptEdit],
+        brush_radius: f32,
     ) -> Result<usize, CoreError> {
         if edits.is_empty() {
             return Err(CoreError::InvalidFormat {
                 message: "sculpt_mesh_vertices requires at least one vertex edit".to_string(),
+            });
+        }
+        if !brush_radius.is_finite() || brush_radius < 0.0 {
+            return Err(CoreError::NonFiniteValue {
+                field: "sculpt.brush_radius",
             });
         }
         let node = self
@@ -2114,6 +3645,49 @@ impl CoreDocument {
             param2d.accumulate_mesh_deltas_for_node(node_id, ex, ey, &mut deltas_2d)?;
         }
 
+        // Pre-preview evaluated world positions so soft brush commit matches live preview 100%.
+        let mut all_deltas = deltas_2d.clone();
+        for param in self.parameters.values().filter(|p| p.node_id == node_id) {
+            let eff = self.effective_parameter_value(param.id)?;
+            let (_, d) = param.evaluate_deltas(eff)?;
+            for (acc, dv) in all_deltas.iter_mut().zip(d.iter()) {
+                acc[0] += dv[0];
+                acc[1] += dv[1];
+            }
+        }
+        let before_world: Vec<[f32; 2]> = mesh
+            .positions
+            .iter()
+            .zip(all_deltas.iter())
+            .map(|(p, d)| transform_point_2d(world, [p[0] + d[0], p[1] + d[1]]))
+            .collect();
+
+        let mut target_world = before_world.clone();
+        let mut touched = vec![false; vert_count];
+        for edit in edits {
+            if brush_radius <= 1e-6 {
+                target_world[edit.vertex_index] = edit.world_position;
+                touched[edit.vertex_index] = true;
+            } else {
+                let anchor_world = before_world[edit.vertex_index];
+                let delta_world = [
+                    edit.world_position[0] - anchor_world[0],
+                    edit.world_position[1] - anchor_world[1],
+                ];
+                for i in 0..vert_count {
+                    let d = (before_world[i][0] - anchor_world[0])
+                        .hypot(before_world[i][1] - anchor_world[1]);
+                    let w = soft_brush_weight(d, brush_radius);
+                    if w > 0.0 {
+                        target_world[i][0] += delta_world[0] * w;
+                        target_world[i][1] += delta_world[1] * w;
+                        touched[i] = true;
+                    }
+                }
+            }
+        }
+        let touched_count = touched.iter().filter(|&&t| t).count();
+
         if let Some(target_pid) = param_id {
             let target_param = self
                 .parameters
@@ -2147,14 +3721,16 @@ impl CoreDocument {
                 }
             }
 
-            for edit in edits {
-                let local_target = transform_point_2d(world_inv, edit.world_position);
-                let rest = mesh.positions[edit.vertex_index];
-                let other = other_deltas[edit.vertex_index];
-                next_deltas[edit.vertex_index] = [
-                    local_target[0] - rest[0] - other[0],
-                    local_target[1] - rest[1] - other[1],
-                ];
+            for i in 0..vert_count {
+                if touched[i] {
+                    let local_target = transform_point_2d(world_inv, target_world[i]);
+                    let rest = mesh.positions[i];
+                    let other = other_deltas[i];
+                    next_deltas[i] = [
+                        local_target[0] - rest[0] - other[0],
+                        local_target[1] - rest[1] - other[1],
+                    ];
+                }
             }
 
             let param_mut = self
@@ -2166,21 +3742,13 @@ impl CoreDocument {
             param_mut.upsert_keyform(clamped_val, next_deltas)?;
         } else {
             // Sculpt rest mesh positions directly while respecting all active 1D + 2D deltas
-            let mut total_deltas = deltas_2d;
-            for param in self.parameters.values().filter(|p| p.node_id == node_id) {
-                let eff = self.effective_parameter_value(param.id)?;
-                let (_, d) = param.evaluate_deltas(eff)?;
-                for (acc, dv) in total_deltas.iter_mut().zip(d.iter()) {
-                    acc[0] += dv[0];
-                    acc[1] += dv[1];
-                }
-            }
-
             let mut next_positions = mesh.positions.clone();
-            for edit in edits {
-                let local_target = transform_point_2d(world_inv, edit.world_position);
-                let d = total_deltas[edit.vertex_index];
-                next_positions[edit.vertex_index] = [local_target[0] - d[0], local_target[1] - d[1]];
+            for i in 0..vert_count {
+                if touched[i] {
+                    let local_target = transform_point_2d(world_inv, target_world[i]);
+                    let d = all_deltas[i];
+                    next_positions[i] = [local_target[0] - d[0], local_target[1] - d[1]];
+                }
             }
             let validated_mesh = MeshRestData::new(
                 mesh.id,
@@ -2192,7 +3760,7 @@ impl CoreDocument {
         }
 
         self.sculpt_preview = None;
-        Ok(edits.len())
+        Ok(touched_count)
     }
 
     pub fn texture(&self, id: TextureId) -> Option<&TextureAsset> {
@@ -2298,11 +3866,12 @@ impl CoreDocument {
                 .nodes
                 .get(&id)
                 .ok_or(CoreError::UnknownNode { node_id: id })?;
-            let node_opacity = self
+            let base_node_opacity = self
                 .preview_node_opacities
                 .get(&id)
                 .copied()
                 .unwrap_or(node.opacity);
+            let node_opacity = self.apply_expressions_to_node_opacity(id, base_node_opacity);
             opacity *= node_opacity;
             current = node.parent_id;
         }
@@ -2353,18 +3922,32 @@ impl CoreDocument {
         let mut evaluated_points: Vec<[f32; 2]> = Vec::with_capacity(local_positions.len());
         let mut flat_uvs: Vec<f32> = Vec::with_capacity(mesh.uvs.len() * 2);
 
-        for (v_idx, (pos, uv)) in local_positions.iter().zip(mesh.uvs.iter()).enumerate() {
-            let p = match self.sculpt_preview {
-                Some((preview_nid, preview_idx, world_override))
-                    if preview_nid == node.id && preview_idx == v_idx =>
-                {
-                    world_override
-                }
-                _ => transform_point_2d(world, *pos),
-            };
-            evaluated_points.push(p);
+        for (pos, uv) in local_positions.iter().zip(mesh.uvs.iter()) {
+            evaluated_points.push(transform_point_2d(world, *pos));
             flat_uvs.push(uv[0]);
             flat_uvs.push(uv[1]);
+        }
+
+        if let Some((preview_nid, preview_idx, world_override, brush_radius)) = self.sculpt_preview {
+            if preview_nid == node.id && preview_idx < evaluated_points.len() {
+                if brush_radius <= 1e-6 {
+                    evaluated_points[preview_idx] = world_override;
+                } else {
+                    let anchor_world = evaluated_points[preview_idx];
+                    let delta_world = [
+                        world_override[0] - anchor_world[0],
+                        world_override[1] - anchor_world[1],
+                    ];
+                    for pt in &mut evaluated_points {
+                        let d = (pt[0] - anchor_world[0]).hypot(pt[1] - anchor_world[1]);
+                        let w = soft_brush_weight(d, brush_radius);
+                        if w > 0.0 {
+                            pt[0] += delta_world[0] * w;
+                            pt[1] += delta_world[1] * w;
+                        }
+                    }
+                }
+            }
         }
 
         // Apply enabled hierarchical Warp Deformer cages targeting this node in deterministic ID order.
@@ -2377,7 +3960,8 @@ impl CoreDocument {
                 continue;
             }
             let parent_inv = parent_world.inverse();
-            let ctrl_pts = self.evaluated_warp_control_points_local(deformer, parent_inv);
+            let ctrl_pts =
+                self.evaluated_warp_control_points_local(deformer, parent_world, parent_inv);
             for pt in &mut evaluated_points {
                 let local_p = transform_point_2d(parent_inv, *pt);
                 let warped_local = deformer.warp_point(local_p, &ctrl_pts);
@@ -2543,6 +4127,8 @@ impl CoreDocument {
             physics_rigs: self.physics_rigs.clone(),
             animation_clips: self.animation_clips.clone(),
             warp_deformers: self.warp_deformers.clone(),
+            expressions: self.expressions.clone(),
+            tracking_bindings: self.tracking_bindings.clone(),
         }
     }
 
@@ -2555,6 +4141,18 @@ impl CoreDocument {
         self.physics_rigs = snapshot.physics_rigs.clone();
         self.animation_clips = snapshot.animation_clips.clone();
         self.warp_deformers = snapshot.warp_deformers.clone();
+        self.expressions = snapshot.expressions.clone();
+        self.expression_states
+            .retain(|id, _| self.expressions.contains_key(id));
+        for &id in self.expressions.keys() {
+            self.expression_states.entry(id).or_default();
+        }
+        self.tracking_bindings = snapshot.tracking_bindings.clone();
+        self.tracking_states
+            .retain(|id, _| self.tracking_bindings.contains_key(id));
+        for &id in self.tracking_bindings.keys() {
+            self.tracking_states.entry(id).or_default();
+        }
         if let Some(cid) = self.active_clip_id {
             if !self.animation_clips.contains_key(&cid) {
                 self.active_clip_id = self.animation_clips.keys().next().copied();
@@ -2562,6 +4160,7 @@ impl CoreDocument {
         } else {
             self.active_clip_id = self.animation_clips.keys().next().copied();
         }
+        self.clip_blend = None;
         self.preview_parameters.clear();
         self.preview_parameters_2d.clear();
         self.preview_node_opacities.clear();
@@ -2592,7 +4191,9 @@ impl CoreDocument {
             | CoreError::UnknownParameter2D { .. }
             | CoreError::UnknownPhysicsRig { .. }
             | CoreError::UnknownClip { .. }
-            | CoreError::UnknownWarpDeformer { .. } => CommandErrorCode::UnknownTarget,
+            | CoreError::UnknownWarpDeformer { .. }
+            | CoreError::UnknownExpression { .. }
+            | CoreError::UnknownTrackingBinding { .. } => CommandErrorCode::UnknownTarget,
             _ => CommandErrorCode::ValidationError,
         };
         CommandRejection::new(code, err.to_string())
@@ -2966,6 +4567,7 @@ impl CoreDocument {
                         node_id,
                         param_id,
                         edits,
+                        brush_radius,
                     } => {
                         let node_name = self
                             .nodes
@@ -2976,10 +4578,16 @@ impl CoreDocument {
                             .and_then(|pid| self.parameters.get(&pid).map(|p| p.name.clone()))
                             .map(|pname| format!("keyform ({pname})"))
                             .unwrap_or_else(|| "rest mesh".to_string());
-                        self.sculpt_mesh_vertices(node_id, param_id, &edits)
+                        self.sculpt_mesh_vertices(node_id, param_id, &edits, brush_radius)
                             .map(|count| {
                                 self.document_revision = self.document_revision.saturating_add(1);
-                                format!("Sculpt {count}v on {node_name} {target_desc}")
+                                if brush_radius > 1e-6 {
+                                    format!(
+                                        "Soft-sculpt {count}v (R={brush_radius:.2}) on {node_name} {target_desc}"
+                                    )
+                                } else {
+                                    format!("Sculpt {count}v on {node_name} {target_desc}")
+                                }
                             })
                     }
                     CommandPayload::SetPhysicsRigConfig {
@@ -3019,8 +4627,18 @@ impl CoreDocument {
                         time,
                         value,
                         easing,
+                        out_handle,
+                        in_handle,
                     } => self
-                        .upsert_timeline_keyframe(clip_id, &track_id, time, value, easing)
+                        .upsert_timeline_keyframe(
+                            clip_id,
+                            &track_id,
+                            time,
+                            value,
+                            easing,
+                            out_handle,
+                            in_handle,
+                        )
                         .map(|_| {
                             self.document_revision = self.document_revision.saturating_add(1);
                             format!("Keyframe {track_id} @ {time:.2}s = {value:.2}")
@@ -3035,6 +4653,40 @@ impl CoreDocument {
                             self.document_revision = self.document_revision.saturating_add(1);
                             format!("Delete keyframe {track_id} @ {time:.2}s")
                         }),
+                    CommandPayload::CreateAnimationClip {
+                        name,
+                        duration,
+                        fps,
+                        looping,
+                    } => self
+                        .create_animation_clip(name, duration, fps, looping)
+                        .map(|snap| {
+                            self.document_revision = self.document_revision.saturating_add(1);
+                            format!("Create clip '{}' ({:.1}s)", snap.name, snap.duration)
+                        }),
+                    CommandPayload::UpdateAnimationClip {
+                        clip_id,
+                        name,
+                        duration,
+                        fps,
+                        looping,
+                    } => self
+                        .update_animation_clip(clip_id, name, duration, fps, looping)
+                        .map(|snap| {
+                            self.document_revision = self.document_revision.saturating_add(1);
+                            format!(
+                                "Update clip '{}' ({:.1}s, {})",
+                                snap.name,
+                                snap.duration,
+                                if snap.looping { "loop" } else { "once" }
+                            )
+                        }),
+                    CommandPayload::DeleteAnimationClip { clip_id } => {
+                        self.delete_animation_clip(clip_id).map(|removed_name| {
+                            self.document_revision = self.document_revision.saturating_add(1);
+                            format!("Delete clip '{removed_name}'")
+                        })
+                    }
                     CommandPayload::SetNodeBlendMode {
                         node_id,
                         blend_mode,
@@ -3100,16 +4752,46 @@ impl CoreDocument {
                                 snap.target_node_ids.len()
                             )
                         }),
-                    CommandPayload::SetWarpDeformerHandles { deformer_id, edits } => {
+                    CommandPayload::SetWarpDeformerHandles {
+                        deformer_id,
+                        edits,
+                        binding_target,
+                        brush_radius,
+                    } => {
                         let name = self
                             .warp_deformers
                             .get(&deformer_id)
                             .map(|w| w.name.clone())
                             .unwrap_or_else(|| format!("Warp#{}", deformer_id.0));
                         let edit_count = edits.len();
-                        self.set_warp_deformer_handles(deformer_id, &edits).map(|_| {
+                        let scope_label = match binding_target {
+                            None => "base pose".to_string(),
+                            Some(WarpBindingTarget::Param1D { param_id }) => self
+                                .parameters
+                                .get(&param_id)
+                                .map(|p| format!("{} keyform", p.name))
+                                .unwrap_or_else(|| format!("param#{}", param_id.0)),
+                            Some(WarpBindingTarget::Param2D { param_id }) => self
+                                .parameters_2d
+                                .get(&param_id)
+                                .map(|p| format!("{} keyform", p.name))
+                                .unwrap_or_else(|| format!("param2d#{}", param_id.0)),
+                        };
+                        self.set_warp_deformer_handles(
+                            deformer_id,
+                            &edits,
+                            binding_target,
+                            brush_radius,
+                        )
+                        .map(|_| {
                             self.document_revision = self.document_revision.saturating_add(1);
-                            format!("Warp {edit_count} handle(s) on {name}")
+                            if brush_radius > 1e-6 {
+                                format!(
+                                    "Soft-warp {edit_count} handle(s) (R={brush_radius:.2}) on {name} ({scope_label})"
+                                )
+                            } else {
+                                format!("Warp {edit_count} handle(s) on {name} ({scope_label})")
+                            }
                         })
                     }
                     CommandPayload::SetWarpDeformerConfig {
@@ -3132,21 +4814,208 @@ impl CoreDocument {
                                 )
                             })
                     }
-                    CommandPayload::ResetWarpDeformer { deformer_id } => {
+                    CommandPayload::BindWarpDeformerParameter { deformer_id, target } => {
                         let name = self
                             .warp_deformers
                             .get(&deformer_id)
                             .map(|w| w.name.clone())
                             .unwrap_or_else(|| format!("Warp#{}", deformer_id.0));
-                        self.reset_warp_deformer(deformer_id).map(|_| {
-                            self.document_revision = self.document_revision.saturating_add(1);
-                            format!("Reset warp cage {name}")
-                        })
+                        let target_name = match target {
+                            WarpBindingTarget::Param1D { param_id } => self
+                                .parameters
+                                .get(&param_id)
+                                .map(|p| p.name.clone())
+                                .unwrap_or_else(|| format!("Param#{}", param_id.0)),
+                            WarpBindingTarget::Param2D { param_id } => self
+                                .parameters_2d
+                                .get(&param_id)
+                                .map(|p| p.name.clone())
+                                .unwrap_or_else(|| format!("Param2D#{}", param_id.0)),
+                        };
+                        self.bind_warp_deformer_parameter(deformer_id, target)
+                            .map(|_| {
+                                self.document_revision = self.document_revision.saturating_add(1);
+                                format!("Bind {name} to {target_name}")
+                            })
+                    }
+                    CommandPayload::UnbindWarpDeformerParameter { deformer_id, target } => {
+                        let name = self
+                            .warp_deformers
+                            .get(&deformer_id)
+                            .map(|w| w.name.clone())
+                            .unwrap_or_else(|| format!("Warp#{}", deformer_id.0));
+                        let target_name = match target {
+                            WarpBindingTarget::Param1D { param_id } => self
+                                .parameters
+                                .get(&param_id)
+                                .map(|p| p.name.clone())
+                                .unwrap_or_else(|| format!("Param#{}", param_id.0)),
+                            WarpBindingTarget::Param2D { param_id } => self
+                                .parameters_2d
+                                .get(&param_id)
+                                .map(|p| p.name.clone())
+                                .unwrap_or_else(|| format!("Param2D#{}", param_id.0)),
+                        };
+                        self.unbind_warp_deformer_parameter(deformer_id, target)
+                            .map(|_| {
+                                self.document_revision = self.document_revision.saturating_add(1);
+                                format!("Unbind {name} from {target_name}")
+                            })
+                    }
+                    CommandPayload::ResetWarpDeformer {
+                        deformer_id,
+                        binding_target,
+                    } => {
+                        let name = self
+                            .warp_deformers
+                            .get(&deformer_id)
+                            .map(|w| w.name.clone())
+                            .unwrap_or_else(|| format!("Warp#{}", deformer_id.0));
+                        self.reset_warp_deformer(deformer_id, binding_target)
+                            .map(|_| {
+                                self.document_revision = self.document_revision.saturating_add(1);
+                                format!("Reset warp cage {name}")
+                            })
+                    }
+                    CommandPayload::SynthesizeWarp2DCorners {
+                        deformer_id,
+                        param_id,
+                    } => {
+                        let name = self
+                            .warp_deformers
+                            .get(&deformer_id)
+                            .map(|w| w.name.clone())
+                            .unwrap_or_else(|| format!("Warp#{}", deformer_id.0));
+                        let param_name = self
+                            .parameters_2d
+                            .get(&param_id)
+                            .map(|p| p.name.clone())
+                            .unwrap_or_else(|| format!("Param2D#{}", param_id.0));
+                        self.synthesize_warp_2d_corners(deformer_id, param_id)
+                            .map(|(_, count)| {
+                                self.document_revision = self.document_revision.saturating_add(1);
+                                format!(
+                                    "Synthesize {count} corner keyform(s) on {name} ({param_name})"
+                                )
+                            })
+                    }
+                    CommandPayload::MirrorWarpKeyform {
+                        deformer_id,
+                        binding_target,
+                        axis,
+                    } => {
+                        let name = self
+                            .warp_deformers
+                            .get(&deformer_id)
+                            .map(|w| w.name.clone())
+                            .unwrap_or_else(|| format!("Warp#{}", deformer_id.0));
+                        let axis_label = match axis {
+                            WarpMirrorAxis::Horizontal => "H",
+                            WarpMirrorAxis::Vertical => "V",
+                        };
+                        self.mirror_warp_keyform(deformer_id, binding_target, axis)
+                            .map(|(_, detail)| {
+                                self.document_revision = self.document_revision.saturating_add(1);
+                                format!("Mirror ({axis_label}) {name}: {detail}")
+                            })
                     }
                     CommandPayload::DeleteWarpDeformer { deformer_id } => {
                         self.delete_warp_deformer(deformer_id).map(|name| {
                             self.document_revision = self.document_revision.saturating_add(1);
                             format!("Delete warp cage {name}")
+                        })
+                    }
+                    CommandPayload::CreateExpression {
+                        name,
+                        fade_in_sec,
+                        fade_out_sec,
+                        param_1d_entries,
+                        param_2d_entries,
+                        node_opacity_entries,
+                    } => self
+                        .create_expression(
+                            name,
+                            fade_in_sec,
+                            fade_out_sec,
+                            param_1d_entries,
+                            param_2d_entries,
+                            node_opacity_entries,
+                        )
+                        .map(|snap| {
+                            self.document_revision = self.document_revision.saturating_add(1);
+                            format!("Create expression '{}'", snap.name)
+                        }),
+                    CommandPayload::UpdateExpression {
+                        expression_id,
+                        name,
+                        fade_in_sec,
+                        fade_out_sec,
+                        param_1d_entries,
+                        param_2d_entries,
+                        node_opacity_entries,
+                    } => self
+                        .update_expression(
+                            expression_id,
+                            name,
+                            fade_in_sec,
+                            fade_out_sec,
+                            param_1d_entries,
+                            param_2d_entries,
+                            node_opacity_entries,
+                        )
+                        .map(|snap| {
+                            self.document_revision = self.document_revision.saturating_add(1);
+                            format!("Update expression '{}'", snap.name)
+                        }),
+                    CommandPayload::DeleteExpression { expression_id } => {
+                        self.delete_expression(expression_id).map(|name| {
+                            self.document_revision = self.document_revision.saturating_add(1);
+                            format!("Delete expression '{name}'")
+                        })
+                    }
+                    CommandPayload::UpsertTrackingBinding {
+                        binding_id,
+                        name,
+                        enabled,
+                        channel,
+                        target,
+                        input_min,
+                        input_max,
+                        output_min,
+                        output_max,
+                        attack_sec,
+                        release_sec,
+                        curve,
+                        blend_mode,
+                    } => self
+                        .upsert_tracking_binding(
+                            binding_id,
+                            name,
+                            enabled,
+                            channel,
+                            target,
+                            input_min,
+                            input_max,
+                            output_min,
+                            output_max,
+                            attack_sec,
+                            release_sec,
+                            curve,
+                            blend_mode,
+                        )
+                        .map(|snap| {
+                            self.document_revision = self.document_revision.saturating_add(1);
+                            let verb = if binding_id.is_some() {
+                                "Update"
+                            } else {
+                                "Create"
+                            };
+                            format!("{verb} tracking binding '{}'", snap.name)
+                        }),
+                    CommandPayload::DeleteTrackingBinding { binding_id } => {
+                        self.delete_tracking_binding(binding_id).map(|name| {
+                            self.document_revision = self.document_revision.saturating_add(1);
+                            format!("Delete tracking binding '{name}'")
                         })
                     }
                     CommandPayload::Undo | CommandPayload::Redo => unreachable!(),
@@ -3164,6 +5033,12 @@ impl CoreDocument {
                         self.physics_rigs = before.physics_rigs;
                         self.animation_clips = before.animation_clips;
                         self.warp_deformers = before.warp_deformers;
+                        self.expressions = before.expressions;
+                        self.expression_states
+                            .retain(|id, _| self.expressions.contains_key(id));
+                        self.tracking_bindings = before.tracking_bindings;
+                        self.tracking_states
+                            .retain(|id, _| self.tracking_bindings.contains_key(id));
                         self.preview_parameters = before_previews;
                         self.preview_parameters_2d = before_previews_2d;
                         self.sculpt_preview = before_sculpt;

@@ -5,15 +5,31 @@ import Link from 'next/link';
 import {
   ArrowLeft,
   Eye,
+  Film,
   FolderOpen,
+  Mic,
+  MicOff,
   Pause,
   Play,
   RotateCcw,
+  Sparkles,
   Wind,
 } from 'lucide-react';
-import { HayatEngine, type FixtureName } from '@hayat2d/sdk';
+import {
+  HayatEngine,
+  type AnimationClipSummary,
+  type ExpressionSnapshot,
+  type FixtureName,
+  type TrackingBindingSnapshot,
+} from '@hayat2d/sdk';
 import { BabylonDrawListRenderer, type ViewportBackdrop } from '@hayat2d/renderer-babylon';
 import { loadStudioRuntimeHandoff } from '../lib/exportPipeline';
+import {
+  startMicrophoneAnalyser,
+  synthesizeSpeechTestFrame,
+  type LiveInputMode,
+  type MicrophoneAnalyserHandle,
+} from '../lib/liveTrackingAudio';
 
 declare global {
   interface Window {
@@ -25,6 +41,13 @@ declare global {
       isCursorTracking: () => boolean;
       getHeadAngleXY: () => [number, number] | null;
       getHairPhysicsOutput: () => number;
+      getMouthOpen: () => number;
+      getTrackingBindings: () => TrackingBindingSnapshot[];
+      getExpressions: () => ExpressionSnapshot[];
+      triggerExpression: (expressionId: number | null) => void;
+      getClips: () => AnimationClipSummary[];
+      setActiveClip: (clipId: number, crossfadeSec?: number) => void;
+      setDemoVoice: (enabled: boolean) => void;
       setCursorTarget: (nx: number, ny: number) => void;
     };
   }
@@ -50,17 +73,32 @@ export function EmbeddablePlayer() {
   const [projectId, setProjectId] = useState<string>('loading…');
   const [partCount, setPartCount] = useState(0);
   const [hasTimeline, setHasTimeline] = useState(false);
+  const [clips, setClips] = useState<AnimationClipSummary[]>([]);
+  const [activeClipId, setActiveClipId] = useState<number | null>(null);
   const [isPlaying, setIsPlaying] = useState(true);
   const isPlayingRef = useRef(true);
   const [cursorTrack, setCursorTrack] = useState(true);
   const cursorTrackRef = useRef(true);
   const [physicsEnabled, setPhysicsEnabled] = useState(true);
+  const [voiceMode, setVoiceMode] = useState<LiveInputMode>('off');
+  const voiceModeRef = useRef<LiveInputMode>('off');
+  const voiceStartRef = useRef<number>(0);
+  const micHandleRef = useRef<MicrophoneAnalyserHandle | null>(null);
+  const [expressions, setExpressions] = useState<ExpressionSnapshot[]>([]);
   const [backdrop, setBackdrop] = useState<PlayerBackdropChoice>('dark');
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const lastExprUiSyncRef = useRef(0);
 
   const targetGazeRef = useRef<[number, number]>([0, 0]);
   const smoothGazeRef = useRef<[number, number]>([0, 0]);
   const hasPointerTargetRef = useRef(false);
+
+  const stopMic = useCallback(() => {
+    if (micHandleRef.current) {
+      micHandleRef.current.stop();
+      micHandleRef.current = null;
+    }
+  }, []);
 
   const uploadAndApply = useCallback((engine: HayatEngine, renderer: BabylonDrawListRenderer) => {
     const drawList = engine.getDrawList();
@@ -74,7 +112,11 @@ export function EmbeddablePlayer() {
     renderer.applyDrawList(drawList);
     setProjectId(engine.getProjectId());
     setPartCount(drawList.items.length);
-    setHasTimeline(Boolean(engine.getTimeline()));
+    const tl = engine.getTimeline();
+    setHasTimeline(Boolean(tl));
+    setClips(tl?.clips ?? []);
+    setActiveClipId(tl?.clipId ?? null);
+    setExpressions(engine.getExpressions());
   }, []);
 
   const stopLoop = useCallback(() => {
@@ -101,8 +143,20 @@ export function EmbeddablePlayer() {
 
       const playing = isPlayingRef.current && Boolean(engine.getTimeline());
       const tracking = cursorTrackRef.current && hasPointerTargetRef.current;
+      const liveVoice = voiceModeRef.current !== 'off';
 
-      if (tracking && !playing && engine.getParameters2D().length > 0) {
+      if (voiceModeRef.current === 'sim') {
+        const elapsedSec = Math.max(0, (now - voiceStartRef.current) / 1000) + 0.14;
+        engine.pushLiveTrackingFrame(synthesizeSpeechTestFrame(elapsedSec));
+      } else if (voiceModeRef.current === 'mic' && micHandleRef.current) {
+        const metrics = micHandleRef.current.sample();
+        engine.pushLiveTrackingFrame({
+          audio_volume: metrics.volume,
+          audio_vowel_open: metrics.vowelOpen,
+        });
+      }
+
+      if (tracking && !playing && !liveVoice && engine.getParameters2D().length > 0) {
         const alpha = 1 - Math.exp(-12 * dt);
         smoothGazeRef.current[0] += (targetGazeRef.current[0] - smoothGazeRef.current[0]) * alpha;
         smoothGazeRef.current[1] += (targetGazeRef.current[1] - smoothGazeRef.current[1]) * alpha;
@@ -114,11 +168,21 @@ export function EmbeddablePlayer() {
         );
       }
 
-      if (playing || tracking || !engine.isPhysicsSettled()) {
+      if (playing || tracking || liveVoice || !engine.isPhysicsSettled()) {
         engine.stepSimulation(dt, playing);
         renderer.applyDrawList(engine.getDrawList());
-        rafRef.current = requestAnimationFrame(tick);
+        const stillRunning = playing || tracking || liveVoice || !engine.isPhysicsSettled();
+        if (!stillRunning || now - lastExprUiSyncRef.current >= 65) {
+          lastExprUiSyncRef.current = now;
+          setExpressions(engine.getExpressions());
+        }
+        if (stillRunning) {
+          rafRef.current = requestAnimationFrame(tick);
+        } else {
+          lastTimeRef.current = null;
+        }
       } else {
+        setExpressions(engine.getExpressions());
         lastTimeRef.current = null;
       }
     };
@@ -151,6 +215,7 @@ export function EmbeddablePlayer() {
     const autoplayParam = params.get('autoplay');
     const trackParam = params.get('track');
     const backdropParam = params.get('backdrop');
+    const demoVoiceParam = params.get('demo_voice') === '1';
 
     setIsEmbed(embedMode);
     const initialPlay = autoplayParam !== '0';
@@ -160,6 +225,12 @@ export function EmbeddablePlayer() {
     const initialTrack = trackParam !== '0';
     cursorTrackRef.current = initialTrack;
     setCursorTrack(initialTrack);
+
+    if (demoVoiceParam) {
+      voiceStartRef.current = performance.now();
+      voiceModeRef.current = 'sim';
+      setVoiceMode('sim');
+    }
 
     const initialBackdrop: PlayerBackdropChoice =
       backdropParam === 'transparent' || backdropParam === 'light' || backdropParam === 'dark'
@@ -202,6 +273,20 @@ export function EmbeddablePlayer() {
           loaded.dispose();
           return;
         }
+        const clipParam = params.get('clip');
+        if (clipParam) {
+          const parsedClipId = Number.parseInt(clipParam, 10);
+          const availableClips = loaded.getTimeline()?.clips ?? [];
+          if (
+            Number.isFinite(parsedClipId) &&
+            availableClips.some((c) => c.clipId === parsedClipId)
+          ) {
+            loaded.setActiveClip(parsedClipId, 0);
+          }
+        }
+        if (demoVoiceParam) {
+          loaded.pushLiveTrackingFrame(synthesizeSpeechTestFrame(0.14));
+        }
         mountEngine(loaded);
       } catch (err) {
         if (!cancelled) {
@@ -213,6 +298,8 @@ export function EmbeddablePlayer() {
 
     return () => {
       cancelled = true;
+      voiceModeRef.current = 'off';
+      stopMic();
       stopLoop();
       resizeObserver.disconnect();
       if (engineRef.current && !engineRef.current.isDisposed()) {
@@ -242,6 +329,55 @@ export function EmbeddablePlayer() {
         return p2d ? [p2d.effectiveX, p2d.effectiveY] : null;
       },
       getHairPhysicsOutput: () => engineRef.current?.getPhysicsRigs()[0]?.currentOutput ?? 0,
+      getMouthOpen: () => {
+        const params = engineRef.current?.getParameters() ?? [];
+        const mouth = params.find((p) => p.name.toLowerCase().includes('mouth'));
+        return mouth ? mouth.effectiveValue : 0;
+      },
+      getTrackingBindings: () => engineRef.current?.getTrackingBindings() ?? [],
+      getExpressions: () => engineRef.current?.getExpressions() ?? [],
+      triggerExpression: (expressionId: number | null) => {
+        const engine = engineRef.current;
+        if (!engine || engine.isDisposed()) return;
+        if (expressionId === null) {
+          engine.clearExpressions(false);
+        } else {
+          engine.triggerExpression(expressionId, true, false);
+        }
+        setExpressions(engine.getExpressions());
+        startLoop();
+      },
+      getClips: () => engineRef.current?.getTimeline()?.clips ?? [],
+      setActiveClip: (clipId: number, crossfadeSec = 0.25) => {
+        const engine = engineRef.current;
+        if (!engine || engine.isDisposed()) return;
+        const tl = engine.setActiveClip(clipId, crossfadeSec);
+        setClips(tl?.clips ?? []);
+        setActiveClipId(tl?.clipId ?? clipId);
+        hasPointerTargetRef.current = false;
+        isPlayingRef.current = true;
+        setIsPlaying(true);
+        startLoop();
+      },
+      setDemoVoice: (enabled: boolean) => {
+        const engine = engineRef.current;
+        stopMic();
+        if (enabled) {
+          voiceStartRef.current = performance.now();
+          voiceModeRef.current = 'sim';
+          setVoiceMode('sim');
+          if (engine && !engine.isDisposed()) {
+            engine.pushLiveTrackingFrame(synthesizeSpeechTestFrame(0.14));
+          }
+        } else {
+          voiceModeRef.current = 'off';
+          setVoiceMode('off');
+          if (engine && !engine.isDisposed()) {
+            engine.setLiveTrackingEnabled(false);
+          }
+        }
+        startLoop();
+      },
       setCursorTarget: (nx: number, ny: number) => {
         const clampedX = Math.max(-1, Math.min(1, nx));
         const clampedY = Math.max(-1, Math.min(1, ny));
@@ -269,7 +405,7 @@ export function EmbeddablePlayer() {
     return () => {
       delete window.__HAYAT_PLAYER__;
     };
-  }, [startLoop]);
+  }, [startLoop, stopMic]);
 
   const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
     if (!cursorTrackRef.current) return;
@@ -304,18 +440,87 @@ export function EmbeddablePlayer() {
     }
   };
 
+  const handleSelectClip = (clipId: number) => {
+    const engine = engineRef.current;
+    if (!engine || engine.isDisposed()) return;
+    const tl = engine.setActiveClip(clipId, 0.25);
+    setClips(tl?.clips ?? []);
+    setActiveClipId(tl?.clipId ?? clipId);
+    hasPointerTargetRef.current = false;
+    isPlayingRef.current = true;
+    setIsPlaying(true);
+    startLoop();
+  };
+
+  const handleTriggerExpression = (expressionId: number | null) => {
+    const engine = engineRef.current;
+    if (!engine || engine.isDisposed()) return;
+    if (expressionId === null) {
+      engine.clearExpressions(false);
+    } else {
+      const current = engine.getExpressions().find((e) => e.expressionId === expressionId);
+      if (current && current.targetWeight > 0.5) {
+        engine.setExpressionWeight(expressionId, 0, false);
+      } else {
+        engine.triggerExpression(expressionId, true, false);
+      }
+    }
+    setExpressions(engine.getExpressions());
+    startLoop();
+  };
+
   const handleResetPose = () => {
     const engine = engineRef.current;
     if (!engine || engine.isDisposed()) return;
     hasPointerTargetRef.current = false;
     targetGazeRef.current = [0, 0];
     smoothGazeRef.current = [0, 0];
+    voiceModeRef.current = 'off';
+    setVoiceMode('off');
+    stopMic();
     engine.clearTimelinePlayback();
+    engine.clearExpressions(true);
+    engine.clearLiveTracking();
     for (const p2d of engine.getParameters2D()) {
       engine.discardParameter2DPreview(p2d.paramId);
     }
     engine.resetPhysics();
+    setExpressions(engine.getExpressions());
     rendererRef.current?.applyDrawList(engine.getDrawList());
+  };
+
+  const handleToggleVoice = async () => {
+    const engine = engineRef.current;
+    if (!engine || engine.isDisposed()) return;
+    setErrorMsg(null);
+    if (voiceModeRef.current !== 'off') {
+      stopMic();
+      voiceModeRef.current = 'off';
+      setVoiceMode('off');
+      engine.setLiveTrackingEnabled(false);
+      startLoop();
+      return;
+    }
+    try {
+      const handle = await startMicrophoneAnalyser();
+      micHandleRef.current = handle;
+      voiceStartRef.current = performance.now();
+      voiceModeRef.current = 'mic';
+      setVoiceMode('mic');
+      const initial = handle.sample();
+      engine.pushLiveTrackingFrame({
+        audio_volume: initial.volume,
+        audio_vowel_open: initial.vowelOpen,
+      });
+      startLoop();
+    } catch (err) {
+      stopMic();
+      voiceModeRef.current = 'off';
+      setVoiceMode('off');
+      setErrorMsg(
+        err instanceof Error ? err.message : 'Microphone permission denied or unavailable.'
+      );
+    }
   };
 
   const handleTogglePhysics = () => {
@@ -447,9 +652,63 @@ export function EmbeddablePlayer() {
           </div>
         )}
 
+        {/* Compact floating Expression Preset Bar (positioned cleanly above control bar) */}
+        {expressions.length > 0 && (
+          <div
+            data-testid="player-expression-bar"
+            className="absolute bottom-16 left-1/2 flex max-w-[92vw] -translate-x-1/2 items-center gap-1 overflow-x-auto whitespace-nowrap rounded-md border px-2 py-1 shadow-lg backdrop-blur-md"
+            style={{
+              backgroundColor: 'rgba(13, 19, 33, 0.86)',
+              borderColor: 'rgba(148, 163, 184, 0.25)',
+              color: '#E8EEF8',
+            }}
+          >
+            <Sparkles className="mr-0.5 h-3.5 w-3.5 shrink-0 text-[#FF6B78]" aria-hidden="true" />
+            <button
+              type="button"
+              data-testid="player-expr-neutral"
+              onClick={() => handleTriggerExpression(null)}
+              aria-pressed={expressions.every((e) => e.targetWeight < 0.5)}
+              className="h-6 shrink-0 rounded px-2 text-[11px] font-medium transition-colors"
+              style={{
+                backgroundColor: expressions.every((e) => e.targetWeight < 0.5)
+                  ? 'rgba(255, 255, 255, 0.16)'
+                  : 'transparent',
+                color: expressions.every((e) => e.targetWeight < 0.5) ? '#FFFFFF' : '#94A3B8',
+              }}
+            >
+              Neutral
+            </button>
+            {expressions.map((expr) => {
+              const isActive = expr.targetWeight > 0.5;
+              const pct = Math.round(expr.currentWeight * 100);
+              return (
+                <button
+                  key={expr.expressionId}
+                  type="button"
+                  data-testid={`player-expr-${expr.expressionId}`}
+                  aria-pressed={isActive}
+                  onClick={() => handleTriggerExpression(expr.expressionId)}
+                  className="inline-flex h-6 shrink-0 items-center gap-1 rounded px-2 text-[11px] font-semibold transition-colors"
+                  style={{
+                    backgroundColor: isActive ? '#FF6B78' : 'rgba(255, 255, 255, 0.06)',
+                    color: isActive ? '#FFFFFF' : '#CBD5E1',
+                  }}
+                >
+                  <span>{expr.name}</span>
+                  {pct > 0 && pct < 100 && (
+                    <span className="tabular-nums font-mono text-[10px] opacity-85">{pct}%</span>
+                  )}
+                </button>
+              );
+            })}
+          </div>
+        )}
+
         {/* Compact floating player control bar */}
         <div
-          className="absolute bottom-3 left-1/2 flex -translate-x-1/2 items-center gap-1.5 rounded-md border px-2 py-1.5 shadow-lg backdrop-blur-md"
+          data-testid="player-control-bar"
+          className="absolute bottom-3 left-1/2 flex max-w-[96vw] -translate-x-1/2 items-center gap-1.5 overflow-x-auto whitespace-nowrap rounded-md border px-2 py-1.5 shadow-lg backdrop-blur-md"
           style={{
             backgroundColor: 'rgba(13, 19, 33, 0.86)',
             borderColor: 'rgba(148, 163, 184, 0.25)',
@@ -462,7 +721,7 @@ export function EmbeddablePlayer() {
               onClick={handleTogglePlay}
               data-testid="player-play-btn"
               aria-pressed={isPlaying}
-              className="inline-flex h-7 items-center gap-1 rounded px-2 text-xs font-semibold transition-colors"
+              className="inline-flex h-7 shrink-0 items-center gap-1 rounded px-2 text-xs font-semibold transition-colors"
               style={{
                 backgroundColor: isPlaying ? '#FF6B78' : 'rgba(255,255,255,0.08)',
                 color: '#FFFFFF',
@@ -480,6 +739,38 @@ export function EmbeddablePlayer() {
                 </>
               )}
             </button>
+          )}
+
+          {clips.length > 1 && (
+            <div
+              className="inline-flex h-7 shrink-0 items-center gap-1 rounded border px-1.5"
+              style={{
+                backgroundColor: 'rgba(255, 255, 255, 0.06)',
+                borderColor: 'rgba(148, 163, 184, 0.25)',
+              }}
+            >
+              <Film className="h-3.5 w-3.5 shrink-0 text-[#FF6B78]" aria-hidden="true" />
+              <select
+                data-testid="player-clip-select"
+                aria-label="Select animation clip"
+                value={activeClipId ?? clips[0]?.clipId ?? ''}
+                onChange={(e) => {
+                  const id = Number.parseInt(e.target.value, 10);
+                  if (Number.isFinite(id)) handleSelectClip(id);
+                }}
+                className="max-w-[160px] truncate bg-transparent text-xs font-medium text-[#E8EEF8] outline-none"
+              >
+                {clips.map((clip) => (
+                  <option
+                    key={clip.clipId}
+                    value={clip.clipId}
+                    style={{ backgroundColor: '#0D1321', color: '#E8EEF8' }}
+                  >
+                    {clip.name}
+                  </option>
+                ))}
+              </select>
+            </div>
           )}
 
           <button
@@ -514,6 +805,25 @@ export function EmbeddablePlayer() {
           >
             <Wind className="h-3.5 w-3.5" aria-hidden="true" />
             Physics
+          </button>
+
+          <button
+            type="button"
+            onClick={() => void handleToggleVoice()}
+            data-testid="player-mic-btn"
+            aria-pressed={voiceMode !== 'off'}
+            className="inline-flex h-7 items-center gap-1 rounded px-2 text-xs font-semibold transition-colors"
+            style={{
+              backgroundColor: voiceMode !== 'off' ? '#FF6B78' : 'transparent',
+              color: voiceMode !== 'off' ? '#FFFFFF' : '#94A3B8',
+            }}
+          >
+            {voiceMode !== 'off' ? (
+              <Mic className="h-3.5 w-3.5" aria-hidden="true" />
+            ) : (
+              <MicOff className="h-3.5 w-3.5" aria-hidden="true" />
+            )}
+            Voice
           </button>
 
           <button

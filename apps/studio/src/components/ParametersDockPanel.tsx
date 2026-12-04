@@ -2,18 +2,38 @@
 
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  AudioLines,
   BookmarkPlus,
   Check,
   Diamond,
+  Mic,
+  MicOff,
   Move,
+  Plus,
+  Radio,
+  RefreshCw,
   RotateCcw,
+  Sparkles,
+  Trash2,
   X,
 } from 'lucide-react';
-import type { Parameter2DSnapshot, ParameterSnapshot } from '@hayat2d/sdk';
+import type {
+  ExpressionSnapshot,
+  Parameter2DSnapshot,
+  ParameterSnapshot,
+  TrackingBindingSnapshot,
+  TrackingChannel,
+  TrackingTarget,
+} from '@hayat2d/sdk';
+import type { LiveInputMode } from '@/lib/liveTrackingAudio';
 
 interface ParametersDockPanelProps {
   parameters: ParameterSnapshot[];
   parameters2D: Parameter2DSnapshot[];
+  expressions: ExpressionSnapshot[];
+  trackingBindings: TrackingBindingSnapshot[];
+  liveInputMode: LiveInputMode;
+  liveMicError: string | null;
   selectedParamId: number | null;
   onSelectParam: (paramId: number) => void;
   onPreviewChange: (paramId: number, value: number) => void;
@@ -23,6 +43,21 @@ interface ParametersDockPanelProps {
   onPreview2DChange: (paramId: number, x: number, y: number) => void;
   onDiscard2DPreview: (paramId: number) => void;
   onCommit2DDefault: (paramId: number) => void;
+  onTriggerExpression: (expressionId: number) => void;
+  onSetExpressionWeight: (expressionId: number, weight: number) => void;
+  onClearExpressions: () => void;
+  onCaptureExpression: (name: string, fadeSec: number) => void;
+  onUpdateExpressionFromPose: (expression: ExpressionSnapshot) => void;
+  onDeleteExpression: (expressionId: number) => void;
+  onSetLiveInputMode: (mode: LiveInputMode) => void;
+  onToggleTrackingBinding: (binding: TrackingBindingSnapshot) => void;
+  onCreateTrackingBinding: (input: {
+    name: string;
+    channel: TrackingChannel;
+    target: TrackingTarget;
+    outputMax: number;
+  }) => void;
+  onDeleteTrackingBinding: (bindingId: number) => void;
 }
 
 function clamp(v: number, min: number, max: number): number {
@@ -595,9 +630,258 @@ function Parameter2DPadCard({
   );
 }
 
+interface ExpressionDeckRowProps {
+  expression: ExpressionSnapshot;
+  onTrigger: () => void;
+  onSetWeight: (weight: number) => void;
+  onUpdateFromPose: () => void;
+  onDelete: () => void;
+}
+
+function ExpressionDeckRow({
+  expression,
+  onTrigger,
+  onSetWeight,
+  onUpdateFromPose,
+  onDelete,
+}: ExpressionDeckRowProps) {
+  const isTargetOn = expression.targetWeight > 0.5;
+  const pct = Math.round(expression.currentWeight * 100);
+  const entryCount =
+    expression.param1DEntries.length +
+    expression.param2DEntries.length +
+    expression.nodeOpacityEntries.length;
+
+  return (
+    <div
+      data-testid={`expr-row-${expression.expressionId}`}
+      className="rounded border p-2 transition-colors"
+      style={{
+        backgroundColor: isTargetOn
+          ? 'color-mix(in srgb, var(--accent-primary) 10%, var(--dcc-panel))'
+          : 'var(--dcc-panel)',
+        borderColor: isTargetOn ? 'var(--accent-primary)' : 'var(--dcc-border)',
+      }}
+    >
+      {/* Top row: Trigger button + live weight + pose update / delete actions */}
+      <div className="mb-1.5 flex items-center justify-between gap-1.5">
+        <button
+          type="button"
+          data-testid={`expr-trigger-${expression.expressionId}`}
+          aria-pressed={isTargetOn}
+          onClick={onTrigger}
+          className="flex min-w-0 flex-1 items-center justify-between gap-1.5 rounded border px-2 py-1 text-left transition-colors"
+          style={{
+            backgroundColor: isTargetOn ? 'var(--accent-primary)' : 'var(--dcc-bar)',
+            borderColor: isTargetOn ? 'var(--accent-primary)' : 'var(--dcc-border)',
+            color: isTargetOn ? '#FFFFFF' : 'var(--fg-primary)',
+          }}
+        >
+          <span className="truncate text-xs font-semibold">{expression.name}</span>
+          <span className="tabular-nums shrink-0 font-mono text-[10px] font-semibold">
+            {isTargetOn ? 'ON' : 'OFF'} · {pct}%
+          </span>
+        </button>
+
+        <div className="flex shrink-0 items-center gap-1">
+          <button
+            type="button"
+            data-testid={`expr-update-${expression.expressionId}`}
+            onClick={onUpdateFromPose}
+            aria-label={`Update ${expression.name} from current pose`}
+            title="Overwrite preset with current pose"
+            className="flex h-6 w-6 items-center justify-center rounded border text-[var(--fg-muted)] transition-colors hover:bg-[var(--dcc-panel-hover)] hover:text-[var(--fg-primary)]"
+            style={{
+              backgroundColor: 'var(--dcc-bar)',
+              borderColor: 'var(--dcc-border)',
+            }}
+          >
+            <RefreshCw className="h-3 w-3" aria-hidden="true" />
+          </button>
+          <button
+            type="button"
+            data-testid={`expr-delete-${expression.expressionId}`}
+            onClick={onDelete}
+            aria-label={`Delete ${expression.name} expression`}
+            title="Delete expression"
+            className="flex h-6 w-6 items-center justify-center rounded border text-[var(--fg-muted)] transition-colors hover:border-[var(--semantic-danger)] hover:text-[var(--semantic-danger)]"
+            style={{
+              backgroundColor: 'var(--dcc-bar)',
+              borderColor: 'var(--dcc-border)',
+            }}
+          >
+            <Trash2 className="h-3 w-3" aria-hidden="true" />
+          </button>
+        </div>
+      </div>
+
+      {/* Live Blend-Shape Weight Slider */}
+      <div className="mb-1 flex items-center gap-2">
+        <label
+          htmlFor={`expr-weight-${expression.expressionId}`}
+          className="text-[10px] font-medium text-[var(--fg-muted)]"
+        >
+          Mix
+        </label>
+        <input
+          id={`expr-weight-${expression.expressionId}`}
+          data-testid={`expr-slider-${expression.expressionId}`}
+          type="range"
+          min={0}
+          max={1}
+          step={0.05}
+          value={expression.currentWeight}
+          onChange={(e) => onSetWeight(Number.parseFloat(e.target.value))}
+          aria-label={`${expression.name} blend weight`}
+          className="h-1.5 flex-1 cursor-pointer accent-[var(--accent-primary)]"
+        />
+      </div>
+
+      {/* Clean unboxed metadata summary */}
+      <div className="tabular-nums flex items-center justify-between font-mono text-[10px] text-[var(--fg-muted)]">
+        <span>
+          {entryCount} {entryCount === 1 ? 'target' : 'targets'} ·{' '}
+          {expression.fadeInSec.toFixed(2)}s fade
+        </span>
+        {expression.isActive && Math.abs(expression.currentWeight - expression.targetWeight) > 0.01 && (
+          <span className="text-[var(--accent-lagoon)]">fading</span>
+        )}
+      </div>
+    </div>
+  );
+}
+
+const TRACKING_CHANNEL_LABELS: Record<TrackingChannel, string> = {
+  audio_volume: 'Audio Vol',
+  audio_vowel_open: 'Vowel Open',
+  head_yaw: 'Head Yaw',
+  head_pitch: 'Head Pitch',
+  eye_blink_left: 'Blink L',
+  eye_blink_right: 'Blink R',
+  eye_blink_average: 'Eye Blink',
+  smile: 'Smile',
+};
+
+function describeTrackingTarget(
+  target: TrackingTarget,
+  parameters: ParameterSnapshot[],
+  parameters2D: Parameter2DSnapshot[]
+): string {
+  if (target.kind === 'param_1d') {
+    const p = parameters.find((item) => item.paramId === target.param_id);
+    return p ? p.name : `Param #${target.param_id}`;
+  }
+  const p2 = parameters2D.find((item) => item.paramId === target.param_id);
+  const axis = target.kind === 'param_2d_x' ? 'X' : 'Y';
+  return p2 ? `${p2.name} ${axis}` : `2D #${target.param_id} ${axis}`;
+}
+
+interface TrackingBindingRowProps {
+  binding: TrackingBindingSnapshot;
+  targetLabel: string;
+  onToggleEnabled: () => void;
+  onDelete: () => void;
+}
+
+function TrackingBindingRow({
+  binding,
+  targetLabel,
+  onToggleEnabled,
+  onDelete,
+}: TrackingBindingRowProps) {
+  const maxSpan = Math.max(0.01, Math.abs(binding.outputMax), Math.abs(binding.outputMin));
+  const outputPct = Math.min(100, (Math.abs(binding.smoothedOutput) / maxSpan) * 100);
+
+  return (
+    <div
+      data-testid={`tracking-binding-${binding.bindingId}`}
+      className="rounded border p-2 transition-colors"
+      style={{
+        backgroundColor: binding.enabled ? 'var(--dcc-panel)' : 'var(--dcc-bar)',
+        borderColor:
+          binding.enabled && Math.abs(binding.smoothedOutput) > 0.02
+            ? 'var(--dcc-border-strong)'
+            : 'var(--dcc-border)',
+        opacity: binding.enabled ? 1 : 0.72,
+      }}
+    >
+      <div className="mb-1 flex items-center justify-between gap-1.5">
+        <button
+          type="button"
+          data-testid={`tracking-binding-toggle-${binding.bindingId}`}
+          aria-pressed={binding.enabled}
+          onClick={onToggleEnabled}
+          className="flex min-w-0 flex-1 items-center justify-between gap-1.5 rounded border px-1.5 py-0.5 text-left transition-colors hover:bg-[var(--dcc-panel-hover)]"
+          style={{
+            backgroundColor: binding.enabled
+              ? 'color-mix(in srgb, var(--accent-lagoon) 12%, var(--dcc-bar))'
+              : 'var(--dcc-bar)',
+            borderColor: binding.enabled ? 'var(--accent-lagoon)' : 'var(--dcc-border)',
+          }}
+        >
+          <span className="truncate text-[11px] font-semibold text-[var(--fg-primary)]">
+            {binding.name}
+          </span>
+          <span
+            className="tabular-nums shrink-0 font-mono text-[10px] font-semibold"
+            style={{
+              color: binding.enabled ? 'var(--accent-lagoon)' : 'var(--fg-muted)',
+            }}
+          >
+            {binding.enabled ? 'ON' : 'OFF'}
+          </span>
+        </button>
+
+        <button
+          type="button"
+          data-testid={`tracking-binding-delete-${binding.bindingId}`}
+          onClick={onDelete}
+          aria-label={`Delete ${binding.name} binding`}
+          title="Delete binding"
+          className="flex h-6 w-6 shrink-0 items-center justify-center rounded border text-[var(--fg-muted)] transition-colors hover:border-[var(--semantic-danger)] hover:text-[var(--semantic-danger)]"
+          style={{
+            backgroundColor: 'var(--dcc-bar)',
+            borderColor: 'var(--dcc-border)',
+          }}
+        >
+          <Trash2 className="h-3 w-3" aria-hidden="true" />
+        </button>
+      </div>
+
+      <div className="tabular-nums mb-1 flex items-center justify-between gap-1 font-mono text-[10px] text-[var(--fg-muted)]">
+        <span className="truncate">
+          {TRACKING_CHANNEL_LABELS[binding.channel]} → {targetLabel}
+        </span>
+        <span className="shrink-0 font-semibold text-[var(--fg-secondary)]">
+          {binding.smoothedOutput >= 0 ? '+' : ''}
+          {binding.smoothedOutput.toFixed(2)}
+        </span>
+      </div>
+
+      {/* Hairline smoothed envelope meter */}
+      <div
+        className="h-1 w-full overflow-hidden rounded-full"
+        style={{ backgroundColor: 'var(--dcc-bar)' }}
+      >
+        <div
+          className="h-full rounded-full transition-[width] duration-75"
+          style={{
+            width: `${outputPct.toFixed(1)}%`,
+            backgroundColor: binding.enabled ? 'var(--accent-lagoon)' : 'var(--fg-muted)',
+          }}
+        />
+      </div>
+    </div>
+  );
+}
+
 export function ParametersDockPanel({
   parameters,
   parameters2D,
+  expressions,
+  trackingBindings,
+  liveInputMode,
+  liveMicError,
   selectedParamId,
   onSelectParam,
   onPreviewChange,
@@ -607,66 +891,664 @@ export function ParametersDockPanel({
   onPreview2DChange,
   onDiscard2DPreview,
   onCommit2DDefault,
+  onTriggerExpression,
+  onSetExpressionWeight,
+  onClearExpressions,
+  onCaptureExpression,
+  onUpdateExpressionFromPose,
+  onDeleteExpression,
+  onSetLiveInputMode,
+  onToggleTrackingBinding,
+  onCreateTrackingBinding,
+  onDeleteTrackingBinding,
 }: ParametersDockPanelProps) {
+  const [activeTab, setActiveTab] = useState<'parameters' | 'expressions' | 'live'>('parameters');
+  const [captureOpen, setCaptureOpen] = useState(false);
+  const [draftName, setDraftName] = useState('');
+  const [draftFadeSec, setDraftFadeSec] = useState('0.25');
+
+  // Inline Add Tracking Binding form state
+  const [addBindingOpen, setAddBindingOpen] = useState(false);
+  const [bindingName, setBindingName] = useState('');
+  const [bindingChannel, setBindingChannel] = useState<TrackingChannel>('audio_vowel_open');
+  const [bindingTargetKey, setBindingTargetKey] = useState<string>('');
+  const [bindingOutputMax, setBindingOutputMax] = useState('0.60');
+
   const totalCount = parameters2D.length + parameters.length;
+  const hasAnyActiveExpression = expressions.some(
+    (e) => e.currentWeight > 0.001 || e.targetWeight > 0.001
+  );
+
+  // Live Rust-computed audio volume & Mouth Open readouts for the Live meter card
+  const primaryAudioBinding =
+    trackingBindings.find(
+      (b) => b.channel === 'audio_volume' || b.channel === 'audio_vowel_open'
+    ) ?? null;
+  const mouthParam =
+    parameters.find((p) => p.name.toLowerCase().includes('mouth')) ?? parameters[0] ?? null;
+  const audioLevelPct = clamp((primaryAudioBinding?.rawInput ?? 0) * 100, 0, 100);
+  const mouthLevelPct = mouthParam
+    ? toPercent(mouthParam.effectiveValue, mouthParam.min, mouthParam.max)
+    : clamp((primaryAudioBinding?.smoothedOutput ?? 0) * 100, 0, 100);
+
+  const defaultTargetKey =
+    parameters.length > 0
+      ? `param_1d:${parameters[parameters.length - 1].paramId}`
+      : parameters2D.length > 0
+        ? `param_2d_x:${parameters2D[0].paramId}`
+        : '';
+
+  const effectiveTargetKey = bindingTargetKey || defaultTargetKey;
+
+  const handleSaveCapture = (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = draftName.trim();
+    if (!trimmed) return;
+    const parsedFade = Number.parseFloat(draftFadeSec);
+    const fadeSec = Number.isFinite(parsedFade) ? clamp(parsedFade, 0, 5) : 0.25;
+    onCaptureExpression(trimmed, fadeSec);
+    setDraftName('');
+    setCaptureOpen(false);
+  };
+
+  const handleCreateBindingSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = bindingName.trim();
+    if (!trimmed || !effectiveTargetKey) return;
+    const [kind, idStr] = effectiveTargetKey.split(':');
+    const paramId = Number.parseInt(idStr, 10);
+    if (!Number.isFinite(paramId) || paramId <= 0) return;
+    const target: TrackingTarget =
+      kind === 'param_2d_x'
+        ? { kind: 'param_2d_x', param_id: paramId }
+        : kind === 'param_2d_y'
+          ? { kind: 'param_2d_y', param_id: paramId }
+          : { kind: 'param_1d', param_id: paramId };
+    const parsedMax = Number.parseFloat(bindingOutputMax);
+    const outputMax = Number.isFinite(parsedMax) ? clamp(parsedMax, -2, 2) : 0.6;
+    onCreateTrackingBinding({
+      name: trimmed,
+      channel: bindingChannel,
+      target,
+      outputMax,
+    });
+    setBindingName('');
+    setAddBindingOpen(false);
+  };
 
   return (
     <section
-      aria-label="Parameters dock"
+      aria-label="Parameters, Expressions, and Live Tracking dock"
       className="flex min-h-0 flex-1 flex-col"
       style={{ backgroundColor: 'var(--dcc-panel)' }}
     >
+      {/* Segmented Header Tabs: Params | Expr | Live */}
       <div
-        className="flex h-7 shrink-0 items-center justify-between border-b px-2.5 select-none"
+        className="flex h-7 shrink-0 items-stretch border-b select-none"
         style={{
           backgroundColor: 'var(--dcc-panel-header)',
           borderColor: 'var(--dcc-border)',
         }}
       >
-        <span className="font-display text-[11px] font-bold uppercase tracking-wider text-[var(--fg-secondary)]">
-          Parameters
-        </span>
-        <span className="tabular-nums font-mono text-[10px] text-[var(--fg-muted)]">
-          {totalCount} {totalCount === 1 ? 'param' : 'params'}
-        </span>
+        <button
+          type="button"
+          data-testid="dock-tab-parameters"
+          aria-pressed={activeTab === 'parameters'}
+          onClick={() => setActiveTab('parameters')}
+          className="flex flex-1 items-center justify-center gap-1 border-b-2 px-1.5 text-[10px] font-bold uppercase tracking-wider transition-colors"
+          style={{
+            borderBottomColor:
+              activeTab === 'parameters' ? 'var(--accent-primary)' : 'transparent',
+            color: activeTab === 'parameters' ? 'var(--fg-primary)' : 'var(--fg-muted)',
+          }}
+        >
+          <span>Params</span>
+          <span className="tabular-nums font-mono text-[10px] opacity-80">{totalCount}</span>
+        </button>
+
+        <button
+          type="button"
+          data-testid="dock-tab-expressions"
+          aria-pressed={activeTab === 'expressions'}
+          onClick={() => setActiveTab('expressions')}
+          className="flex flex-1 items-center justify-center gap-1 border-b-2 px-1.5 text-[10px] font-bold uppercase tracking-wider transition-colors"
+          style={{
+            borderBottomColor:
+              activeTab === 'expressions' ? 'var(--accent-primary)' : 'transparent',
+            color: activeTab === 'expressions' ? 'var(--fg-primary)' : 'var(--fg-muted)',
+          }}
+        >
+          <Sparkles className="h-3 w-3 shrink-0" aria-hidden="true" />
+          <span>Expr</span>
+          <span className="tabular-nums font-mono text-[10px] opacity-80">
+            {expressions.length}
+          </span>
+        </button>
+
+        <button
+          type="button"
+          data-testid="dock-tab-live"
+          aria-pressed={activeTab === 'live'}
+          onClick={() => setActiveTab('live')}
+          className="flex flex-1 items-center justify-center gap-1 border-b-2 px-1.5 text-[10px] font-bold uppercase tracking-wider transition-colors"
+          style={{
+            borderBottomColor: activeTab === 'live' ? 'var(--accent-primary)' : 'transparent',
+            color: activeTab === 'live' ? 'var(--fg-primary)' : 'var(--fg-muted)',
+          }}
+        >
+          <Radio
+            className="h-3 w-3 shrink-0"
+            style={{
+              color: liveInputMode !== 'off' ? 'var(--accent-primary)' : undefined,
+            }}
+            aria-hidden="true"
+          />
+          <span>Live</span>
+          <span className="tabular-nums font-mono text-[10px] opacity-80">
+            {trackingBindings.length}
+          </span>
+        </button>
       </div>
 
-      <div className="dcc-scroll flex-1 space-y-2 overflow-y-auto p-2">
-        {totalCount === 0 ? (
-          <div
-            className="rounded border border-dashed p-3 text-center text-xs text-[var(--fg-muted)]"
-            style={{ borderColor: 'var(--dcc-border)' }}
-          >
-            No parameters authored on this scene yet. Switch to{' '}
-            <strong className="text-[var(--fg-secondary)]">Living Coral Puppet</strong> to test
-            live 2D Head Angle XY, Hair Sway, Blink &amp; Breathing keyforms.
+      {activeTab === 'parameters' ? (
+        <div className="dcc-scroll flex-1 space-y-2 overflow-y-auto p-2">
+          {totalCount === 0 ? (
+            <div
+              className="rounded border border-dashed p-3 text-center text-xs text-[var(--fg-muted)]"
+              style={{ borderColor: 'var(--dcc-border)' }}
+            >
+              No parameters authored on this scene yet. Switch to{' '}
+              <strong className="text-[var(--fg-secondary)]">Living Coral Puppet</strong> to test
+              live 2D Head Angle XY, Hair Sway, Blink, Breathing &amp; Mouth Open keyforms.
+            </div>
+          ) : (
+            <>
+              {parameters2D.map((param2d) => (
+                <Parameter2DPadCard
+                  key={`2d-${param2d.paramId}`}
+                  param={param2d}
+                  onPreviewChange={(x, y) => onPreview2DChange(param2d.paramId, x, y)}
+                  onDiscardPreview={() => onDiscard2DPreview(param2d.paramId)}
+                  onCommitDefault={() => onCommit2DDefault(param2d.paramId)}
+                />
+              ))}
+              {parameters.map((param) => (
+                <ParameterTrackRow
+                  key={param.paramId}
+                  param={param}
+                  isSelected={param.paramId === selectedParamId}
+                  onSelect={() => onSelectParam(param.paramId)}
+                  onPreviewChange={(val) => onPreviewChange(param.paramId, val)}
+                  onDiscardPreview={() => onDiscardPreview(param.paramId)}
+                  onCommitDefault={() => onCommitDefault(param.paramId)}
+                  onCommitKeyform={() => onCommitKeyform(param.paramId)}
+                />
+              ))}
+            </>
+          )}
+        </div>
+      ) : activeTab === 'expressions' ? (
+        <div className="dcc-scroll flex-1 space-y-2 overflow-y-auto p-2">
+          {/* Expressions Deck Utility Bar */}
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              data-testid="expr-capture-toggle"
+              onClick={() => setCaptureOpen((v) => !v)}
+              className="flex h-7 flex-1 items-center justify-center gap-1 rounded border px-2 text-[11px] font-semibold transition-colors"
+              style={{
+                backgroundColor: captureOpen ? 'var(--accent-primary)' : 'var(--dcc-bar)',
+                borderColor: captureOpen ? 'var(--accent-primary)' : 'var(--dcc-border)',
+                color: captureOpen ? '#FFFFFF' : 'var(--fg-primary)',
+              }}
+            >
+              <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Capture Pose</span>
+            </button>
+
+            <button
+              type="button"
+              data-testid="expr-clear-all"
+              onClick={onClearExpressions}
+              disabled={!hasAnyActiveExpression}
+              className="flex h-7 items-center gap-1 rounded border px-2 text-[11px] font-medium text-[var(--fg-secondary)] transition-colors hover:bg-[var(--dcc-panel-hover)] hover:text-[var(--fg-primary)] disabled:cursor-not-allowed disabled:opacity-40"
+              style={{
+                backgroundColor: 'var(--dcc-bar)',
+                borderColor: 'var(--dcc-border)',
+              }}
+            >
+              <RotateCcw className="h-3 w-3" aria-hidden="true" />
+              <span>Neutral</span>
+            </button>
           </div>
-        ) : (
-          <>
-            {parameters2D.map((param2d) => (
-              <Parameter2DPadCard
-                key={`2d-${param2d.paramId}`}
-                param={param2d}
-                onPreviewChange={(x, y) => onPreview2DChange(param2d.paramId, x, y)}
-                onDiscardPreview={() => onDiscard2DPreview(param2d.paramId)}
-                onCommitDefault={() => onCommit2DDefault(param2d.paramId)}
+
+          {/* Inline Capture Pose Form */}
+          {captureOpen && (
+            <form
+              data-testid="expr-capture-form"
+              onSubmit={handleSaveCapture}
+              className="space-y-2 rounded border p-2"
+              style={{
+                backgroundColor: 'var(--dcc-bar)',
+                borderColor: 'var(--dcc-border-strong)',
+              }}
+            >
+              <div className="space-y-1">
+                <label
+                  htmlFor="expr-name-input"
+                  className="block text-[10px] font-semibold uppercase tracking-wider text-[var(--fg-muted)]"
+                >
+                  Expression Name
+                </label>
+                <input
+                  id="expr-name-input"
+                  data-testid="expr-name-input"
+                  type="text"
+                  value={draftName}
+                  onChange={(e) => setDraftName(e.target.value)}
+                  placeholder="e.g. Sparkle"
+                  autoFocus
+                  className="h-7 w-full rounded border px-2 text-xs text-[var(--fg-primary)]"
+                  style={{
+                    backgroundColor: 'var(--field-background)',
+                    borderColor: 'var(--field-border)',
+                  }}
+                />
+              </div>
+
+              <div className="flex items-center justify-between gap-2">
+                <label
+                  htmlFor="expr-fade-input"
+                  className="text-[10px] font-semibold uppercase tracking-wider text-[var(--fg-muted)]"
+                >
+                  Fade (sec)
+                </label>
+                <input
+                  id="expr-fade-input"
+                  data-testid="expr-fade-input"
+                  type="number"
+                  min={0}
+                  max={5}
+                  step={0.05}
+                  value={draftFadeSec}
+                  onChange={(e) => setDraftFadeSec(e.target.value)}
+                  className="tabular-nums h-6 w-16 rounded border px-1.5 text-right font-mono text-[11px] text-[var(--fg-primary)]"
+                  style={{
+                    backgroundColor: 'var(--field-background)',
+                    borderColor: 'var(--field-border)',
+                  }}
+                />
+              </div>
+
+              <div className="flex items-center justify-end gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setCaptureOpen(false)}
+                  className="h-6 rounded border px-2 text-[11px] text-[var(--fg-muted)] transition-colors hover:text-[var(--fg-primary)]"
+                  style={{ borderColor: 'var(--dcc-border)' }}
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  data-testid="expr-capture-save"
+                  disabled={!draftName.trim()}
+                  className="h-6 rounded px-2.5 text-[11px] font-semibold text-white transition-opacity disabled:opacity-40"
+                  style={{ backgroundColor: 'var(--accent-primary)' }}
+                >
+                  Save
+                </button>
+              </div>
+            </form>
+          )}
+
+          {/* Expression Presets List */}
+          {expressions.length === 0 ? (
+            <div
+              className="rounded border border-dashed p-3 text-center text-xs text-[var(--fg-muted)]"
+              style={{ borderColor: 'var(--dcc-border)' }}
+            >
+              No expressions yet. Pose the character and click{' '}
+              <strong className="text-[var(--fg-secondary)]">Capture Pose</strong> to save a
+              reusable blend-shape expression.
+            </div>
+          ) : (
+            expressions.map((expr) => (
+              <ExpressionDeckRow
+                key={expr.expressionId}
+                expression={expr}
+                onTrigger={() => onTriggerExpression(expr.expressionId)}
+                onSetWeight={(weight) => onSetExpressionWeight(expr.expressionId, weight)}
+                onUpdateFromPose={() => onUpdateExpressionFromPose(expr)}
+                onDelete={() => onDeleteExpression(expr.expressionId)}
               />
-            ))}
-            {parameters.map((param) => (
-              <ParameterTrackRow
-                key={param.paramId}
-                param={param}
-                isSelected={param.paramId === selectedParamId}
-                onSelect={() => onSelectParam(param.paramId)}
-                onPreviewChange={(val) => onPreviewChange(param.paramId, val)}
-                onDiscardPreview={() => onDiscardPreview(param.paramId)}
-                onCommitDefault={() => onCommitDefault(param.paramId)}
-                onCommitKeyform={() => onCommitKeyform(param.paramId)}
+            ))
+          )}
+        </div>
+      ) : (
+        <div className="dcc-scroll flex-1 space-y-2 overflow-y-auto p-2">
+          {/* Input Source Strip: Off | Mic Live | Speech Sim */}
+          <div
+            className="grid grid-cols-3 gap-1 rounded border p-1"
+            style={{
+              backgroundColor: 'var(--dcc-bar)',
+              borderColor: 'var(--dcc-border)',
+            }}
+          >
+            <button
+              type="button"
+              data-testid="live-mode-off"
+              aria-pressed={liveInputMode === 'off'}
+              onClick={() => onSetLiveInputMode('off')}
+              className="flex h-7 items-center justify-center gap-1 rounded text-[11px] font-semibold transition-colors"
+              style={{
+                backgroundColor:
+                  liveInputMode === 'off' ? 'var(--dcc-panel-hover)' : 'transparent',
+                color: liveInputMode === 'off' ? 'var(--fg-primary)' : 'var(--fg-muted)',
+              }}
+            >
+              <MicOff className="h-3 w-3 shrink-0" aria-hidden="true" />
+              <span>Off</span>
+            </button>
+
+            <button
+              type="button"
+              data-testid="live-mode-mic"
+              aria-pressed={liveInputMode === 'mic'}
+              onClick={() => onSetLiveInputMode('mic')}
+              className="flex h-7 items-center justify-center gap-1 rounded text-[11px] font-semibold transition-colors"
+              style={{
+                backgroundColor:
+                  liveInputMode === 'mic' ? 'var(--accent-primary)' : 'transparent',
+                color: liveInputMode === 'mic' ? '#FFFFFF' : 'var(--fg-secondary)',
+              }}
+            >
+              <Mic className="h-3 w-3 shrink-0" aria-hidden="true" />
+              <span>Mic</span>
+            </button>
+
+            <button
+              type="button"
+              data-testid="live-mode-sim"
+              aria-pressed={liveInputMode === 'sim'}
+              onClick={() => onSetLiveInputMode('sim')}
+              className="flex h-7 items-center justify-center gap-1 rounded text-[11px] font-semibold transition-colors"
+              style={{
+                backgroundColor:
+                  liveInputMode === 'sim' ? 'var(--accent-primary)' : 'transparent',
+                color: liveInputMode === 'sim' ? '#FFFFFF' : 'var(--fg-secondary)',
+              }}
+            >
+              <AudioLines className="h-3 w-3 shrink-0" aria-hidden="true" />
+              <span>Speech</span>
+            </button>
+          </div>
+
+          {liveMicError && (
+            <div
+              role="alert"
+              data-testid="live-mic-error"
+              className="rounded border px-2 py-1.5 text-[11px] text-[var(--semantic-danger)]"
+              style={{
+                backgroundColor: 'color-mix(in srgb, var(--semantic-danger) 10%, var(--dcc-bar))',
+                borderColor: 'var(--semantic-danger)',
+              }}
+            >
+              {liveMicError}
+            </div>
+          )}
+
+          {/* Real-Time Rust-Evaluated Lip-Sync Level Meter */}
+          <div
+            data-testid="live-meter-card"
+            className="space-y-1.5 rounded border p-2"
+            style={{
+              backgroundColor: 'var(--dcc-bar)',
+              borderColor:
+                liveInputMode !== 'off' ? 'var(--dcc-border-strong)' : 'var(--dcc-border)',
+            }}
+          >
+            <div className="flex items-center justify-between text-[10px] font-semibold uppercase tracking-wider text-[var(--fg-muted)]">
+              <span>Lip-Sync Bridge</span>
+              <span
+                data-testid="live-status-label"
+                className="font-mono"
+                style={{
+                  color: liveInputMode !== 'off' ? 'var(--accent-primary)' : 'var(--fg-muted)',
+                }}
+              >
+                {liveInputMode === 'mic'
+                  ? 'MIC LIVE'
+                  : liveInputMode === 'sim'
+                    ? 'SPEECH SIM'
+                    : 'IDLE'}
+              </span>
+            </div>
+
+            <div className="space-y-1">
+              <div className="tabular-nums flex items-center justify-between font-mono text-[10px] text-[var(--fg-secondary)]">
+                <span>Audio Input</span>
+                <span data-testid="live-audio-readout">{Math.round(audioLevelPct)}%</span>
+              </div>
+              <div
+                className="h-1.5 w-full overflow-hidden rounded-full"
+                style={{ backgroundColor: 'var(--dcc-panel)' }}
+              >
+                <div
+                  className="h-full rounded-full transition-[width] duration-75"
+                  style={{
+                    width: `${audioLevelPct.toFixed(1)}%`,
+                    backgroundColor: 'var(--accent-lagoon)',
+                  }}
+                />
+              </div>
+            </div>
+
+            <div className="space-y-1">
+              <div className="tabular-nums flex items-center justify-between font-mono text-[10px] text-[var(--fg-secondary)]">
+                <span>{mouthParam ? mouthParam.name : 'Mouth Open'}</span>
+                <span data-testid="live-mouth-readout">
+                  {mouthParam ? mouthParam.effectiveValue.toFixed(2) : '0.00'}
+                </span>
+              </div>
+              <div
+                className="h-1.5 w-full overflow-hidden rounded-full"
+                style={{ backgroundColor: 'var(--dcc-panel)' }}
+              >
+                <div
+                  className="h-full rounded-full transition-[width] duration-75"
+                  style={{
+                    width: `${mouthLevelPct.toFixed(1)}%`,
+                    backgroundColor: 'var(--accent-primary)',
+                  }}
+                />
+              </div>
+            </div>
+          </div>
+
+          {/* Bindings Action Row */}
+          <div className="flex items-center justify-between gap-1.5">
+            <span className="text-[10px] font-semibold uppercase tracking-wider text-[var(--fg-muted)]">
+              Channel Bindings
+            </span>
+            <button
+              type="button"
+              data-testid="live-add-binding-toggle"
+              onClick={() => setAddBindingOpen((v) => !v)}
+              className="flex h-6 items-center gap-1 rounded border px-2 text-[10px] font-semibold transition-colors"
+              style={{
+                backgroundColor: addBindingOpen ? 'var(--accent-primary)' : 'var(--dcc-bar)',
+                borderColor: addBindingOpen ? 'var(--accent-primary)' : 'var(--dcc-border)',
+                color: addBindingOpen ? '#FFFFFF' : 'var(--fg-primary)',
+              }}
+            >
+              <Plus className="h-3 w-3" aria-hidden="true" />
+              <span>Add Binding</span>
+            </button>
+          </div>
+
+          {/* Inline Add Binding Form */}
+          {addBindingOpen && (
+            <form
+              data-testid="live-add-binding-form"
+              onSubmit={handleCreateBindingSubmit}
+              className="space-y-2 rounded border p-2"
+              style={{
+                backgroundColor: 'var(--dcc-bar)',
+                borderColor: 'var(--dcc-border-strong)',
+              }}
+            >
+              <div className="space-y-1">
+                <label
+                  htmlFor="binding-name-input"
+                  className="block text-[10px] font-semibold uppercase tracking-wider text-[var(--fg-muted)]"
+                >
+                  Binding Name
+                </label>
+                <input
+                  id="binding-name-input"
+                  data-testid="binding-name-input"
+                  type="text"
+                  value={bindingName}
+                  onChange={(e) => setBindingName(e.target.value)}
+                  placeholder="e.g. Vowel Jaw Accent"
+                  autoFocus
+                  className="h-7 w-full rounded border px-2 text-xs text-[var(--fg-primary)]"
+                  style={{
+                    backgroundColor: 'var(--field-background)',
+                    borderColor: 'var(--field-border)',
+                  }}
+                />
+              </div>
+
+              <div className="grid grid-cols-2 gap-1.5">
+                <div className="space-y-1">
+                  <label
+                    htmlFor="binding-channel-select"
+                    className="block text-[10px] font-semibold uppercase tracking-wider text-[var(--fg-muted)]"
+                  >
+                    Channel
+                  </label>
+                  <select
+                    id="binding-channel-select"
+                    data-testid="binding-channel-select"
+                    value={bindingChannel}
+                    onChange={(e) => setBindingChannel(e.target.value as TrackingChannel)}
+                    className="h-6 w-full rounded border px-1 text-[11px] text-[var(--fg-primary)]"
+                    style={{
+                      backgroundColor: 'var(--field-background)',
+                      borderColor: 'var(--field-border)',
+                    }}
+                  >
+                    {(Object.keys(TRACKING_CHANNEL_LABELS) as TrackingChannel[]).map((ch) => (
+                      <option key={ch} value={ch}>
+                        {TRACKING_CHANNEL_LABELS[ch]}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div className="space-y-1">
+                  <label
+                    htmlFor="binding-target-select"
+                    className="block text-[10px] font-semibold uppercase tracking-wider text-[var(--fg-muted)]"
+                  >
+                    Target
+                  </label>
+                  <select
+                    id="binding-target-select"
+                    data-testid="binding-target-select"
+                    value={effectiveTargetKey}
+                    onChange={(e) => setBindingTargetKey(e.target.value)}
+                    className="h-6 w-full rounded border px-1 text-[11px] text-[var(--fg-primary)]"
+                    style={{
+                      backgroundColor: 'var(--field-background)',
+                      borderColor: 'var(--field-border)',
+                    }}
+                  >
+                    {parameters.map((p) => (
+                      <option key={`1d-${p.paramId}`} value={`param_1d:${p.paramId}`}>
+                        {p.name}
+                      </option>
+                    ))}
+                    {parameters2D.map((p2) => (
+                      <React.Fragment key={`2d-${p2.paramId}`}>
+                        <option value={`param_2d_x:${p2.paramId}`}>{p2.name} X</option>
+                        <option value={`param_2d_y:${p2.paramId}`}>{p2.name} Y</option>
+                      </React.Fragment>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              <div className="flex items-center justify-between gap-2">
+                <label
+                  htmlFor="binding-gain-input"
+                  className="text-[10px] font-semibold uppercase tracking-wider text-[var(--fg-muted)]"
+                >
+                  Max Output
+                </label>
+                <input
+                  id="binding-gain-input"
+                  type="number"
+                  min={-2}
+                  max={2}
+                  step={0.05}
+                  value={bindingOutputMax}
+                  onChange={(e) => setBindingOutputMax(e.target.value)}
+                  className="tabular-nums h-6 w-16 rounded border px-1.5 text-right font-mono text-[11px] text-[var(--fg-primary)]"
+                  style={{
+                    backgroundColor: 'var(--field-background)',
+                    borderColor: 'var(--field-border)',
+                  }}
+                />
+              </div>
+
+              <div className="flex items-center justify-end gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setAddBindingOpen(false)}
+                  className="h-6 rounded border px-2 text-[11px] text-[var(--fg-muted)] transition-colors hover:text-[var(--fg-primary)]"
+                  style={{ borderColor: 'var(--dcc-border)' }}
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  data-testid="binding-save-btn"
+                  disabled={!bindingName.trim() || !effectiveTargetKey}
+                  className="h-6 rounded px-2.5 text-[11px] font-semibold text-white transition-opacity disabled:opacity-40"
+                  style={{ backgroundColor: 'var(--accent-primary)' }}
+                >
+                  Save
+                </button>
+              </div>
+            </form>
+          )}
+
+          {/* Tracking Bindings List */}
+          {trackingBindings.length === 0 ? (
+            <div
+              className="rounded border border-dashed p-3 text-center text-xs text-[var(--fg-muted)]"
+              style={{ borderColor: 'var(--dcc-border)' }}
+            >
+              No live tracking bindings on this scene. Click{' '}
+              <strong className="text-[var(--fg-secondary)]">Add Binding</strong> to route audio or
+              tracking channels to rig parameters.
+            </div>
+          ) : (
+            trackingBindings.map((binding) => (
+              <TrackingBindingRow
+                key={binding.bindingId}
+                binding={binding}
+                targetLabel={describeTrackingTarget(binding.target, parameters, parameters2D)}
+                onToggleEnabled={() => onToggleTrackingBinding(binding)}
+                onDelete={() => onDeleteTrackingBinding(binding.bindingId)}
               />
-            ))}
-          </>
-        )}
-      </div>
+            ))
+          )}
+        </div>
+      )}
     </section>
   );
 }

@@ -62,6 +62,34 @@ export interface WarpHandleEdit {
   world_position: [number, number];
 }
 
+export type WarpBindingTarget =
+  | { kind: 'param_1d'; param_id: number }
+  | { kind: 'param_2d'; param_id: number };
+
+export type WarpMirrorAxis = 'horizontal' | 'vertical';
+
+export interface WarpParam1DBindingSummary {
+  paramId: number;
+  paramName: string;
+  keyValues: number[];
+  effectiveValue: number;
+  matchedKeyformIndex: number | null;
+  activeDeltaNorm: number;
+}
+
+export interface WarpParam2DBindingSummary {
+  paramId: number;
+  paramName: string;
+  xKnots: number[];
+  yKnots: number[];
+  effectiveX: number;
+  effectiveY: number;
+  nearestKnotX: number;
+  nearestKnotY: number;
+  onExactKnot: boolean;
+  activeDeltaNorm: number;
+}
+
 export interface WarpDeformerSnapshot {
   deformerId: number;
   name: string;
@@ -74,6 +102,8 @@ export interface WarpDeformerSnapshot {
   restPointsWorld: [number, number][];
   evaluatedPointsWorld: [number, number][];
   baseOffsets: [number, number][];
+  param1DBindings: WarpParam1DBindingSummary[];
+  param2DBindings: WarpParam2DBindingSummary[];
 }
 
 export type PhysicsDriverSource =
@@ -99,7 +129,7 @@ export interface PhysicsRigSnapshot {
   isSettled: boolean;
 }
 
-export type TimelineEasing = 'linear' | 'ease_in_out';
+export type TimelineEasing = 'linear' | 'ease_in_out' | 'step' | 'cubic_bezier';
 
 export type TimelineTarget =
   | { kind: 'param_1d'; param_id: number }
@@ -110,6 +140,18 @@ export interface TimelineKeyframe {
   time: number;
   value: number;
   easing: TimelineEasing;
+  out_handle: [number, number];
+  in_handle: [number, number];
+}
+
+export interface AnimationClipSummary {
+  clipId: number;
+  name: string;
+  duration: number;
+  fps: number;
+  looping: boolean;
+  trackCount: number;
+  isActive: boolean;
 }
 
 export interface TimelineTrackSnapshot {
@@ -120,6 +162,7 @@ export interface TimelineTrackSnapshot {
   max: number;
   currentValue: number;
   keyframes: TimelineKeyframe[];
+  curveSamples: [number, number][];
 }
 
 export interface TimelineSnapshot {
@@ -133,6 +176,87 @@ export interface TimelineSnapshot {
   physicsEnabled: boolean;
   isPhysicsSettled: boolean;
   tracks: TimelineTrackSnapshot[];
+  clips: AnimationClipSummary[];
+  blendProgress: number;
+  blendingFromClipId: number | null;
+}
+
+export type ExpressionBlendMode = 'add' | 'multiply' | 'override';
+
+export interface ExpressionParam1DEntry {
+  param_id: number;
+  value: number;
+  blend_mode: ExpressionBlendMode;
+}
+
+export interface ExpressionParam2DEntry {
+  param_id: number;
+  x: number;
+  y: number;
+  blend_mode: ExpressionBlendMode;
+}
+
+export interface ExpressionNodeOpacityEntry {
+  node_id: number;
+  opacity: number;
+  blend_mode: ExpressionBlendMode;
+}
+
+export interface ExpressionSnapshot {
+  expressionId: number;
+  name: string;
+  fadeInSec: number;
+  fadeOutSec: number;
+  currentWeight: number;
+  targetWeight: number;
+  isActive: boolean;
+  param1DEntries: ExpressionParam1DEntry[];
+  param2DEntries: ExpressionParam2DEntry[];
+  nodeOpacityEntries: ExpressionNodeOpacityEntry[];
+}
+
+export type TrackingChannel =
+  | 'audio_volume'
+  | 'audio_vowel_open'
+  | 'head_yaw'
+  | 'head_pitch'
+  | 'eye_blink_left'
+  | 'eye_blink_right'
+  | 'eye_blink_average'
+  | 'smile';
+
+export type TrackingTarget =
+  | { kind: 'param_1d'; param_id: number }
+  | { kind: 'param_2d_x'; param_id: number }
+  | { kind: 'param_2d_y'; param_id: number };
+
+export interface LiveTrackingFrame {
+  audio_volume?: number;
+  audio_vowel_open?: number;
+  head_yaw?: number;
+  head_pitch?: number;
+  eye_blink_left?: number;
+  eye_blink_right?: number;
+  smile?: number;
+}
+
+export interface TrackingBindingSnapshot {
+  bindingId: number;
+  name: string;
+  enabled: boolean;
+  channel: TrackingChannel;
+  target: TrackingTarget;
+  inputMin: number;
+  inputMax: number;
+  outputMin: number;
+  outputMax: number;
+  attackSec: number;
+  releaseSec: number;
+  curve: number;
+  blendMode: ExpressionBlendMode;
+  rawInput: number;
+  targetOutput: number;
+  smoothedOutput: number;
 }
 
 export interface CoordinateConventions {
@@ -262,6 +386,7 @@ export type CommandPayload =
       node_id: number;
       param_id: number | null;
       edits: VertexSculptEdit[];
+      brush_radius?: number;
     }
   | {
       type: 'set_physics_rig_config';
@@ -279,12 +404,33 @@ export type CommandPayload =
       time: number;
       value: number;
       easing: TimelineEasing;
+      out_handle?: [number, number] | null;
+      in_handle?: [number, number] | null;
     }
   | {
       type: 'delete_timeline_keyframe';
       clip_id: number;
       track_id: string;
       time: number;
+    }
+  | {
+      type: 'create_animation_clip';
+      name: string;
+      duration: number;
+      fps: number;
+      looping: boolean;
+    }
+  | {
+      type: 'update_animation_clip';
+      clip_id: number;
+      name: string;
+      duration: number;
+      fps: number;
+      looping: boolean;
+    }
+  | {
+      type: 'delete_animation_clip';
+      clip_id: number;
     }
   | {
       type: 'set_node_blend_mode';
@@ -311,6 +457,8 @@ export type CommandPayload =
       type: 'set_warp_deformer_handles';
       deformer_id: number;
       edits: WarpHandleEdit[];
+      binding_target?: WarpBindingTarget | null;
+      brush_radius?: number;
     }
   | {
       type: 'set_warp_deformer_config';
@@ -321,10 +469,75 @@ export type CommandPayload =
   | {
       type: 'reset_warp_deformer';
       deformer_id: number;
+      binding_target?: WarpBindingTarget | null;
+    }
+  | {
+      type: 'bind_warp_deformer_parameter';
+      deformer_id: number;
+      target: WarpBindingTarget;
+    }
+  | {
+      type: 'unbind_warp_deformer_parameter';
+      deformer_id: number;
+      target: WarpBindingTarget;
+    }
+  | {
+      type: 'synthesize_warp_2d_corners';
+      deformer_id: number;
+      param_id: number;
+    }
+  | {
+      type: 'mirror_warp_keyform';
+      deformer_id: number;
+      binding_target?: WarpBindingTarget | null;
+      axis?: WarpMirrorAxis;
     }
   | {
       type: 'delete_warp_deformer';
       deformer_id: number;
+    }
+  | {
+      type: 'create_expression';
+      name: string;
+      fade_in_sec?: number;
+      fade_out_sec?: number;
+      param_1d_entries?: ExpressionParam1DEntry[];
+      param_2d_entries?: ExpressionParam2DEntry[];
+      node_opacity_entries?: ExpressionNodeOpacityEntry[];
+    }
+  | {
+      type: 'update_expression';
+      expression_id: number;
+      name: string;
+      fade_in_sec?: number;
+      fade_out_sec?: number;
+      param_1d_entries?: ExpressionParam1DEntry[];
+      param_2d_entries?: ExpressionParam2DEntry[];
+      node_opacity_entries?: ExpressionNodeOpacityEntry[];
+    }
+  | {
+      type: 'delete_expression';
+      expression_id: number;
+    }
+  | {
+      type: 'upsert_tracking_binding';
+      binding_id?: number | null;
+      name: string;
+      enabled?: boolean;
+      channel: TrackingChannel;
+      target: TrackingTarget;
+      input_min: number;
+      input_max: number;
+      output_min: number;
+      output_max: number;
+      attack_sec?: number;
+      release_sec?: number;
+      curve?: number;
+      blend_mode?: ExpressionBlendMode;
+    }
+  | {
+      type: 'delete_tracking_binding';
+      binding_id: number;
     }
   | {
       type: 'undo';
@@ -420,6 +633,8 @@ export interface SceneInspectionSnapshot {
   physicsRigs: PhysicsRigSnapshot[];
   timeline: TimelineSnapshot | null;
   warpDeformers: WarpDeformerSnapshot[];
+  expressions: ExpressionSnapshot[];
+  trackingBindings: TrackingBindingSnapshot[];
   history: HistoryStateSnapshot;
 }
 
@@ -486,6 +701,8 @@ export interface RuntimeExportStats {
   physicsRigCount: number;
   clipCount: number;
   warpDeformerCount: number;
+  expressionCount: number;
+  trackingBindingCount: number;
   prunedTextures: number;
   prunedMeshes: number;
 }

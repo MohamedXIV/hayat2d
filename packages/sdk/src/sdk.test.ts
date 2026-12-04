@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  COMMAND_SCHEMA_VERSION,
   GEOMETRY_TOLERANCE,
   HayatEngine,
   HayatSdkError,
@@ -307,7 +308,7 @@ test('Slice 04 WASM/SDK parity: Coral Puppet multi-part hierarchy, visibility, r
   try {
     const nodes = engine.getSceneNodes();
     assert.equal(nodes.length, 6);
-    assert.equal(engine.getParameters().length, 3);
+    assert.equal(engine.getParameters().length, 4);
 
     const drawList = engine.getDrawList();
     assert.equal(drawList.items.length, 6);
@@ -843,10 +844,10 @@ test('Slice 08 WASM/SDK parity: HAYAT2D_RUNTIME v1 bundle export, stats, hydrati
     assert.equal(stats.partCount, 6);
     assert.equal(stats.textureCount, 6);
     assert.equal(stats.meshCount, 6);
-    assert.equal(stats.parameter1DCount, 3);
+    assert.equal(stats.parameter1DCount, 4);
     assert.equal(stats.parameter2DCount, 1);
     assert.equal(stats.physicsRigCount, 1);
-    assert.equal(stats.clipCount, 1);
+    assert.equal(stats.clipCount, 3);
     assert.equal(stats.prunedTextures, 0);
     assert.equal(stats.prunedMeshes, 0);
 
@@ -1084,6 +1085,552 @@ test('Slice 10 WASM/SDK parity: hierarchical Warp Deformer cages, handle picking
     engine.dispose();
   }
 });
+
+test('Slice 11: parameter-driven Warp Deformer bindings, keyform authoring, undo, and runtime round-trip', async () => {
+  const engine = await HayatEngine.createFixture('coral-puppet');
+  try {
+    const initialCage = engine.getWarpDeformers()[0];
+    assert.equal(initialCage.param2DBindings.length, 1);
+    assert.equal(initialCage.param2DBindings[0].paramId, 1);
+    assert.equal(initialCage.param2DBindings[0].paramName, 'Head Angle XY');
+    assert.equal(initialCage.param1DBindings.length, 1);
+    assert.equal(initialCage.param1DBindings[0].paramId, 3);
+    assert.equal(initialCage.param1DBindings[0].paramName, 'Breathing');
+
+    // Neutral pose leaves evaluated points equal to rest points
+    const restH7 = initialCage.restPointsWorld[7];
+    assertClose(initialCage.evaluatedPointsWorld[7][0], restH7[0], 'neutral h7 x');
+    assertClose(initialCage.evaluatedPointsWorld[7][1], restH7[1], 'neutral h7 y');
+
+    // Scrubbing Head Angle XY to (+1, 0) flexes the cage automatically
+    engine.setParameter2DPreview(1, 1.0, 0.0);
+    const rightCage = engine.getWarpDeformers()[0];
+    assert.ok(rightCage.param2DBindings[0].activeDeltaNorm > 0.01, 'expected 2D cage flex at (+1, 0)');
+    assert.equal(rightCage.param2DBindings[0].onExactKnot, true);
+
+    // Author handle #7 specifically into the (+1, 0) Head Angle XY knot
+    const authoredRight: [number, number] = [
+      rightCage.evaluatedPointsWorld[7][0] + 0.14,
+      rightCage.evaluatedPointsWorld[7][1] + 0.09,
+    ];
+    engine.applyCommand({
+      version: COMMAND_SCHEMA_VERSION,
+      command_id: 's11-sdk-author-2d',
+      project_id: engine.getProjectId(),
+      base_revision: engine.getDocumentRevision(),
+      actor: { kind: 'human', label: 'Human' },
+      payload: {
+        type: 'set_warp_deformer_handles',
+        deformer_id: 1,
+        edits: [{ handle_index: 7, world_position: authoredRight }],
+        binding_target: { kind: 'param_2d', param_id: 1 },
+      },
+    });
+    const afterAuthorRight = engine.getWarpDeformers()[0];
+    assertClose(afterAuthorRight.evaluatedPointsWorld[7][0], authoredRight[0], 'authored right x');
+    assertClose(afterAuthorRight.evaluatedPointsWorld[7][1], authoredRight[1], 'authored right y');
+
+    // Returning to center (0, 0) leaves neutral pose strictly unaffected
+    engine.setParameter2DPreview(1, 0.0, 0.0);
+    const centerCage = engine.getWarpDeformers()[0];
+    assertClose(centerCage.evaluatedPointsWorld[7][0], restH7[0], 'center isolated x');
+    assertClose(centerCage.evaluatedPointsWorld[7][1], restH7[1], 'center isolated y');
+
+    // Halfway (+0.5, 0) interpolates smoothly between center and authored right
+    engine.setParameter2DPreview(1, 0.5, 0.0);
+    const midCage = engine.getWarpDeformers()[0];
+    const expectedMidX = (restH7[0] + authoredRight[0]) * 0.5;
+    assert.ok(
+      Math.abs(midCage.evaluatedPointsWorld[7][0] - expectedMidX) <= 1e-3,
+      `midpoint bilinear x: expected ${expectedMidX}, got ${midCage.evaluatedPointsWorld[7][0]}`
+    );
+
+    // Bind Hair Sway (ParamId 1) to cage, verify summary, then unbind and undo
+    engine.applyCommand({
+      version: COMMAND_SCHEMA_VERSION,
+      command_id: 's11-sdk-bind-sway',
+      project_id: engine.getProjectId(),
+      base_revision: engine.getDocumentRevision(),
+      actor: { kind: 'human', label: 'Human' },
+      payload: {
+        type: 'bind_warp_deformer_parameter',
+        deformer_id: 1,
+        target: { kind: 'param_1d', param_id: 1 },
+      },
+    });
+    assert.equal(engine.getWarpDeformers()[0].param1DBindings.length, 2);
+
+    // .hayat and HAYAT2D_RUNTIME round-trips preserve bindings and authored 2D keyform
+    const docJson = engine.serializeDocumentJson();
+    const reopened = await HayatEngine.fromDocumentJson(docJson);
+    try {
+      assert.equal(reopened.getWarpDeformers()[0].param1DBindings.length, 2);
+      reopened.setParameter2DPreview(1, 1.0, 0.0);
+      assertClose(
+        reopened.getWarpDeformers()[0].evaluatedPointsWorld[7][0],
+        authoredRight[0],
+        'reopened right x'
+      );
+    } finally {
+      reopened.dispose();
+    }
+
+    const runtimeJson = engine.exportRuntimeBundleJson();
+    const player = await HayatEngine.fromRuntimeBundleJson(runtimeJson);
+    try {
+      player.setParameter2DPreview(1, 1.0, 0.0);
+      assertClose(
+        player.getWarpDeformers()[0].evaluatedPointsWorld[7][0],
+        authoredRight[0],
+        'runtime player right x'
+      );
+    } finally {
+      player.dispose();
+    }
+
+    // Unbind Hair Sway & Undo restores binding cleanly
+    engine.applyCommand({
+      version: COMMAND_SCHEMA_VERSION,
+      command_id: 's11-sdk-unbind-sway',
+      project_id: engine.getProjectId(),
+      base_revision: engine.getDocumentRevision(),
+      actor: { kind: 'human', label: 'Human' },
+      payload: {
+        type: 'unbind_warp_deformer_parameter',
+        deformer_id: 1,
+        target: { kind: 'param_1d', param_id: 1 },
+      },
+    });
+    assert.equal(engine.getWarpDeformers()[0].param1DBindings.length, 1);
+
+    engine.applyCommand({
+      version: COMMAND_SCHEMA_VERSION,
+      command_id: 's11-sdk-undo-unbind',
+      project_id: engine.getProjectId(),
+      base_revision: engine.getDocumentRevision(),
+      actor: { kind: 'human', label: 'Human' },
+      payload: { type: 'undo' },
+    });
+    assert.equal(engine.getWarpDeformers()[0].param1DBindings.length, 2);
+  } finally {
+    engine.dispose();
+  }
+});
+
+test('Slice 12 WASM/SDK parity: Soft Brush falloff preview/commit parity, horizontal keyform mirror, and 2D corner synthesis', async () => {
+  const engine = await HayatEngine.createFixture('coral-puppet');
+  try {
+    // 1. Soft Brush warp handle edit at Head Angle XY (+1, 0): preview matches commit identically
+    engine.setParameter2DPreview(1, 1.0, 0.0);
+    const before = engine.getWarpDeformers()[0];
+    const h7 = before.evaluatedPointsWorld[7];
+    const h6 = before.evaluatedPointsWorld[6];
+    const targetH7: [number, number] = [h7[0] + 0.24, h7[1] + 0.12];
+    const brushRadius = 1.15;
+
+    engine.setWarpHandlePreview(1, 7, targetH7[0], targetH7[1], brushRadius);
+    const previewPts = engine.getWarpDeformers()[0].evaluatedPointsWorld;
+    assertClose(previewPts[7][0], targetH7[0], 'soft brush anchor x');
+    assert.ok(
+      previewPts[6][0] > h6[0] + 0.01 && previewPts[6][0] < h6[0] + 0.23,
+      `neighbor #6 should move smoothly inside brush radius: before=${h6[0]} preview=${previewPts[6][0]}`
+    );
+
+    engine.applyCommand({
+      version: COMMAND_SCHEMA_VERSION,
+      command_id: 's12-sdk-soft-warp-right',
+      project_id: engine.getProjectId(),
+      base_revision: engine.getDocumentRevision(),
+      actor: { kind: 'human', label: 'Human' },
+      payload: {
+        type: 'set_warp_deformer_handles',
+        deformer_id: 1,
+        edits: [{ handle_index: 7, world_position: targetH7 }],
+        binding_target: { kind: 'param_2d', param_id: 1 },
+        brush_radius: brushRadius,
+      },
+    });
+    const commitPts = engine.getWarpDeformers()[0].evaluatedPointsWorld;
+    for (let i = 0; i < previewPts.length; i++) {
+      assertClose(commitPts[i][0], previewPts[i][0], `soft brush parity x[${i}]`);
+      assertClose(commitPts[i][1], previewPts[i][1], `soft brush parity y[${i}]`);
+    }
+
+    // 2. Mirror Horizontal copies (+1, 0) into (-1, 0) with exact X symmetry
+    engine.applyCommand({
+      version: COMMAND_SCHEMA_VERSION,
+      command_id: 's12-sdk-mirror-h',
+      project_id: engine.getProjectId(),
+      base_revision: engine.getDocumentRevision(),
+      actor: { kind: 'human', label: 'Human' },
+      payload: {
+        type: 'mirror_warp_keyform',
+        deformer_id: 1,
+        binding_target: { kind: 'param_2d', param_id: 1 },
+        axis: 'horizontal',
+      },
+    });
+    engine.setParameter2DPreview(1, 0.0, 0.0);
+    const centerH7 = engine.getWarpDeformers()[0].evaluatedPointsWorld[7];
+    engine.setParameter2DPreview(1, -1.0, 0.0);
+    const leftH7 = engine.getWarpDeformers()[0].evaluatedPointsWorld[7];
+    const rightDx = commitPts[7][0] - centerH7[0];
+    const leftDx = leftH7[0] - centerH7[0];
+    assert.ok(
+      Math.abs(leftDx + rightDx) < 2e-3,
+      `mirrored (-1,0) handle #7 dx should negate (+1,0): right=${rightDx} left=${leftDx}`
+    );
+
+    // 3. Sculpt Up (0, +1), then Synthesize 4 Corners, round-trip .hayat & runtime, and Undo
+    engine.setParameter2DPreview(1, 0.0, 1.0);
+    const upH7 = engine.getWarpDeformers()[0].evaluatedPointsWorld[7];
+    engine.applyCommand({
+      version: COMMAND_SCHEMA_VERSION,
+      command_id: 's12-sdk-warp-up',
+      project_id: engine.getProjectId(),
+      base_revision: engine.getDocumentRevision(),
+      actor: { kind: 'human', label: 'Human' },
+      payload: {
+        type: 'set_warp_deformer_handles',
+        deformer_id: 1,
+        edits: [{ handle_index: 7, world_position: [upH7[0], upH7[1] + 0.16] }],
+        binding_target: { kind: 'param_2d', param_id: 1 },
+        brush_radius: 0,
+      },
+    });
+    engine.applyCommand({
+      version: COMMAND_SCHEMA_VERSION,
+      command_id: 's12-sdk-synth-corners',
+      project_id: engine.getProjectId(),
+      base_revision: engine.getDocumentRevision(),
+      actor: { kind: 'human', label: 'Human' },
+      payload: {
+        type: 'synthesize_warp_2d_corners',
+        deformer_id: 1,
+        param_id: 1,
+      },
+    });
+    engine.setParameter2DPreview(1, 1.0, 1.0);
+    const trH7 = engine.getWarpDeformers()[0].evaluatedPointsWorld[7];
+    assert.ok(trH7[0] > centerH7[0] + 0.15 && trH7[1] > centerH7[1] + 0.15);
+
+    const reopened = await HayatEngine.fromDocumentJson(engine.serializeDocumentJson());
+    try {
+      reopened.setParameter2DPreview(1, 1.0, 1.0);
+      assertClose(
+        reopened.getWarpDeformers()[0].evaluatedPointsWorld[7][0],
+        trH7[0],
+        'synthesized corner round-trip x'
+      );
+      assertClose(
+        reopened.getWarpDeformers()[0].evaluatedPointsWorld[7][1],
+        trH7[1],
+        'synthesized corner round-trip y'
+      );
+    } finally {
+      reopened.dispose();
+    }
+
+    // Undo restores pre-synthesis state
+    engine.applyCommand({
+      version: COMMAND_SCHEMA_VERSION,
+      command_id: 's12-sdk-undo-synth',
+      project_id: engine.getProjectId(),
+      base_revision: engine.getDocumentRevision(),
+      actor: { kind: 'human', label: 'Human' },
+      payload: { type: 'undo' },
+    });
+    const afterUndoH7 = engine.getWarpDeformers()[0].evaluatedPointsWorld[7];
+    assert.ok(Math.abs(afterUndoH7[0] - trH7[0]) > 0.05);
+  } finally {
+    engine.dispose();
+  }
+});
+
+test('Slice 13 WASM/SDK parity: named expressions, smoothstep fade stepping, additive mixing, persistence, and undo', async () => {
+  const { COMMAND_SCHEMA_VERSION } = await import('./index');
+  const engine = await HayatEngine.createFixture('coral-puppet');
+  try {
+    const exprs = engine.getExpressions();
+    assert.equal(exprs.length, 4);
+    assert.equal(engine.inspectScene().expressions.length, 4);
+    assert.equal(engine.areExpressionsSettled(), true);
+
+    // 1. Trigger Happy smoothly (0.25s fade-in)
+    engine.triggerExpression(1, true, false);
+    assert.equal(engine.areExpressionsSettled(), false);
+    assert.equal(engine.isPhysicsSettled(), false);
+
+    // Step halfway (0.125s) -> weight 0.50
+    for (let i = 0; i < 5; i++) {
+      engine.stepSimulation(0.025, false);
+    }
+    const mid = engine.getExpressions().find((e) => e.expressionId === 1)!;
+    assertClose(mid.currentWeight, 0.5, 'mid-fade smoothstep weight');
+
+    // Finish fade
+    for (let i = 0; i < 5; i++) {
+      engine.stepSimulation(0.025, false);
+    }
+    assert.equal(engine.areExpressionsSettled(), true);
+    const fullXy = engine.getParameters2D()[0];
+    assertClose(fullXy.effectiveX, 0.24, 'Happy effectiveX');
+    assertClose(fullXy.effectiveY, 0.36, 'Happy effectiveY');
+
+    // 2. Direct blend slider (instant = true)
+    engine.setExpressionWeight(2, 0.5, true);
+    const blink = engine.getParameters().find((p) => p.paramId === 2)!;
+    assertClose(blink.effectiveValue, 0.21, 'Happy + 50% Surprised blink mix');
+
+    // 3. Create custom expression via canonical command, round-trip runtime bundle, and undo
+    engine.clearExpressions(true);
+    engine.applyCommand({
+      version: COMMAND_SCHEMA_VERSION,
+      command_id: 's13-sdk-create-expr',
+      project_id: engine.getProjectId(),
+      base_revision: engine.getDocumentRevision(),
+      actor: { kind: 'human', label: 'Human' },
+      payload: {
+        type: 'create_expression',
+        name: 'Custom Spark',
+        fade_in_sec: 0.2,
+        fade_out_sec: 0.2,
+        param_1d_entries: [{ param_id: 2, value: 0.6, blend_mode: 'override' }],
+        param_2d_entries: [{ param_id: 1, x: -0.5, y: 0.4, blend_mode: 'add' }],
+        node_opacity_entries: [],
+      },
+    });
+    assert.equal(engine.getExpressions().length, 5);
+    assert.equal(engine.getRuntimeExportStats().expressionCount, 5);
+
+    const rtEngine = await HayatEngine.fromRuntimeBundleJson(engine.exportRuntimeBundleJson());
+    try {
+      assert.equal(rtEngine.getExpressions().length, 5);
+      rtEngine.setExpressionWeight(5, 1.0, true);
+      assertClose(rtEngine.getParameters2D()[0].effectiveX, -0.5, 'runtime bundle expr X');
+    } finally {
+      rtEngine.dispose();
+    }
+
+    engine.applyCommand({
+      version: COMMAND_SCHEMA_VERSION,
+      command_id: 's13-sdk-undo-expr',
+      project_id: engine.getProjectId(),
+      base_revision: engine.getDocumentRevision(),
+      actor: { kind: 'human', label: 'Human' },
+      payload: { type: 'undo' },
+    });
+    assert.equal(engine.getExpressions().length, 4);
+  } finally {
+    engine.dispose();
+  }
+});
+
+test('Slice 14 WASM/SDK parity: audio lip-sync, live tracking attack/release, spring physics coupling, persistence, and undo', async () => {
+  const { COMMAND_SCHEMA_VERSION } = await import('./index');
+  const engine = await HayatEngine.createFixture('coral-puppet');
+  try {
+    const bindings = engine.getTrackingBindings();
+    assert.equal(bindings.length, 5);
+    assert.equal(engine.inspectScene().trackingBindings.length, 5);
+    assert.equal(engine.isLiveTrackingEnabled(), false);
+    assert.equal(engine.isTrackingSettled(), true);
+    assertClose(
+      engine.getParameters().find((p) => p.paramId === 4)!.effectiveValue,
+      0.0,
+      'rest mouth open'
+    );
+
+    const rev0 = engine.getDocumentRevision();
+    engine.pushLiveTrackingFrame({
+      audio_volume: 0.68,
+      audio_vowel_open: 0.82,
+      head_yaw: 0.72,
+      head_pitch: 0.2,
+      eye_blink_left: 0.4,
+      eye_blink_right: 0.4,
+      smile: 0.35,
+    });
+    assert.equal(engine.getDocumentRevision(), rev0);
+    assert.equal(engine.isLiveTrackingEnabled(), true);
+    assert.equal(engine.isTrackingSettled(), false);
+    assert.equal(engine.isPhysicsSettled(), false);
+
+    for (let i = 0; i < 14; i++) {
+      engine.stepSimulation(0.025, false);
+    }
+    const mouthVal = engine.getParameters().find((p) => p.paramId === 4)!.effectiveValue;
+    assert.ok(mouthVal > 0.92, `Mouth Open should exceed 0.92 under peak voice (got ${mouthVal})`);
+    const headXY = engine.getParameters2D()[0];
+    assert.ok(Math.abs(headXY.effectiveX - 0.72) < 0.05, `Head X near 0.72 (got ${headXY.effectiveX})`);
+    assert.ok(
+      Math.abs(engine.getPhysicsRigs()[0].currentOutput) > 0.05,
+      'Live Head Yaw must excite Hair Inertia spring physics'
+    );
+
+    // Turning off live tracking releases smoothly back to 0
+    engine.setLiveTrackingEnabled(false);
+    assert.equal(engine.isTrackingSettled(), false);
+    for (let i = 0; i < 60; i++) {
+      engine.stepSimulation(0.03, false);
+    }
+    assert.equal(engine.isTrackingSettled(), true);
+    assert.ok(
+      Math.abs(engine.getParameters().find((p) => p.paramId === 4)!.effectiveValue) < 1e-3,
+      'Mouth Open should release back to 0'
+    );
+
+    // Canonical upsert_tracking_binding + runtime bundle round-trip + undo
+    engine.applyCommand({
+      version: COMMAND_SCHEMA_VERSION,
+      command_id: 's14-sdk-upsert-binding',
+      project_id: engine.getProjectId(),
+      base_revision: engine.getDocumentRevision(),
+      actor: { kind: 'human', label: 'Human' },
+      payload: {
+        type: 'upsert_tracking_binding',
+        name: 'Vowel Jaw Accent',
+        enabled: true,
+        channel: 'audio_vowel_open',
+        target: { kind: 'param_1d', param_id: 4 },
+        input_min: 0.05,
+        input_max: 0.95,
+        output_min: 0.0,
+        output_max: 0.4,
+        attack_sec: 0.02,
+        release_sec: 0.1,
+        curve: 1.0,
+        blend_mode: 'add',
+      },
+    });
+    assert.equal(engine.getTrackingBindings().length, 6);
+    assert.equal(engine.getRuntimeExportStats().trackingBindingCount, 6);
+
+    const rt = await HayatEngine.fromRuntimeBundleJson(engine.exportRuntimeBundleJson());
+    try {
+      assert.equal(rt.getTrackingBindings().length, 6);
+      assert.equal(rt.getRuntimeExportStats().trackingBindingCount, 6);
+    } finally {
+      rt.dispose();
+    }
+
+    engine.applyCommand({
+      version: COMMAND_SCHEMA_VERSION,
+      command_id: 's14-sdk-undo-binding',
+      project_id: engine.getProjectId(),
+      base_revision: engine.getDocumentRevision(),
+      actor: { kind: 'human', label: 'Human' },
+      payload: { type: 'undo' },
+    });
+    assert.equal(engine.getTrackingBindings().length, 5);
+  } finally {
+    engine.dispose();
+  }
+});
+
+test('Slice 15 WASM/SDK parity: CubicBezier/Step curve samples, multi-clip crossfade switching, and clip CRUD undo/redo', async () => {
+  const engine = await HayatEngine.createFixture('coral-puppet');
+  try {
+    const tl0 = engine.getTimeline();
+    assert.ok(tl0);
+    assert.equal(tl0.clipId, 1);
+    assert.equal(tl0.clips.length, 3);
+    assert.equal(tl0.clips[1].name, 'Cheerful Wave & Nod');
+    assert.equal(tl0.clips[2].name, 'Quick Double-Take');
+    assert.ok(tl0.tracks[0].curveSamples.length >= 10);
+
+    // Scrub clip 1 and crossfade to clip 2
+    engine.scrubTimeline(1.0);
+    const switched = engine.setActiveClip(2, 0.3);
+    assert.equal(switched.clipId, 2);
+    assert.equal(switched.blendingFromClipId, 1);
+    assert.ok(switched.blendProgress < 0.05);
+    assert.equal(engine.isPhysicsSettled(), false);
+
+    // Advance past crossfade
+    for (let i = 0; i < 18; i += 1) {
+      engine.stepSimulation(0.02, true);
+    }
+    const settledTl = engine.getTimeline()!;
+    assert.equal(settledTl.clipId, 2);
+    assert.equal(settledTl.blendingFromClipId, null);
+    assertClose(settledTl.blendProgress, 1.0, 'blendProgress');
+
+    // Author CubicBezier handles via canonical UpsertTimelineKeyframe
+    engine.applyCommand({
+      version: COMMAND_SCHEMA_VERSION,
+      command_id: 's15-sdk-bezier-kf',
+      project_id: engine.getProjectId(),
+      base_revision: engine.getDocumentRevision(),
+      actor: { kind: 'human', label: 'Human' },
+      payload: {
+        type: 'upsert_timeline_keyframe',
+        clip_id: 2,
+        track_id: 'head_x',
+        time: 0.7,
+        value: 0.75,
+        easing: 'cubic_bezier',
+        out_handle: [0.22, 1.42],
+        in_handle: [0.68, 0.95],
+      },
+    });
+    const headX = engine.getTimeline()!.tracks.find((t) => t.id === 'head_x')!;
+    const kf = headX.keyframes.find((k) => Math.abs(k.time - 0.7) < 0.01)!;
+    assert.equal(kf.easing, 'cubic_bezier');
+    assertClose(kf.out_handle[1], 1.42, 'out_handle y');
+
+    // Create a 4th clip, round-trip runtime bundle, delete & undo
+    engine.applyCommand({
+      version: COMMAND_SCHEMA_VERSION,
+      command_id: 's15-sdk-create-clip',
+      project_id: engine.getProjectId(),
+      base_revision: engine.getDocumentRevision(),
+      actor: { kind: 'human', label: 'Human' },
+      payload: {
+        type: 'create_animation_clip',
+        name: 'Custom Wave',
+        duration: 2.5,
+        fps: 30,
+        looping: false,
+      },
+    });
+    assert.equal(engine.getTimeline()!.clips.length, 4);
+    assert.equal(engine.getTimeline()!.clipId, 4);
+    assert.equal(engine.getTimeline()!.looping, false);
+
+    const rt = await HayatEngine.fromRuntimeBundleJson(engine.exportRuntimeBundleJson());
+    try {
+      assert.equal(rt.getRuntimeExportStats().clipCount, 4);
+      assert.equal(rt.getTimeline()!.clips.length, 4);
+    } finally {
+      rt.dispose();
+    }
+
+    engine.applyCommand({
+      version: COMMAND_SCHEMA_VERSION,
+      command_id: 's15-sdk-delete-clip',
+      project_id: engine.getProjectId(),
+      base_revision: engine.getDocumentRevision(),
+      actor: { kind: 'human', label: 'Human' },
+      payload: { type: 'delete_animation_clip', clip_id: 4 },
+    });
+    assert.equal(engine.getTimeline()!.clips.length, 3);
+
+    engine.applyCommand({
+      version: COMMAND_SCHEMA_VERSION,
+      command_id: 's15-sdk-undo-clip',
+      project_id: engine.getProjectId(),
+      base_revision: engine.getDocumentRevision(),
+      actor: { kind: 'human', label: 'Human' },
+      payload: { type: 'undo' },
+    });
+    assert.equal(engine.getTimeline()!.clips.length, 4);
+  } finally {
+    engine.dispose();
+  }
+});
+
+
 
 
 

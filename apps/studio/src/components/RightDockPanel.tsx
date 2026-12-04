@@ -9,6 +9,7 @@ import {
   Check,
   Copy,
   Diamond,
+  FlipHorizontal2,
   Grid3x3,
   History,
   ImageUp,
@@ -21,6 +22,7 @@ import {
   Scan,
   Scissors,
   SlidersHorizontal,
+  Sparkles,
   Trash2,
   Undo2,
   User,
@@ -33,11 +35,14 @@ import type {
   DrawItemSnapshot,
   HistoryStateSnapshot,
   MaskMode,
+  Parameter2DSnapshot,
   ParameterSnapshot,
   PhysicsRigSnapshot,
   SceneNodeSummary,
   Transform2DInput,
+  WarpBindingTarget,
   WarpDeformerSnapshot,
+  WarpMirrorAxis,
 } from '@hayat2d/sdk';
 import type {
   ActiveTool,
@@ -100,10 +105,17 @@ interface RightDockPanelProps {
   }) => void;
   onClearPhysicsRigPreview: (rigId: number) => void;
   activeTool: ActiveTool;
+  parameters: ParameterSnapshot[];
+  parameters2D: Parameter2DSnapshot[];
   warpDeformers: WarpDeformerSnapshot[];
   selectedWarpId: number | null;
+  activeWarpBindingTarget: WarpBindingTarget | null;
   onSelectWarp: (deformerId: number) => void;
   onEditWarpCage: (deformerId: number) => void;
+  onSelectWarpBindingTarget: (target: WarpBindingTarget | null) => void;
+  onBindWarpParameter: (deformerId: number, target: WarpBindingTarget) => void;
+  onUnbindWarpParameter: (deformerId: number, target: WarpBindingTarget) => void;
+  onSnap2DToKnot: (paramId: number, x: number, y: number) => void;
   onCreateWarpDeformer: (
     name: string,
     parentNodeId: number | null,
@@ -117,7 +129,13 @@ interface RightDockPanelProps {
     enabled?: boolean;
     targetNodeIds?: number[];
   }) => void;
-  onResetWarpDeformer: (deformerId: number) => void;
+  onResetWarpDeformer: (deformerId: number, bindingTarget?: WarpBindingTarget | null) => void;
+  onSynthesizeWarp2DCorners: (deformerId: number, paramId: number) => void;
+  onMirrorWarpKeyform: (
+    deformerId: number,
+    bindingTarget: WarpBindingTarget | null,
+    axis: WarpMirrorAxis
+  ) => void;
   onDeleteWarpDeformer: (deformerId: number) => void;
 }
 
@@ -541,13 +559,22 @@ export function RightDockPanel({
   onPreviewPhysicsRig,
   onClearPhysicsRigPreview,
   activeTool,
+  parameters,
+  parameters2D,
   warpDeformers,
   selectedWarpId,
+  activeWarpBindingTarget,
   onSelectWarp,
   onEditWarpCage,
+  onSelectWarpBindingTarget,
+  onBindWarpParameter,
+  onUnbindWarpParameter,
+  onSnap2DToKnot,
   onCreateWarpDeformer,
   onUpdateWarpDeformerConfig,
   onResetWarpDeformer,
+  onSynthesizeWarp2DCorners,
+  onMirrorWarpKeyform,
   onDeleteWarpDeformer,
 }: RightDockPanelProps) {
   const [txDraft, setTxDraft] = useState('0.00');
@@ -1542,9 +1569,18 @@ export function RightDockPanel({
                         <button
                           type="button"
                           data-testid={`warp-reset-${deformer.deformerId}`}
-                          onClick={() => onResetWarpDeformer(deformer.deformerId)}
+                          onClick={() =>
+                            onResetWarpDeformer(
+                              deformer.deformerId,
+                              isSelected ? activeWarpBindingTarget : null
+                            )
+                          }
                           aria-label={`Reset ${deformer.name}`}
-                          title="Reset all cage handle offsets"
+                          title={
+                            isSelected && activeWarpBindingTarget
+                              ? 'Reset active parameter keyform offsets'
+                              : 'Reset base cage handle offsets'
+                          }
                           className="flex h-6 items-center gap-1 rounded border px-2 text-[11px] text-[var(--fg-muted)] transition-colors hover:bg-[var(--dcc-panel-hover)] hover:text-[var(--fg-primary)]"
                           style={{
                             backgroundColor: 'var(--dcc-panel)',
@@ -1552,7 +1588,7 @@ export function RightDockPanel({
                           }}
                         >
                           <RotateCcw className="h-3 w-3" aria-hidden="true" />
-                          Reset
+                          {isSelected && activeWarpBindingTarget ? 'Reset Key' : 'Reset'}
                         </button>
                         <button
                           type="button"
@@ -1569,6 +1605,425 @@ export function RightDockPanel({
                           <Trash2 className="h-3 w-3" aria-hidden="true" />
                         </button>
                       </div>
+
+                      {isSelected && (
+                        <div
+                          className="space-y-2 border-t pt-2"
+                          style={{ borderColor: 'var(--dcc-border)' }}
+                          data-testid={`warp-bindings-section-${deformer.deformerId}`}
+                        >
+                          <div className="flex items-center justify-between gap-2 text-[10px]">
+                            <span className="font-medium text-[var(--fg-secondary)]">
+                              Parameter Keyforms
+                            </span>
+                            <div className="flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                data-testid={`warp-mirror-active-${deformer.deformerId}`}
+                                title="Mirror active warp keyform horizontally across cage center"
+                                onClick={() =>
+                                  onMirrorWarpKeyform(
+                                    deformer.deformerId,
+                                    activeWarpBindingTarget,
+                                    'horizontal'
+                                  )
+                                }
+                                className="inline-flex h-5 items-center gap-1 rounded border px-1.5 text-[9px] font-medium text-[var(--fg-secondary)] transition-colors hover:bg-[var(--dcc-panel-hover)] hover:text-[var(--fg-primary)]"
+                                style={{
+                                  backgroundColor: 'var(--dcc-panel)',
+                                  borderColor: 'var(--dcc-border)',
+                                }}
+                              >
+                                <FlipHorizontal2 className="h-2.5 w-2.5" aria-hidden="true" />
+                                Mirror
+                              </button>
+                              <span className="tabular-nums font-mono text-[var(--fg-muted)]">
+                                {deformer.param2DBindings.length + deformer.param1DBindings.length}{' '}
+                                bound
+                              </span>
+                            </div>
+                          </div>
+
+                          {/* Base Pose authoring target */}
+                          <button
+                            type="button"
+                            data-testid="warp-author-base"
+                            aria-pressed={activeWarpBindingTarget === null}
+                            onClick={() => onSelectWarpBindingTarget(null)}
+                            className="flex w-full items-center justify-between gap-2 rounded border px-2 py-1 text-left text-[11px] transition-colors hover:bg-[var(--dcc-panel-hover)]"
+                            style={{
+                              backgroundColor:
+                                activeWarpBindingTarget === null
+                                  ? 'color-mix(in srgb, var(--accent-orchid) 18%, var(--dcc-panel))'
+                                  : 'var(--dcc-panel)',
+                              borderColor:
+                                activeWarpBindingTarget === null
+                                  ? 'var(--accent-orchid)'
+                                  : 'var(--dcc-border)',
+                              color:
+                                activeWarpBindingTarget === null
+                                  ? 'var(--fg-primary)'
+                                  : 'var(--fg-secondary)',
+                            }}
+                          >
+                            <span className="flex items-center gap-1.5 font-medium">
+                              <span className="rounded bg-[var(--dcc-bar)] px-1 font-mono text-[9px] uppercase text-[var(--fg-muted)]">
+                                Base
+                              </span>
+                              Base Pose
+                            </span>
+                            <span className="tabular-nums font-mono text-[9px] text-[var(--fg-muted)]">
+                              {activeWarpBindingTarget === null ? 'Sculpting' : 'Select'}
+                            </span>
+                          </button>
+
+                          {/* Bound 2D Parameters */}
+                          {deformer.param2DBindings.map((b2) => {
+                            const isTarget =
+                              activeWarpBindingTarget?.kind === 'param_2d' &&
+                              activeWarpBindingTarget.param_id === b2.paramId;
+                            const yDescending = [...b2.yKnots].reverse();
+                            return (
+                              <div
+                                key={`p2-${b2.paramId}`}
+                                className="space-y-1.5 rounded border p-1.5"
+                                style={{
+                                  backgroundColor: isTarget
+                                    ? 'color-mix(in srgb, var(--accent-orchid) 14%, var(--dcc-panel))'
+                                    : 'var(--dcc-panel)',
+                                  borderColor: isTarget
+                                    ? 'var(--accent-orchid)'
+                                    : 'var(--dcc-border)',
+                                }}
+                              >
+                                <div className="flex items-center gap-1">
+                                  <button
+                                    type="button"
+                                    data-testid={`warp-author-p2-${b2.paramId}`}
+                                    aria-pressed={isTarget}
+                                    onClick={() =>
+                                      onSelectWarpBindingTarget({
+                                        kind: 'param_2d',
+                                        param_id: b2.paramId,
+                                      })
+                                    }
+                                    className="flex min-w-0 flex-1 items-center justify-between gap-1.5 text-left text-[11px]"
+                                  >
+                                    <span className="flex min-w-0 items-center gap-1.5">
+                                      <span
+                                        className="shrink-0 rounded px-1 font-mono text-[9px] font-semibold uppercase"
+                                        style={{
+                                          backgroundColor:
+                                            'color-mix(in srgb, var(--accent-orchid) 22%, var(--dcc-bar))',
+                                          color: 'var(--accent-orchid)',
+                                        }}
+                                      >
+                                        2D
+                                      </span>
+                                      <span className="truncate font-medium text-[var(--fg-primary)]">
+                                        {b2.paramName}
+                                      </span>
+                                    </span>
+                                    <span className="tabular-nums shrink-0 font-mono text-[9px] text-[var(--fg-muted)]">
+                                      ({b2.effectiveX.toFixed(1)}, {b2.effectiveY.toFixed(1)})
+                                    </span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    data-testid={`warp-unbind-p2-${b2.paramId}`}
+                                    aria-label={`Unbind ${b2.paramName}`}
+                                    title={`Unbind ${b2.paramName} from ${deformer.name}`}
+                                    onClick={() =>
+                                      onUnbindWarpParameter(deformer.deformerId, {
+                                        kind: 'param_2d',
+                                        param_id: b2.paramId,
+                                      })
+                                    }
+                                    className="flex h-5 w-5 shrink-0 items-center justify-center rounded text-[var(--fg-muted)] transition-colors hover:bg-[var(--dcc-panel-hover)] hover:text-[var(--semantic-destructive)]"
+                                  >
+                                    <X className="h-3 w-3" aria-hidden="true" />
+                                  </button>
+                                </div>
+
+                                {/* Compact 2D Knot Snap Grid (Y top-to-bottom, X left-to-right) */}
+                                <div
+                                  className="grid gap-1"
+                                  style={{
+                                    gridTemplateColumns: `repeat(${Math.max(1, b2.xKnots.length)}, minmax(0, 1fr))`,
+                                  }}
+                                >
+                                  {yDescending.map((ky) =>
+                                    b2.xKnots.map((kx) => {
+                                      const isCurrentKnot =
+                                        b2.onExactKnot &&
+                                        Math.abs(b2.nearestKnotX - kx) < 1e-3 &&
+                                        Math.abs(b2.nearestKnotY - ky) < 1e-3;
+                                      const fmtKnot = (v: number) =>
+                                        Number.isInteger(v) ? String(v) : v.toFixed(1);
+                                      const label =
+                                        kx === 0 && ky === 0
+                                          ? '0,0'
+                                          : `${kx > 0 ? `+${fmtKnot(kx)}` : fmtKnot(kx)},${ky > 0 ? `+${fmtKnot(ky)}` : fmtKnot(ky)}`;
+                                      return (
+                                        <button
+                                          key={`k-${kx}-${ky}`}
+                                          type="button"
+                                          data-testid={`warp-snap-p2-${b2.paramId}-${fmtKnot(kx)}-${fmtKnot(ky)}`}
+                                          title={`Snap ${b2.paramName} to (${fmtKnot(kx)}, ${fmtKnot(ky)})`}
+                                          onClick={() => {
+                                            onSelectWarpBindingTarget({
+                                              kind: 'param_2d',
+                                              param_id: b2.paramId,
+                                            });
+                                            onSnap2DToKnot(b2.paramId, kx, ky);
+                                          }}
+                                          className="tabular-nums flex h-5 items-center justify-center rounded border font-mono text-[9px] font-medium transition-colors hover:bg-[var(--dcc-panel-hover)]"
+                                          style={{
+                                            backgroundColor: isCurrentKnot
+                                              ? 'color-mix(in srgb, var(--accent-sunlight) 20%, var(--dcc-bar))'
+                                              : 'var(--dcc-bar)',
+                                            borderColor: isCurrentKnot
+                                              ? 'var(--accent-sunlight)'
+                                              : 'var(--dcc-border)',
+                                            color: isCurrentKnot
+                                              ? 'var(--accent-sunlight)'
+                                              : 'var(--fg-secondary)',
+                                          }}
+                                        >
+                                          {label}
+                                        </button>
+                                      );
+                                    })
+                                  )}
+                                </div>
+
+                                {/* Pro Rigging Actions: Mirror current knot horizontally & Synthesize 4 Corners */}
+                                <div className="flex items-center gap-1 pt-0.5">
+                                  <button
+                                    type="button"
+                                    data-testid={`warp-mirror-p2-${b2.paramId}`}
+                                    title={`Mirror current ${b2.paramName} knot horizontally to opposite side`}
+                                    onClick={() => {
+                                      const target: WarpBindingTarget = {
+                                        kind: 'param_2d',
+                                        param_id: b2.paramId,
+                                      };
+                                      onSelectWarpBindingTarget(target);
+                                      onMirrorWarpKeyform(
+                                        deformer.deformerId,
+                                        target,
+                                        'horizontal'
+                                      );
+                                    }}
+                                    className="flex h-6 flex-1 items-center justify-center gap-1 rounded border px-1.5 text-[10px] font-medium text-[var(--fg-secondary)] transition-colors hover:bg-[var(--dcc-panel-hover)] hover:text-[var(--fg-primary)]"
+                                    style={{
+                                      backgroundColor: 'var(--dcc-bar)',
+                                      borderColor: 'var(--dcc-border)',
+                                    }}
+                                  >
+                                    <FlipHorizontal2
+                                      className="h-3 w-3 text-[var(--accent-lagoon)]"
+                                      aria-hidden="true"
+                                    />
+                                    Mirror ↔
+                                  </button>
+                                  {b2.xKnots.length >= 3 && b2.yKnots.length >= 3 && (
+                                    <button
+                                      type="button"
+                                      data-testid={`warp-synth-corners-${b2.paramId}`}
+                                      title="Synthesize all 4 diagonal corner keyforms from Left/Right + Up/Down cardinals"
+                                      onClick={() => {
+                                        onSelectWarpBindingTarget({
+                                          kind: 'param_2d',
+                                          param_id: b2.paramId,
+                                        });
+                                        onSynthesizeWarp2DCorners(
+                                          deformer.deformerId,
+                                          b2.paramId
+                                        );
+                                      }}
+                                      className="flex h-6 flex-[1.35] items-center justify-center gap-1 rounded border px-1.5 text-[10px] font-semibold transition-colors hover:bg-[var(--dcc-panel-hover)]"
+                                      style={{
+                                        backgroundColor:
+                                          'color-mix(in srgb, var(--accent-orchid) 14%, var(--dcc-bar))',
+                                        borderColor: 'var(--accent-orchid)',
+                                        color: 'var(--fg-primary)',
+                                      }}
+                                    >
+                                      <Sparkles
+                                        className="h-3 w-3 text-[var(--accent-orchid)]"
+                                        aria-hidden="true"
+                                      />
+                                      Synthesize 4 Corners
+                                    </button>
+                                  )}
+                                </div>
+                              </div>
+                            );
+                          })}
+
+                          {/* Bound 1D Parameters */}
+                          {deformer.param1DBindings.map((b1) => {
+                            const isTarget =
+                              activeWarpBindingTarget?.kind === 'param_1d' &&
+                              activeWarpBindingTarget.param_id === b1.paramId;
+                            return (
+                              <div
+                                key={`p1-${b1.paramId}`}
+                                className="space-y-1.5 rounded border p-1.5"
+                                style={{
+                                  backgroundColor: isTarget
+                                    ? 'color-mix(in srgb, var(--accent-orchid) 14%, var(--dcc-panel))'
+                                    : 'var(--dcc-panel)',
+                                  borderColor: isTarget
+                                    ? 'var(--accent-orchid)'
+                                    : 'var(--dcc-border)',
+                                }}
+                              >
+                                <div className="flex items-center gap-1">
+                                  <button
+                                    type="button"
+                                    data-testid={`warp-author-p1-${b1.paramId}`}
+                                    aria-pressed={isTarget}
+                                    onClick={() =>
+                                      onSelectWarpBindingTarget({
+                                        kind: 'param_1d',
+                                        param_id: b1.paramId,
+                                      })
+                                    }
+                                    className="flex min-w-0 flex-1 items-center justify-between gap-1.5 text-left text-[11px]"
+                                  >
+                                    <span className="flex min-w-0 items-center gap-1.5">
+                                      <span
+                                        className="shrink-0 rounded px-1 font-mono text-[9px] font-semibold uppercase"
+                                        style={{
+                                          backgroundColor:
+                                            'color-mix(in srgb, var(--accent-lagoon) 20%, var(--dcc-bar))',
+                                          color: 'var(--accent-lagoon)',
+                                        }}
+                                      >
+                                        1D
+                                      </span>
+                                      <span className="truncate font-medium text-[var(--fg-primary)]">
+                                        {b1.paramName}
+                                      </span>
+                                    </span>
+                                    <span className="tabular-nums shrink-0 font-mono text-[9px] text-[var(--fg-muted)]">
+                                      {b1.effectiveValue.toFixed(2)}
+                                    </span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    data-testid={`warp-unbind-p1-${b1.paramId}`}
+                                    aria-label={`Unbind ${b1.paramName}`}
+                                    title={`Unbind ${b1.paramName} from ${deformer.name}`}
+                                    onClick={() =>
+                                      onUnbindWarpParameter(deformer.deformerId, {
+                                        kind: 'param_1d',
+                                        param_id: b1.paramId,
+                                      })
+                                    }
+                                    className="flex h-5 w-5 shrink-0 items-center justify-center rounded text-[var(--fg-muted)] transition-colors hover:bg-[var(--dcc-panel-hover)] hover:text-[var(--semantic-destructive)]"
+                                  >
+                                    <X className="h-3 w-3" aria-hidden="true" />
+                                  </button>
+                                </div>
+
+                                <div className="flex flex-wrap gap-1">
+                                  {b1.keyValues.map((kv, idx) => {
+                                    const isMatched = b1.matchedKeyformIndex === idx;
+                                    return (
+                                      <button
+                                        key={`${b1.paramId}-${kv}`}
+                                        type="button"
+                                        data-testid={`warp-snap-p1-${b1.paramId}-${idx}`}
+                                        onClick={() => {
+                                          onSelectWarpBindingTarget({
+                                            kind: 'param_1d',
+                                            param_id: b1.paramId,
+                                          });
+                                          onSnapToKeyform(b1.paramId, kv);
+                                        }}
+                                        className="tabular-nums inline-flex h-5 items-center gap-1 rounded border px-1.5 font-mono text-[9px] font-medium transition-colors hover:bg-[var(--dcc-panel-hover)]"
+                                        style={{
+                                          backgroundColor: isMatched
+                                            ? 'color-mix(in srgb, var(--accent-sunlight) 20%, var(--dcc-bar))'
+                                            : 'var(--dcc-bar)',
+                                          borderColor: isMatched
+                                            ? 'var(--accent-sunlight)'
+                                            : 'var(--dcc-border)',
+                                          color: isMatched
+                                            ? 'var(--accent-sunlight)'
+                                            : 'var(--fg-secondary)',
+                                        }}
+                                      >
+                                        <Diamond className="h-2 w-2" aria-hidden="true" />
+                                        {kv.toFixed(2)}
+                                      </button>
+                                    );
+                                  })}
+                                </div>
+                              </div>
+                            );
+                          })}
+
+                          {/* Bind Parameter Dropdown */}
+                          {(() => {
+                            const bound2DIds = new Set(
+                              deformer.param2DBindings.map((b) => b.paramId)
+                            );
+                            const bound1DIds = new Set(
+                              deformer.param1DBindings.map((b) => b.paramId)
+                            );
+                            const available2D = parameters2D.filter(
+                              (p) => !bound2DIds.has(p.paramId)
+                            );
+                            const available1D = parameters.filter(
+                              (p) => !bound1DIds.has(p.paramId)
+                            );
+                            if (available2D.length === 0 && available1D.length === 0) {
+                              return null;
+                            }
+                            return (
+                              <select
+                                aria-label={`Bind parameter to ${deformer.name}`}
+                                data-testid={`warp-bind-select-${deformer.deformerId}`}
+                                value=""
+                                onChange={(e) => {
+                                  const raw = e.target.value;
+                                  if (!raw) return;
+                                  const [kind, idStr] = raw.split(':');
+                                  const paramId = Number.parseInt(idStr, 10);
+                                  if (!Number.isFinite(paramId)) return;
+                                  if (kind === 'param_2d' || kind === 'param_1d') {
+                                    onBindWarpParameter(deformer.deformerId, {
+                                      kind,
+                                      param_id: paramId,
+                                    });
+                                  }
+                                }}
+                                className="h-6 w-full cursor-pointer rounded border px-1.5 text-[11px] text-[var(--fg-secondary)] focus:border-[var(--accent-orchid)] focus:outline-none"
+                                style={{
+                                  backgroundColor: 'var(--dcc-panel)',
+                                  borderColor: 'var(--dcc-border)',
+                                }}
+                              >
+                                <option value="">+ Bind parameter to cage…</option>
+                                {available2D.map((p2) => (
+                                  <option key={`p2:${p2.paramId}`} value={`param_2d:${p2.paramId}`}>
+                                    [2D] {p2.name}
+                                  </option>
+                                ))}
+                                {available1D.map((p1) => (
+                                  <option key={`p1:${p1.paramId}`} value={`param_1d:${p1.paramId}`}>
+                                    [1D] {p1.name}
+                                  </option>
+                                ))}
+                              </select>
+                            );
+                          })()}
+                        </div>
+                      )}
 
                       {isSelected && nodes.length > 0 && (
                         <div className="border-t pt-1.5" style={{ borderColor: 'var(--dcc-border)' }}>

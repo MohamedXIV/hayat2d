@@ -50,6 +50,11 @@ export class HayatWasmEngine {
    */
   parameters_json(): string;
   /**
+   * Switches the active runtime animation clip with optional smoothstep crossfade (seconds)
+   * and re-evaluates the DrawList without mutating persisted document_revision.
+   */
+  set_active_clip(clip_id: number, crossfade_sec: number): string;
+  /**
    * Deterministically steps transient timeline playback (optional) and spring physics integration,
    * then re-evaluates the canonical DrawList. Never bumps document_revision.
    */
@@ -59,6 +64,10 @@ export class HayatWasmEngine {
    */
   conventions_json(): string;
   /**
+   * Returns JSON array of ExpressionSnapshot entries for all authored expressions/blend shapes.
+   */
+  expressions_json(): string;
+  /**
    * Returns JSON array of SceneNodeSummary entries for Parts Hierarchy and MCP inspection.
    */
   scene_nodes_json(): string;
@@ -66,6 +75,10 @@ export class HayatWasmEngine {
    * Updates a node's linear coverage opacity in [0.0, 1.0].
    */
   set_node_opacity(node_id: number, opacity: number): void;
+  /**
+   * Clears all active expressions back to 0 weight (smooth fade or instant).
+   */
+  clear_expressions(instant: boolean): void;
   /**
    * Copied Uint8Array of straight-alpha 8-bit sRGB RGBA source pixels.
    */
@@ -100,7 +113,7 @@ export class HayatWasmEngine {
    */
   static from_document_json(project_json: string): HayatWasmEngine;
   /**
-   * Returns true when all enabled spring physics rigs are settled at equilibrium so callers can auto-sleep.
+   * Returns true when all enabled spring physics rigs and expression fades are settled so callers can auto-sleep.
    */
   is_physics_settled(): boolean;
   /**
@@ -112,9 +125,21 @@ export class HayatWasmEngine {
    */
   set_node_transform(node_id: number, tx: number, ty: number, rotation_rad: number, sx: number, sy: number): void;
   /**
+   * Triggers an expression on/off (optionally exclusively) with smooth fade or instant apply.
+   */
+  trigger_expression(expression_id: number, exclusive: boolean, instant: boolean): string;
+  /**
+   * Immediately clears all live tracking inputs and smoothed envelope outputs back to 0.
+   */
+  clear_live_tracking(): void;
+  /**
    * JSON metadata for draw item at `index`. Geometry buffers are retrieved via typed-array copies.
    */
   draw_item_meta_json(index: number): string;
+  /**
+   * Returns true when all live tracking attack/release envelopes have settled.
+   */
+  is_tracking_settled(): boolean;
   /**
    * Toggles runtime spring physics evaluation globally without mutating persisted document_revision.
    */
@@ -136,6 +161,10 @@ export class HayatWasmEngine {
    */
   pick_vertex_at_world(node_id: number, world_x: number, world_y: number, max_world_dist: number): number | undefined;
   /**
+   * Sets the transient target weight [0, 1] for an expression (instant or smoothstep fade).
+   */
+  set_expression_weight(expression_id: number, weight: number, instant: boolean): string;
+  /**
    * Sets a transient runtime preview value for a 1D parameter and re-evaluates the DrawList.
    * Does NOT mutate persisted defaults, keyforms, or document revision.
    */
@@ -144,6 +173,14 @@ export class HayatWasmEngine {
    * Copied Uint32Array of authored triangle indices.
    */
   copy_draw_item_indices(index: number): Uint32Array;
+  /**
+   * Returns JSON array of TrackingBindingSnapshot entries for all live tracking / lip-sync bindings.
+   */
+  tracking_bindings_json(): string;
+  /**
+   * Returns true when all runtime expression fade transitions have reached their targets.
+   */
+  are_expressions_settled(): boolean;
   /**
    * Stops transient timeline override, resets spring states, and re-evaluates the DrawList.
    */
@@ -166,9 +203,9 @@ export class HayatWasmEngine {
    */
   set_physics_rig_preview(rig_id: number, enabled: boolean, stiffness: number, damping: number, input_gain: number, velocity_gain: number): string;
   /**
-   * Sets a live world-space drag preview for a single Warp Deformer handle without bumping revision.
+   * Sets a live world-space drag preview for a Warp Deformer handle (with optional soft-brush radius).
    */
-  set_warp_handle_preview(deformer_id: number, handle_index: number, world_x: number, world_y: number): void;
+  set_warp_handle_preview(deformer_id: number, handle_index: number, world_x: number, world_y: number, brush_radius?: number | null): void;
   /**
    * Commits the current effective parameter value as the persisted default in the document.
    */
@@ -185,6 +222,10 @@ export class HayatWasmEngine {
    * Constructs a playable engine handle from a validated `HAYAT2D_RUNTIME` v1 JSON bundle.
    */
   static from_runtime_bundle_json(bundle_json: string): HayatWasmEngine;
+  /**
+   * Returns true when live tracking / audio lip-sync input is currently active.
+   */
+  is_live_tracking_enabled(): boolean;
   /**
    * JSON metadata for hidden mask-only source item at `index`.
    */
@@ -214,9 +255,13 @@ export class HayatWasmEngine {
    */
   runtime_export_stats_json(): string;
   /**
-   * Sets a live world-space drag preview for a single mesh vertex without bumping revision.
+   * Enables or disables transient live tracking / audio lip-sync input without bumping document_revision.
    */
-  set_sculpt_preview_vertex(node_id: number, vertex_index: number, world_x: number, world_y: number): void;
+  set_live_tracking_enabled(enabled: boolean): void;
+  /**
+   * Sets a live world-space drag preview for sculpting a mesh vertex (with optional soft-brush radius).
+   */
+  set_sculpt_preview_vertex(node_id: number, vertex_index: number, world_x: number, world_y: number, brush_radius?: number | null): void;
   /**
    * Clears a transient opacity preview for `node_id` and re-evaluates the DrawList.
    */
@@ -247,6 +292,11 @@ export class HayatWasmEngine {
    */
   copy_mask_only_item_positions(index: number): Float32Array;
   /**
+   * Pushes a normalized LiveTrackingFrame JSON payload into Rust core (enabling live tracking if off)
+   * and re-evaluates the DrawList without mutating persisted document_revision.
+   */
+  push_live_tracking_frame_json(frame_json: string): void;
+  /**
    * Applies an atomic, undoable `ImportPartLayer` command with binary RGBA bytes and Rust
    * alpha-contour auto-meshing so Studio can add PNG/WebP artwork layers without JSON bloat.
    */
@@ -271,6 +321,9 @@ export interface InitOutput {
   readonly memory: WebAssembly.Memory;
   readonly __wbg_hayatwasmengine_free: (a: number, b: number) => void;
   readonly hayatwasmengine_apply_command_json: (a: number, b: number, c: number) => [number, number, number, number];
+  readonly hayatwasmengine_are_expressions_settled: (a: number) => number;
+  readonly hayatwasmengine_clear_expressions: (a: number, b: number) => [number, number];
+  readonly hayatwasmengine_clear_live_tracking: (a: number) => [number, number];
   readonly hayatwasmengine_clear_node_opacity_preview: (a: number, b: number) => [number, number];
   readonly hayatwasmengine_clear_physics_rig_preview: (a: number, b: number) => [number, number];
   readonly hayatwasmengine_clear_sculpt_preview: (a: number) => [number, number];
@@ -295,12 +348,15 @@ export interface InitOutput {
   readonly hayatwasmengine_draw_item_meta_json: (a: number, b: number) => [number, number, number, number];
   readonly hayatwasmengine_evaluate: (a: number) => [number, number];
   readonly hayatwasmengine_export_runtime_bundle_json: (a: number) => [number, number, number, number];
+  readonly hayatwasmengine_expressions_json: (a: number) => [number, number, number, number];
   readonly hayatwasmengine_from_document_json: (a: number, b: number) => [number, number, number];
   readonly hayatwasmengine_from_psd_bytes: (a: number, b: number, c: number, d: number, e: number) => [number, number, number];
   readonly hayatwasmengine_from_runtime_bundle_json: (a: number, b: number) => [number, number, number];
   readonly hayatwasmengine_history_json: (a: number) => [number, number, number, number];
   readonly hayatwasmengine_import_part_layer_command_json: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number, m: number, n: number, o: number, p: number, q: number, r: number, s: number, t: number) => [number, number, number, number];
+  readonly hayatwasmengine_is_live_tracking_enabled: (a: number) => number;
   readonly hayatwasmengine_is_physics_settled: (a: number) => number;
+  readonly hayatwasmengine_is_tracking_settled: (a: number) => number;
   readonly hayatwasmengine_last_import_report_json: (a: number) => [number, number, number, number];
   readonly hayatwasmengine_mask_only_item_count: (a: number) => number;
   readonly hayatwasmengine_mask_only_item_meta_json: (a: number, b: number) => [number, number, number, number];
@@ -311,12 +367,16 @@ export interface InitOutput {
   readonly hayatwasmengine_pick_vertex_at_world: (a: number, b: number, c: number, d: number, e: number) => [number, number, number];
   readonly hayatwasmengine_pick_warp_handle_at_world: (a: number, b: number, c: number, d: number, e: number) => [number, number, number];
   readonly hayatwasmengine_project_id: (a: number) => [number, number];
+  readonly hayatwasmengine_push_live_tracking_frame_json: (a: number, b: number, c: number) => [number, number];
   readonly hayatwasmengine_replace_texture_command_json: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number) => [number, number, number, number];
   readonly hayatwasmengine_reset_physics: (a: number) => [number, number];
   readonly hayatwasmengine_runtime_export_stats_json: (a: number) => [number, number, number, number];
   readonly hayatwasmengine_scene_nodes_json: (a: number) => [number, number, number, number];
   readonly hayatwasmengine_scrub_timeline: (a: number, b: number) => [number, number, number, number];
   readonly hayatwasmengine_serialize_document_json: (a: number) => [number, number, number, number];
+  readonly hayatwasmengine_set_active_clip: (a: number, b: number, c: number) => [number, number, number, number];
+  readonly hayatwasmengine_set_expression_weight: (a: number, b: number, c: number, d: number) => [number, number, number, number];
+  readonly hayatwasmengine_set_live_tracking_enabled: (a: number, b: number) => [number, number];
   readonly hayatwasmengine_set_node_opacity: (a: number, b: number, c: number) => [number, number];
   readonly hayatwasmengine_set_node_opacity_preview: (a: number, b: number, c: number) => [number, number];
   readonly hayatwasmengine_set_node_transform: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number];
@@ -324,11 +384,13 @@ export interface InitOutput {
   readonly hayatwasmengine_set_parameter_preview: (a: number, b: number, c: number) => [number, number, number, number];
   readonly hayatwasmengine_set_physics_enabled: (a: number, b: number) => [number, number];
   readonly hayatwasmengine_set_physics_rig_preview: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number, number, number];
-  readonly hayatwasmengine_set_sculpt_preview_vertex: (a: number, b: number, c: number, d: number, e: number) => [number, number];
-  readonly hayatwasmengine_set_warp_handle_preview: (a: number, b: number, c: number, d: number, e: number) => [number, number];
+  readonly hayatwasmengine_set_sculpt_preview_vertex: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number];
+  readonly hayatwasmengine_set_warp_handle_preview: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number];
   readonly hayatwasmengine_step_simulation: (a: number, b: number, c: number) => [number, number];
   readonly hayatwasmengine_texture_meta_json: (a: number, b: number) => [number, number, number, number];
   readonly hayatwasmengine_timeline_json: (a: number) => [number, number, number, number];
+  readonly hayatwasmengine_tracking_bindings_json: (a: number) => [number, number, number, number];
+  readonly hayatwasmengine_trigger_expression: (a: number, b: number, c: number, d: number) => [number, number, number, number];
   readonly hayatwasmengine_validate_mesh: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number) => [number, number, number];
   readonly hayatwasmengine_warp_deformers_json: (a: number) => [number, number, number, number];
   readonly sample_psd_bytes: () => [number, number];

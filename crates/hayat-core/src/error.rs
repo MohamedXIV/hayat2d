@@ -1,5 +1,6 @@
 use crate::ids::{
-    ClipId, MeshId, NodeId, Param2DId, ParamId, PhysicsRigId, TextureId, WarpDeformerId,
+    ClipId, ExpressionId, MeshId, NodeId, Param2DId, ParamId, PhysicsRigId, TextureId,
+    TrackingBindingId, WarpDeformerId,
 };
 use std::fmt;
 
@@ -50,6 +51,10 @@ pub enum CoreError {
         handle_index: usize,
         handle_count: usize,
     },
+    UnknownExpression { expression_id: ExpressionId },
+    InvalidExpression { expression_id: ExpressionId, message: String },
+    UnknownTrackingBinding { binding_id: TrackingBindingId },
+    InvalidTrackingBinding { binding_id: TrackingBindingId, message: String },
 }
 
 impl fmt::Display for CoreError {
@@ -196,6 +201,24 @@ impl fmt::Display for CoreError {
                     f,
                     "{deformer_id} handle index {handle_index} is out of bounds for {handle_count} handles"
                 )
+            }
+            Self::UnknownExpression { expression_id } => {
+                write!(f, "referenced {expression_id} does not exist")
+            }
+            Self::InvalidExpression {
+                expression_id,
+                message,
+            } => {
+                write!(f, "{expression_id} is invalid: {message}")
+            }
+            Self::UnknownTrackingBinding { binding_id } => {
+                write!(f, "referenced {binding_id} does not exist")
+            }
+            Self::InvalidTrackingBinding {
+                binding_id,
+                message,
+            } => {
+                write!(f, "{binding_id} is invalid: {message}")
             }
         }
     }

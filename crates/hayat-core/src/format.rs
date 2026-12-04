@@ -1,4 +1,5 @@
 use crate::error::CoreError;
+use crate::expression::Expression;
 use crate::ids::{MeshId, NodeId, ParamId, TextureId};
 use crate::mesh::MeshRestData;
 use crate::param::Parameter1D;
@@ -6,6 +7,7 @@ use crate::param2d::Parameter2D;
 use crate::physics::SpringPhysicsRig;
 use crate::scene::{CoreDocument, SceneNode, TextureAsset, MAX_TEXTURE_DIMENSION};
 use crate::timeline::AnimationClip;
+use crate::tracking::TrackingBinding;
 use crate::warp::WarpDeformer;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
@@ -41,6 +43,10 @@ pub struct HayatProjectFileV1 {
     pub animation_clips: Vec<AnimationClip>,
     #[serde(default)]
     pub warp_deformers: Vec<WarpDeformer>,
+    #[serde(default)]
+    pub expressions: Vec<Expression>,
+    #[serde(default)]
+    pub tracking_bindings: Vec<TrackingBinding>,
 }
 
 const B64_TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -162,6 +168,8 @@ impl CoreDocument {
         let physics_rigs = self.physics_rigs_iter().cloned().collect();
         let animation_clips = self.animation_clips_iter().cloned().collect();
         let warp_deformers = self.warp_deformers_iter().cloned().collect();
+        let expressions = self.expressions_iter().cloned().collect();
+        let tracking_bindings = self.tracking_bindings_iter().cloned().collect();
 
         HayatProjectFileV1 {
             magic: HAYAT_FORMAT_MAGIC.to_string(),
@@ -176,6 +184,8 @@ impl CoreDocument {
             physics_rigs,
             animation_clips,
             warp_deformers,
+            expressions,
+            tracking_bindings,
         }
     }
 
@@ -339,6 +349,16 @@ impl CoreDocument {
             doc.add_warp_deformer(deformer)?;
         }
 
+        // 9. Named Expressions / Blend Shapes (backward-compatible default empty)
+        for expression in file.expressions {
+            doc.add_expression(expression)?;
+        }
+
+        // 10. Live Tracking & Audio Lip-Sync Bindings (backward-compatible default empty)
+        for binding in file.tracking_bindings {
+            doc.add_tracking_binding(binding)?;
+        }
+
         // Final evaluation sanity check
         let _ = doc.evaluate_draw_list()?;
 
@@ -374,6 +394,8 @@ impl CoreDocument {
             physics_rig_count: self.physics_rigs_iter().count(),
             clip_count: self.animation_clips_iter().count(),
             warp_deformer_count: self.warp_deformers_iter().count(),
+            expression_count: self.expressions_iter().count(),
+            tracking_binding_count: self.tracking_bindings_iter().count(),
             pruned_textures: total_textures.saturating_sub(referenced_textures.len()),
             pruned_meshes: total_meshes.saturating_sub(referenced_meshes.len()),
         }
@@ -409,6 +431,8 @@ impl CoreDocument {
         let physics_rigs = self.physics_rigs_iter().cloned().collect();
         let animation_clips = self.animation_clips_iter().cloned().collect();
         let warp_deformers = self.warp_deformers_iter().cloned().collect();
+        let expressions = self.expressions_iter().cloned().collect();
+        let tracking_bindings = self.tracking_bindings_iter().cloned().collect();
 
         HayatRuntimeBundleV1 {
             magic: HAYAT_RUNTIME_MAGIC.to_string(),
@@ -423,6 +447,8 @@ impl CoreDocument {
             physics_rigs,
             animation_clips,
             warp_deformers,
+            expressions,
+            tracking_bindings,
         }
     }
 
@@ -477,6 +503,8 @@ impl CoreDocument {
             physics_rigs: bundle.physics_rigs,
             animation_clips: bundle.animation_clips,
             warp_deformers: bundle.warp_deformers,
+            expressions: bundle.expressions,
+            tracking_bindings: bundle.tracking_bindings,
         };
         let normalized_json =
             serde_json::to_string(&project_equiv).map_err(|err| CoreError::InvalidFormat {
@@ -502,6 +530,10 @@ pub struct RuntimeExportStats {
     pub clip_count: usize,
     #[serde(default)]
     pub warp_deformer_count: usize,
+    #[serde(default)]
+    pub expression_count: usize,
+    #[serde(default)]
+    pub tracking_binding_count: usize,
     pub pruned_textures: usize,
     pub pruned_meshes: usize,
 }
@@ -524,6 +556,10 @@ pub struct HayatRuntimeBundleV1 {
     pub animation_clips: Vec<AnimationClip>,
     #[serde(default)]
     pub warp_deformers: Vec<WarpDeformer>,
+    #[serde(default)]
+    pub expressions: Vec<Expression>,
+    #[serde(default)]
+    pub tracking_bindings: Vec<TrackingBinding>,
 }
 
 #[allow(dead_code)]

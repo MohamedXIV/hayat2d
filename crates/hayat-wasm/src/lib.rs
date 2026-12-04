@@ -1,7 +1,8 @@
 use hayat_core::{
-    build_sample_psd_bytes, fixtures, BlendMode, CommandApplyResult, CommandEnvelope,
-    CommandRejection, CoreDocument, DrawList, MaskMode, MeshId, MeshRestData, NodeId, Param2DId,
-    ParamId, PhysicsRigId, PsdImportReport, TextureId, Transform2D, WarpDeformerId,
+    build_sample_psd_bytes, fixtures, BlendMode, ClipId, CommandApplyResult, CommandEnvelope,
+    CommandRejection, CoreDocument, DrawList, ExpressionId, LiveTrackingFrame, MaskMode, MeshId,
+    MeshRestData, NodeId, Param2DId, ParamId, PhysicsRigId, PsdImportReport, TextureId,
+    Transform2D, WarpDeformerId,
 };
 use serde::Serialize;
 use wasm_bindgen::prelude::*;
@@ -194,7 +195,93 @@ impl HayatWasmEngine {
         serde_json::to_string(&snapshots).map_err(|err| JsValue::from_str(&err.to_string()))
     }
 
-    /// Returns true when all enabled spring physics rigs are settled at equilibrium so callers can auto-sleep.
+    /// Returns JSON array of ExpressionSnapshot entries for all authored expressions/blend shapes.
+    pub fn expressions_json(&self) -> Result<String, JsValue> {
+        let snapshots = self.document.expression_snapshots();
+        serde_json::to_string(&snapshots).map_err(|err| JsValue::from_str(&err.to_string()))
+    }
+
+    /// Sets the transient target weight [0, 1] for an expression (instant or smoothstep fade).
+    pub fn set_expression_weight(
+        &mut self,
+        expression_id: u32,
+        weight: f32,
+        instant: bool,
+    ) -> Result<String, JsValue> {
+        let snap = self
+            .document
+            .set_expression_weight(ExpressionId(expression_id as u64), weight, instant)
+            .map_err(|err| JsValue::from_str(&err.to_string()))?;
+        self.evaluate()?;
+        serde_json::to_string(&snap).map_err(|err| JsValue::from_str(&err.to_string()))
+    }
+
+    /// Triggers an expression on/off (optionally exclusively) with smooth fade or instant apply.
+    pub fn trigger_expression(
+        &mut self,
+        expression_id: u32,
+        exclusive: bool,
+        instant: bool,
+    ) -> Result<String, JsValue> {
+        let snaps = self
+            .document
+            .trigger_expression(ExpressionId(expression_id as u64), exclusive, instant)
+            .map_err(|err| JsValue::from_str(&err.to_string()))?;
+        self.evaluate()?;
+        serde_json::to_string(&snaps).map_err(|err| JsValue::from_str(&err.to_string()))
+    }
+
+    /// Clears all active expressions back to 0 weight (smooth fade or instant).
+    pub fn clear_expressions(&mut self, instant: bool) -> Result<(), JsValue> {
+        self.document.clear_expressions(instant);
+        self.evaluate()
+    }
+
+    /// Returns true when all runtime expression fade transitions have reached their targets.
+    pub fn are_expressions_settled(&self) -> bool {
+        self.document.are_expressions_settled()
+    }
+
+    /// Returns JSON array of TrackingBindingSnapshot entries for all live tracking / lip-sync bindings.
+    pub fn tracking_bindings_json(&self) -> Result<String, JsValue> {
+        let snapshots = self.document.tracking_binding_snapshots();
+        serde_json::to_string(&snapshots).map_err(|err| JsValue::from_str(&err.to_string()))
+    }
+
+    /// Returns true when live tracking / audio lip-sync input is currently active.
+    pub fn is_live_tracking_enabled(&self) -> bool {
+        self.document.is_live_tracking_enabled()
+    }
+
+    /// Enables or disables transient live tracking / audio lip-sync input without bumping document_revision.
+    pub fn set_live_tracking_enabled(&mut self, enabled: bool) -> Result<(), JsValue> {
+        self.document.set_live_tracking_enabled(enabled);
+        self.evaluate()
+    }
+
+    /// Pushes a normalized LiveTrackingFrame JSON payload into Rust core (enabling live tracking if off)
+    /// and re-evaluates the DrawList without mutating persisted document_revision.
+    pub fn push_live_tracking_frame_json(&mut self, frame_json: &str) -> Result<(), JsValue> {
+        let frame: LiveTrackingFrame =
+            serde_json::from_str(frame_json).map_err(|err| JsValue::from_str(&err.to_string()))?;
+        self.document
+            .push_live_tracking_frame(frame)
+            .map_err(|err| JsValue::from_str(&err.to_string()))?;
+        self.evaluate()
+    }
+
+    /// Immediately clears all live tracking inputs and smoothed envelope outputs back to 0.
+    pub fn clear_live_tracking(&mut self) -> Result<(), JsValue> {
+        self.document.clear_live_tracking();
+        self.evaluate()
+    }
+
+    /// Returns true when all live tracking attack/release envelopes have settled.
+    pub fn is_tracking_settled(&self) -> bool {
+        self.document.is_tracking_settled()
+    }
+
+    /// Returns true when all enabled spring physics rigs and expression fades are settled so callers can auto-sleep.
     pub fn is_physics_settled(&self) -> bool {
         self.document.is_physics_settled()
     }
@@ -223,6 +310,17 @@ impl HayatWasmEngine {
         let snap = self
             .document
             .scrub_timeline(time_seconds)
+            .map_err(|err| JsValue::from_str(&err.to_string()))?;
+        self.evaluate()?;
+        serde_json::to_string(&snap).map_err(|err| JsValue::from_str(&err.to_string()))
+    }
+
+    /// Switches the active runtime animation clip with optional smoothstep crossfade (seconds)
+    /// and re-evaluates the DrawList without mutating persisted document_revision.
+    pub fn set_active_clip(&mut self, clip_id: u32, crossfade_sec: f32) -> Result<String, JsValue> {
+        let snap = self
+            .document
+            .set_active_clip(ClipId(clip_id as u64), crossfade_sec)
             .map_err(|err| JsValue::from_str(&err.to_string()))?;
         self.evaluate()?;
         serde_json::to_string(&snap).map_err(|err| JsValue::from_str(&err.to_string()))
@@ -485,19 +583,21 @@ impl HayatWasmEngine {
         Ok(picked.map(|idx| idx as u32))
     }
 
-    /// Sets a live world-space drag preview for a single mesh vertex without bumping revision.
+    /// Sets a live world-space drag preview for sculpting a mesh vertex (with optional soft-brush radius).
     pub fn set_sculpt_preview_vertex(
         &mut self,
         node_id: u32,
         vertex_index: u32,
         world_x: f32,
         world_y: f32,
+        brush_radius: Option<f32>,
     ) -> Result<(), JsValue> {
         self.document
             .set_sculpt_preview_vertex(
                 NodeId(node_id as u64),
                 vertex_index as usize,
                 [world_x, world_y],
+                brush_radius.unwrap_or(0.0),
             )
             .map_err(|err| JsValue::from_str(&err.to_string()))?;
         self.evaluate()
@@ -528,19 +628,21 @@ impl HayatWasmEngine {
         Ok(picked.map(|idx| idx as u32))
     }
 
-    /// Sets a live world-space drag preview for a single Warp Deformer handle without bumping revision.
+    /// Sets a live world-space drag preview for a Warp Deformer handle (with optional soft-brush radius).
     pub fn set_warp_handle_preview(
         &mut self,
         deformer_id: u32,
         handle_index: u32,
         world_x: f32,
         world_y: f32,
+        brush_radius: Option<f32>,
     ) -> Result<(), JsValue> {
         self.document
             .set_warp_handle_preview(
                 WarpDeformerId(deformer_id as u64),
                 handle_index as usize,
                 [world_x, world_y],
+                brush_radius.unwrap_or(0.0),
             )
             .map_err(|err| JsValue::from_str(&err.to_string()))?;
         self.evaluate()

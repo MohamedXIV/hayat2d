@@ -12,6 +12,11 @@ const FiniteNumber = z.number().refine((v) => Number.isFinite(v), {
   message: 'must be a finite number',
 });
 
+const WarpBindingTargetSchema = z.object({
+  kind: z.enum(['param_1d', 'param_2d']),
+  param_id: z.number().int().positive(),
+});
+
 export const BridgeCommandPayloadSchema = z.discriminatedUnion('type', [
   z.object({
     type: z.literal('set_parameter_default'),
@@ -101,6 +106,7 @@ export const BridgeCommandPayloadSchema = z.discriminatedUnion('type', [
         })
       )
       .min(1),
+    brush_radius: FiniteNumber.min(0).optional(),
   }),
   z.object({
     type: z.literal('set_physics_rig_config'),
@@ -117,13 +123,34 @@ export const BridgeCommandPayloadSchema = z.discriminatedUnion('type', [
     track_id: z.string().trim().min(1).max(64),
     time: FiniteNumber,
     value: FiniteNumber,
-    easing: z.enum(['linear', 'ease_in_out']),
+    easing: z.enum(['linear', 'ease_in_out', 'step', 'cubic_bezier']),
+    out_handle: z.tuple([FiniteNumber, FiniteNumber]).nullable().optional(),
+    in_handle: z.tuple([FiniteNumber, FiniteNumber]).nullable().optional(),
   }),
   z.object({
     type: z.literal('delete_timeline_keyframe'),
     clip_id: z.number().int().positive(),
     track_id: z.string().trim().min(1).max(64),
     time: FiniteNumber,
+  }),
+  z.object({
+    type: z.literal('create_animation_clip'),
+    name: z.string().trim().min(1).max(64),
+    duration: FiniteNumber.min(0.1).max(600),
+    fps: FiniteNumber.min(1).max(120),
+    looping: z.boolean(),
+  }),
+  z.object({
+    type: z.literal('update_animation_clip'),
+    clip_id: z.number().int().positive(),
+    name: z.string().trim().min(1).max(64),
+    duration: FiniteNumber.min(0.1).max(600),
+    fps: FiniteNumber.min(1).max(120),
+    looping: z.boolean(),
+  }),
+  z.object({
+    type: z.literal('delete_animation_clip'),
+    clip_id: z.number().int().positive(),
   }),
   z.object({
     type: z.literal('create_warp_deformer'),
@@ -145,6 +172,8 @@ export const BridgeCommandPayloadSchema = z.discriminatedUnion('type', [
         })
       )
       .min(1),
+    binding_target: WarpBindingTargetSchema.nullable().optional(),
+    brush_radius: FiniteNumber.min(0).optional(),
   }),
   z.object({
     type: z.literal('set_warp_deformer_config'),
@@ -155,10 +184,137 @@ export const BridgeCommandPayloadSchema = z.discriminatedUnion('type', [
   z.object({
     type: z.literal('reset_warp_deformer'),
     deformer_id: z.number().int().positive(),
+    binding_target: WarpBindingTargetSchema.nullable().optional(),
+  }),
+  z.object({
+    type: z.literal('bind_warp_deformer_parameter'),
+    deformer_id: z.number().int().positive(),
+    target: WarpBindingTargetSchema,
+  }),
+  z.object({
+    type: z.literal('unbind_warp_deformer_parameter'),
+    deformer_id: z.number().int().positive(),
+    target: WarpBindingTargetSchema,
+  }),
+  z.object({
+    type: z.literal('synthesize_warp_2d_corners'),
+    deformer_id: z.number().int().positive(),
+    param_id: z.number().int().positive(),
+  }),
+  z.object({
+    type: z.literal('mirror_warp_keyform'),
+    deformer_id: z.number().int().positive(),
+    binding_target: WarpBindingTargetSchema.nullable().optional(),
+    axis: z.enum(['horizontal', 'vertical']).optional(),
   }),
   z.object({
     type: z.literal('delete_warp_deformer'),
     deformer_id: z.number().int().positive(),
+  }),
+  z.object({
+    type: z.literal('create_expression'),
+    name: z.string().trim().min(1).max(64),
+    fade_in_sec: FiniteNumber.min(0).max(5).optional(),
+    fade_out_sec: FiniteNumber.min(0).max(5).optional(),
+    param_1d_entries: z
+      .array(
+        z.object({
+          param_id: z.number().int().positive(),
+          value: FiniteNumber,
+          blend_mode: z.enum(['add', 'multiply', 'override']).default('add'),
+        })
+      )
+      .optional(),
+    param_2d_entries: z
+      .array(
+        z.object({
+          param_id: z.number().int().positive(),
+          x: FiniteNumber,
+          y: FiniteNumber,
+          blend_mode: z.enum(['add', 'multiply', 'override']).default('add'),
+        })
+      )
+      .optional(),
+    node_opacity_entries: z
+      .array(
+        z.object({
+          node_id: z.number().int().positive(),
+          opacity: FiniteNumber.min(-1).max(1),
+          blend_mode: z.enum(['add', 'multiply', 'override']).default('override'),
+        })
+      )
+      .optional(),
+  }),
+  z.object({
+    type: z.literal('update_expression'),
+    expression_id: z.number().int().positive(),
+    name: z.string().trim().min(1).max(64),
+    fade_in_sec: FiniteNumber.min(0).max(5).optional(),
+    fade_out_sec: FiniteNumber.min(0).max(5).optional(),
+    param_1d_entries: z
+      .array(
+        z.object({
+          param_id: z.number().int().positive(),
+          value: FiniteNumber,
+          blend_mode: z.enum(['add', 'multiply', 'override']).default('add'),
+        })
+      )
+      .optional(),
+    param_2d_entries: z
+      .array(
+        z.object({
+          param_id: z.number().int().positive(),
+          x: FiniteNumber,
+          y: FiniteNumber,
+          blend_mode: z.enum(['add', 'multiply', 'override']).default('add'),
+        })
+      )
+      .optional(),
+    node_opacity_entries: z
+      .array(
+        z.object({
+          node_id: z.number().int().positive(),
+          opacity: FiniteNumber.min(-1).max(1),
+          blend_mode: z.enum(['add', 'multiply', 'override']).default('override'),
+        })
+      )
+      .optional(),
+  }),
+  z.object({
+    type: z.literal('delete_expression'),
+    expression_id: z.number().int().positive(),
+  }),
+  z.object({
+    type: z.literal('upsert_tracking_binding'),
+    binding_id: z.number().int().positive().nullable().optional(),
+    name: z.string().trim().min(1).max(64),
+    enabled: z.boolean().optional(),
+    channel: z.enum([
+      'audio_volume',
+      'audio_vowel_open',
+      'head_yaw',
+      'head_pitch',
+      'eye_blink_left',
+      'eye_blink_right',
+      'eye_blink_average',
+      'smile',
+    ]),
+    target: z.object({
+      kind: z.enum(['param_1d', 'param_2d_x', 'param_2d_y']),
+      param_id: z.number().int().positive(),
+    }),
+    input_min: FiniteNumber,
+    input_max: FiniteNumber,
+    output_min: FiniteNumber,
+    output_max: FiniteNumber,
+    attack_sec: FiniteNumber.min(0).max(3).optional(),
+    release_sec: FiniteNumber.min(0).max(3).optional(),
+    curve: FiniteNumber.min(0.2).max(4).optional(),
+    blend_mode: z.enum(['add', 'multiply', 'override']).optional(),
+  }),
+  z.object({
+    type: z.literal('delete_tracking_binding'),
+    binding_id: z.number().int().positive(),
   }),
   z.object({
     type: z.literal('undo'),

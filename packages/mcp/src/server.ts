@@ -294,6 +294,9 @@ export function createHayatMcpServer(
         'set_physics_rig_config',
         'upsert_timeline_keyframe',
         'delete_timeline_keyframe',
+        'create_animation_clip',
+        'update_animation_clip',
+        'delete_animation_clip',
         'set_node_transform',
         'set_node_opacity',
         'set_node_visibility',
@@ -307,7 +310,16 @@ export function createHayatMcpServer(
         'set_warp_deformer_handles',
         'set_warp_deformer_config',
         'reset_warp_deformer',
+        'bind_warp_deformer_parameter',
+        'unbind_warp_deformer_parameter',
+        'synthesize_warp_2d_corners',
+        'mirror_warp_keyform',
         'delete_warp_deformer',
+        'create_expression',
+        'update_expression',
+        'delete_expression',
+        'upsert_tracking_binding',
+        'delete_tracking_binding',
       ]),
       command_id: z.string().min(1).max(128).optional(),
       base_revision: z.number().int().min(1),
@@ -325,7 +337,12 @@ export function createHayatMcpServer(
       track_id: z.string().min(1).max(64).optional(),
       time: FiniteNumberSchema.optional(),
       value: FiniteNumberSchema.optional(),
-      easing: z.enum(['linear', 'ease_in_out']).optional(),
+      easing: z.enum(['linear', 'ease_in_out', 'step', 'cubic_bezier']).optional(),
+      out_handle: z.tuple([FiniteNumberSchema, FiniteNumberSchema]).optional(),
+      in_handle: z.tuple([FiniteNumberSchema, FiniteNumberSchema]).optional(),
+      duration: FiniteNumberSchema.min(0.1).max(600).optional(),
+      fps: FiniteNumberSchema.min(1).max(120).optional(),
+      looping: z.boolean().optional(),
       edits: z
         .array(
           z.object({
@@ -353,6 +370,15 @@ export function createHayatMcpServer(
         )
         .min(1)
         .optional(),
+      binding_target: z
+        .object({
+          kind: z.enum(['param_1d', 'param_2d']),
+          param_id: z.number().int().positive(),
+        })
+        .nullable()
+        .optional(),
+      brush_radius: FiniteNumberSchema.min(0).optional(),
+      mirror_axis: z.enum(['horizontal', 'vertical']).optional(),
       node_id: z.number().int().positive().optional(),
       parent_id: z.number().int().positive().nullable().optional(),
       opacity: FiniteNumberSchema.optional(),
@@ -371,6 +397,64 @@ export function createHayatMcpServer(
       rotation_rad: FiniteNumberSchema.optional(),
       scale_x: FiniteNumberSchema.optional(),
       scale_y: FiniteNumberSchema.optional(),
+      expression_id: z.number().int().positive().optional(),
+      fade_in_sec: FiniteNumberSchema.min(0).max(5).optional(),
+      fade_out_sec: FiniteNumberSchema.min(0).max(5).optional(),
+      param_1d_entries: z
+        .array(
+          z.object({
+            param_id: z.number().int().positive(),
+            value: FiniteNumberSchema,
+            blend_mode: z.enum(['add', 'multiply', 'override']).default('add'),
+          })
+        )
+        .optional(),
+      param_2d_entries: z
+        .array(
+          z.object({
+            param_id: z.number().int().positive(),
+            x: FiniteNumberSchema,
+            y: FiniteNumberSchema,
+            blend_mode: z.enum(['add', 'multiply', 'override']).default('add'),
+          })
+        )
+        .optional(),
+      node_opacity_entries: z
+        .array(
+          z.object({
+            node_id: z.number().int().positive(),
+            opacity: FiniteNumberSchema.min(-1).max(1),
+            blend_mode: z.enum(['add', 'multiply', 'override']).default('override'),
+          })
+        )
+        .optional(),
+      binding_id: z.number().int().positive().nullable().optional(),
+      channel: z
+        .enum([
+          'audio_volume',
+          'audio_vowel_open',
+          'head_yaw',
+          'head_pitch',
+          'eye_blink_left',
+          'eye_blink_right',
+          'eye_blink_average',
+          'smile',
+        ])
+        .optional(),
+      tracking_target: z
+        .object({
+          kind: z.enum(['param_1d', 'param_2d_x', 'param_2d_y']),
+          param_id: z.number().int().positive(),
+        })
+        .optional(),
+      input_min: FiniteNumberSchema.optional(),
+      input_max: FiniteNumberSchema.optional(),
+      output_min: FiniteNumberSchema.optional(),
+      output_max: FiniteNumberSchema.optional(),
+      attack_sec: FiniteNumberSchema.min(0).max(3).optional(),
+      release_sec: FiniteNumberSchema.min(0).max(3).optional(),
+      curve: FiniteNumberSchema.min(0.2).max(4).optional(),
+      tracking_blend_mode: z.enum(['add', 'multiply', 'override']).optional(),
     },
     async (args) => {
       try {
@@ -433,6 +517,7 @@ export function createHayatMcpServer(
             node_id: args.node_id,
             param_id: args.param_id ?? null,
             edits: args.edits,
+            brush_radius: args.brush_radius ?? 0,
           };
         } else if (args.action === 'set_physics_rig_config') {
           if (
@@ -478,6 +563,8 @@ export function createHayatMcpServer(
             time: args.time,
             value: args.value,
             easing: args.easing ?? 'ease_in_out',
+            ...(args.out_handle ? { out_handle: args.out_handle } : {}),
+            ...(args.in_handle ? { in_handle: args.in_handle } : {}),
           };
         } else if (args.action === 'delete_timeline_keyframe') {
           if (
@@ -496,6 +583,49 @@ export function createHayatMcpServer(
             clip_id: args.clip_id,
             track_id: args.track_id,
             time: args.time,
+          };
+        } else if (args.action === 'create_animation_clip') {
+          if (args.name === undefined || args.duration === undefined) {
+            throw new McpTargetError(
+              'validation_error',
+              'create_animation_clip requires name and duration',
+              400
+            );
+          }
+          payload = {
+            type: 'create_animation_clip',
+            name: args.name,
+            duration: args.duration,
+            fps: args.fps ?? 30,
+            looping: args.looping ?? true,
+          };
+        } else if (args.action === 'update_animation_clip') {
+          if (args.clip_id === undefined || args.name === undefined || args.duration === undefined) {
+            throw new McpTargetError(
+              'validation_error',
+              'update_animation_clip requires clip_id, name, and duration',
+              400
+            );
+          }
+          payload = {
+            type: 'update_animation_clip',
+            clip_id: args.clip_id,
+            name: args.name,
+            duration: args.duration,
+            fps: args.fps ?? 30,
+            looping: args.looping ?? true,
+          };
+        } else if (args.action === 'delete_animation_clip') {
+          if (args.clip_id === undefined) {
+            throw new McpTargetError(
+              'validation_error',
+              'delete_animation_clip requires clip_id',
+              400
+            );
+          }
+          payload = {
+            type: 'delete_animation_clip',
+            clip_id: args.clip_id,
           };
         } else if (args.action === 'set_node_opacity') {
           if (args.node_id === undefined || args.opacity === undefined) {
@@ -634,6 +764,8 @@ export function createHayatMcpServer(
             type: 'set_warp_deformer_handles',
             deformer_id: args.deformer_id,
             edits: args.warp_edits,
+            binding_target: args.binding_target ?? null,
+            brush_radius: args.brush_radius ?? 0,
           };
         } else if (args.action === 'set_warp_deformer_config') {
           if (
@@ -664,6 +796,60 @@ export function createHayatMcpServer(
           payload = {
             type: 'reset_warp_deformer',
             deformer_id: args.deformer_id,
+            binding_target: args.binding_target ?? null,
+          };
+        } else if (args.action === 'bind_warp_deformer_parameter') {
+          if (args.deformer_id === undefined || !args.binding_target) {
+            throw new McpTargetError(
+              'validation_error',
+              'bind_warp_deformer_parameter requires deformer_id and binding_target',
+              400
+            );
+          }
+          payload = {
+            type: 'bind_warp_deformer_parameter',
+            deformer_id: args.deformer_id,
+            target: args.binding_target,
+          };
+        } else if (args.action === 'unbind_warp_deformer_parameter') {
+          if (args.deformer_id === undefined || !args.binding_target) {
+            throw new McpTargetError(
+              'validation_error',
+              'unbind_warp_deformer_parameter requires deformer_id and binding_target',
+              400
+            );
+          }
+          payload = {
+            type: 'unbind_warp_deformer_parameter',
+            deformer_id: args.deformer_id,
+            target: args.binding_target,
+          };
+        } else if (args.action === 'synthesize_warp_2d_corners') {
+          if (args.deformer_id === undefined || args.param_id == null) {
+            throw new McpTargetError(
+              'validation_error',
+              'synthesize_warp_2d_corners requires deformer_id and param_id',
+              400
+            );
+          }
+          payload = {
+            type: 'synthesize_warp_2d_corners',
+            deformer_id: args.deformer_id,
+            param_id: args.param_id,
+          };
+        } else if (args.action === 'mirror_warp_keyform') {
+          if (args.deformer_id === undefined) {
+            throw new McpTargetError(
+              'validation_error',
+              'mirror_warp_keyform requires deformer_id',
+              400
+            );
+          }
+          payload = {
+            type: 'mirror_warp_keyform',
+            deformer_id: args.deformer_id,
+            binding_target: args.binding_target ?? null,
+            axis: args.mirror_axis ?? 'horizontal',
           };
         } else if (args.action === 'delete_warp_deformer') {
           if (args.deformer_id === undefined) {
@@ -676,6 +862,97 @@ export function createHayatMcpServer(
           payload = {
             type: 'delete_warp_deformer',
             deformer_id: args.deformer_id,
+          };
+        } else if (args.action === 'create_expression') {
+          if (!args.name) {
+            throw new McpTargetError(
+              'validation_error',
+              'create_expression requires name',
+              400
+            );
+          }
+          payload = {
+            type: 'create_expression',
+            name: args.name,
+            fade_in_sec: args.fade_in_sec ?? 0.25,
+            fade_out_sec: args.fade_out_sec ?? 0.25,
+            param_1d_entries: args.param_1d_entries ?? [],
+            param_2d_entries: args.param_2d_entries ?? [],
+            node_opacity_entries: args.node_opacity_entries ?? [],
+          };
+        } else if (args.action === 'update_expression') {
+          if (args.expression_id === undefined || !args.name) {
+            throw new McpTargetError(
+              'validation_error',
+              'update_expression requires expression_id and name',
+              400
+            );
+          }
+          payload = {
+            type: 'update_expression',
+            expression_id: args.expression_id,
+            name: args.name,
+            fade_in_sec: args.fade_in_sec ?? 0.25,
+            fade_out_sec: args.fade_out_sec ?? 0.25,
+            param_1d_entries: args.param_1d_entries ?? [],
+            param_2d_entries: args.param_2d_entries ?? [],
+            node_opacity_entries: args.node_opacity_entries ?? [],
+          };
+        } else if (args.action === 'delete_expression') {
+          if (args.expression_id === undefined) {
+            throw new McpTargetError(
+              'validation_error',
+              'delete_expression requires expression_id',
+              400
+            );
+          }
+          payload = {
+            type: 'delete_expression',
+            expression_id: args.expression_id,
+          };
+        } else if (args.action === 'upsert_tracking_binding') {
+          if (
+            !args.name ||
+            !args.channel ||
+            !args.tracking_target ||
+            args.input_min === undefined ||
+            args.input_max === undefined ||
+            args.output_min === undefined ||
+            args.output_max === undefined
+          ) {
+            throw new McpTargetError(
+              'validation_error',
+              'upsert_tracking_binding requires name, channel, tracking_target, input_min, input_max, output_min, and output_max',
+              400
+            );
+          }
+          payload = {
+            type: 'upsert_tracking_binding',
+            binding_id: args.binding_id ?? null,
+            name: args.name,
+            enabled: args.enabled ?? true,
+            channel: args.channel,
+            target: args.tracking_target,
+            input_min: args.input_min,
+            input_max: args.input_max,
+            output_min: args.output_min,
+            output_max: args.output_max,
+            attack_sec: args.attack_sec ?? 0.04,
+            release_sec: args.release_sec ?? 0.12,
+            curve: args.curve ?? 1.0,
+            blend_mode: args.tracking_blend_mode ?? 'add',
+          };
+        } else if (args.action === 'delete_tracking_binding') {
+          if (args.binding_id == null) {
+            throw new McpTargetError(
+              'validation_error',
+              'delete_tracking_binding requires binding_id',
+              400
+            );
+          }
+          payload = {
+            type: 'delete_tracking_binding',
+            binding_id: args.binding_id,
           };
         } else {
           if (args.node_id === undefined) {
